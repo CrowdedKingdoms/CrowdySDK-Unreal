@@ -27,6 +27,33 @@ Every release has the same subsections, in this order:
 A subsection with nothing to say is written as "None." so you never have to guess whether
 something was left out.
 
+## 2.31.0
+
+**Verdict.** Nothing breaks and nothing is deprecated. New: whether a player ever made each voice and video choice.
+
+**Requires.** Unreal Engine 5.8. Nothing to deploy or regenerate.
+
+**What changed**
+
+| Old | New | Kind |
+|---|---|---|
+| A choice the player never made read as **Everyone** in `FCrowdyCommunicationChoices`, the same as a player who chose Everyone. | Four flags, **Voice Send Chosen**, **Voice Receive Chosen**, **Video Send Chosen** and **Video Receive Chosen** (`bVoiceSendChosen` and so on), are true once the player has made that choice. The scopes read as before. | Addition. |
+
+**Do this, in order**
+
+1. Nothing is required.
+2. To give a new player your own starting scopes, read **Get Communication Settings** and set a scope with **Set Communication Setting** only where its **Chosen** flag is false. Do it once at sign-in, before any settings screen can open, so a choice the player makes meanwhile is not overwritten.
+
+**CoreRedirects.** None.
+
+**Blueprint assets.** None to re-save.
+
+**Behaviour changes.** None.
+
+**Verify.** For a new account, **Get Communication Settings** answers with all four **Chosen** flags false; after **Set Communication Setting** on one of them, that flag reads true.
+
+**Removed in the next release.** None.
+
 ## 2.30.0
 
 **Verdict.** Nothing breaks and nothing is deprecated. One default changes: crowd rows the plugin builds from an actor class now cast a shadow when the class's mesh does. New: a project setting to turn that off, Crowdy Studio channels whose members can speak, a channel name picker for your own properties, and directional channel voice with an optional attenuation.
