@@ -96,6 +96,10 @@ bool FCrowdySafetyReadsCommunicationSettingsTest::RunTest(const FString& Paramet
 	TestTrue(TEXT("a chosen off"), Got.Choices.VoiceReceive == ECrowdyCommunicationScope::Off);
 	TestTrue(TEXT("no choice means everyone"), Got.Choices.VideoSend == ECrowdyCommunicationScope::Everyone);
 	TestTrue(TEXT("a chosen scope"), Got.Choices.VideoReceive == ECrowdyCommunicationScope::Contacts);
+	TestTrue(TEXT("a chosen Everyone is chosen"), Got.Choices.bVoiceSendChosen);
+	TestTrue(TEXT("a chosen Off is chosen"), Got.Choices.bVoiceReceiveChosen);
+	TestFalse(TEXT("a null choice was never made"), Got.Choices.bVideoSendChosen);
+	TestTrue(TEXT("a chosen Contacts is chosen"), Got.Choices.bVideoReceiveChosen);
 	return true;
 }
 
@@ -120,6 +124,8 @@ bool FCrowdySafetySetsOneSettingTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("video receive stays out"), Variables.Contains(TEXT("videoReceive")));
 	Rig.Client->Poll();
 	TestEqual(TEXT("one answer"), Rig.Listener->SettingsAnswers, 1);
+	TestTrue(TEXT("the setting just made reads as chosen"), Rig.Listener->Settings.Choices.bVoiceReceiveChosen);
+	TestFalse(TEXT("a setting never made stays unchosen"), Rig.Listener->Settings.Choices.bVoiceSendChosen);
 	return true;
 }
 

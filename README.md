@@ -5,12 +5,16 @@ games with large numbers of concurrent players. It connects your project to the 
 platform and gives you a small C++ and Blueprint surface for real-time replication, server-owned
 gameplay state, voice, teams, channels, and avatars.
 
-**Current version: 2.30.0** (Unreal Engine 5.8). See the
+**Current version: 2.31.0** (Unreal Engine 5.8). See the
 [changelog](https://docs.crowdedkingdoms.com/releases/intro) and
 [What's Changed](https://docs.crowdedkingdoms.com/unreal-sdk/guides/whats-changed) for a project
 that integrated an earlier release.
 
 **Upgrading? Read [MIGRATION.md](MIGRATION.md): every release from 2.24.0 lists what changed and the exact steps to migrate.**
+
+**New in 2.31.0:** Get Communication Settings says whether the player ever made each voice and video choice
+(Voice Send Chosen and three more), so a game can give a new player its own starting scopes without overwriting a
+choice. Nothing breaks.
 
 **New in 2.30.0:** crowd rows built from an actor class cast a shadow when the class's mesh does (turn it off
 with Derived Rows Cast Shadows), Crowdy Studio creates channels whose members can speak, any FString marked

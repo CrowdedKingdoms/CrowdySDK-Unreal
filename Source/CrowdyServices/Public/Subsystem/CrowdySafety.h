@@ -104,6 +104,22 @@ struct CROWDYSERVICES_API FCrowdyCommunicationChoices
 
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Safety")
 	ECrowdyCommunicationScope VideoReceive = ECrowdyCommunicationScope::Everyone;
+
+	/** False until the player makes this choice; until then the scope above is the default, Everyone. */
+	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Safety")
+	bool bVoiceSendChosen = false;
+
+	/** False until the player makes this choice; until then the scope above is the default, Everyone. */
+	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Safety")
+	bool bVoiceReceiveChosen = false;
+
+	/** False until the player makes this choice; until then the scope above is the default, Everyone. */
+	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Safety")
+	bool bVideoSendChosen = false;
+
+	/** False until the player makes this choice; until then the scope above is the default, Everyone. */
+	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Safety")
+	bool bVideoReceiveChosen = false;
 };
 
 /** A player's voice and video settings in this app. The four scopes are the ones the realtime servers apply now. */
