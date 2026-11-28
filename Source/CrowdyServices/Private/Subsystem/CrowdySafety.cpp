@@ -14,9 +14,8 @@ namespace
 	constexpr const TCHAR* SafetyLogName = TEXT("CrowdySafety");
 
 	// A scope this SDK does not know, from a newer API, reads as Off: the safest thing to show.
-	ECrowdyCommunicationScope ReadScope(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+	ECrowdyCommunicationScope ScopeFromName(const FString& Value)
 	{
-		const FString Value = Json->GetStringField(Field);
 		if (Value == TEXT("EVERYONE"))
 		{
 			return ECrowdyCommunicationScope::Everyone;
@@ -24,15 +23,17 @@ namespace
 		return Value == TEXT("CONTACTS") ? ECrowdyCommunicationScope::Contacts : ECrowdyCommunicationScope::Off;
 	}
 
+	ECrowdyCommunicationScope ReadScope(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+	{
+		return ScopeFromName(Json->GetStringField(Field));
+	}
+
 	// A choice the player has not made is null, which means Everyone.
-	ECrowdyCommunicationScope ReadChoice(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+	ECrowdyCommunicationScope ReadChoice(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field, bool& bOutChosen)
 	{
 		FString Value;
-		if (!Json->TryGetStringField(Field, Value))
-		{
-			return ECrowdyCommunicationScope::Everyone;
-		}
-		return ReadScope(Json, Field);
+		bOutChosen = Json->TryGetStringField(Field, Value);
+		return bOutChosen ? ScopeFromName(Value) : ECrowdyCommunicationScope::Everyone;
 	}
 
 	const TCHAR* ScopeName(ECrowdyCommunicationScope Scope)
@@ -149,10 +150,11 @@ bool FCrowdyCommunicationSettings::ParseFromJson(const TSharedPtr<FJsonObject>& 
 	const TSharedPtr<FJsonObject>* Choices = nullptr;
 	if (Json->TryGetObjectField(TEXT("choices"), Choices))
 	{
-		Out.Choices.VoiceSend = ReadChoice(*Choices, TEXT("voiceSend"));
-		Out.Choices.VoiceReceive = ReadChoice(*Choices, TEXT("voiceReceive"));
-		Out.Choices.VideoSend = ReadChoice(*Choices, TEXT("videoSend"));
-		Out.Choices.VideoReceive = ReadChoice(*Choices, TEXT("videoReceive"));
+		FCrowdyCommunicationChoices& Chosen = Out.Choices;
+		Chosen.VoiceSend = ReadChoice(*Choices, TEXT("voiceSend"), Chosen.bVoiceSendChosen);
+		Chosen.VoiceReceive = ReadChoice(*Choices, TEXT("voiceReceive"), Chosen.bVoiceReceiveChosen);
+		Chosen.VideoSend = ReadChoice(*Choices, TEXT("videoSend"), Chosen.bVideoSendChosen);
+		Chosen.VideoReceive = ReadChoice(*Choices, TEXT("videoReceive"), Chosen.bVideoReceiveChosen);
 	}
 	Out.VoiceAllowed = ReadScope(Json, TEXT("voiceAllowed"));
 	Out.VideoAllowed = ReadScope(Json, TEXT("videoAllowed"));
