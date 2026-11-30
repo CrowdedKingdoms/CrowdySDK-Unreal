@@ -4,8 +4,11 @@
 
 #include "Misc/AutomationTest.h"
 
+#include "CrowdyCppClient.h"
 #include "Dom/JsonObject.h"
 #include "Gql/CrowdyStudioQueries.h"
+#include "Model/CrowdyStudioControllerTestAccess.h"
+#include "Model/FCrowdyStudioController.h"
 #include "UI/CrowdyAppListFilter.h"
 
 namespace
@@ -293,6 +296,92 @@ bool FCrowdyStudioGqlApplicationApiKeysTest::RunTest(const FString& /*Parameters
 	FString Url;
 	CrowdyStudioGql::ReadApplicationApiField(Empty, TEXT("applicationApiUrl"), TEXT("gameApiUrl"), Url);
 	TestEqual(TEXT("An empty new key falls back to the old one"), Url, FString(TEXT("https://old.example.com")));
+	return true;
+}
+
+namespace
+{
+	TSharedRef<FCrowdyStudioController> MakeProjectPageController(const TSharedPtr<FCrowdyCppClient>& Client)
+	{
+		const TSharedRef<FCrowdyStudioController> Controller = MakeShared<FCrowdyStudioController>();
+		FCrowdyStudioControllerTestAccess::InstallApiClient(*Controller, Client.ToSharedRef(), TEXT("studio-session-bearer"), TEXT("studio-app-bearer"));
+		return Controller;
+	}
+
+	void DrainProjectPageClient(const TSharedPtr<FCrowdyCppClient>& Client)
+	{
+		for (int32 Pass = 0; Pass < 6; ++Pass)
+		{
+			Client->Poll();
+		}
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyProjectPageComputeCeilingReadsTheOrganizationTest,
+	"CrowdySDK.CrowdyStudio.ProjectPage.ComputeCeilingReadsTheOrganization", CrowdyProjectPageTestFlags)
+
+bool FCrowdyProjectPageComputeCeilingReadsTheOrganizationTest::RunTest(const FString& /*Parameters*/)
+{
+	const TSharedPtr<FCrowdyCppClient> Client = FCrowdyCppClient::MakeForTest(
+		TEXT("{\"data\":{\"orgComputeCeiling\":{\"orgId\":\"77\",\"maxInstances\":12,\"maxReservedMb\":4096,\"operatorSet\":true,\"funded\":true,"
+			"\"defaultMaxInstances\":4,\"defaultMaxReservedMb\":1024,\"reason\":\"launch event\",\"updatedAt\":\"2026-11-20T10:00:00Z\"}}}"), 200);
+	if (!TestTrue(TEXT("test client constructed"), Client.IsValid()))
+	{
+		return false;
+	}
+	const TSharedRef<FCrowdyStudioController> Controller = MakeProjectPageController(Client);
+	int32 Changes = 0;
+	Controller->OnComputeCeilingChanged.AddLambda([&Changes]() { ++Changes; });
+
+	Controller->FetchComputeCeiling(77);
+	TestTrue(TEXT("the card shows loading while the read is out"), Controller->IsFetchingComputeCeiling());
+	DrainProjectPageClient(Client);
+
+	TestFalse(TEXT("the read finished"), Controller->IsFetchingComputeCeiling());
+	TestEqual(TEXT("the card repainted for the start and the answer"), Changes, 2);
+	TestEqual(TEXT("the read is for the organization asked about"), Controller->GetComputeCeilingOrgId(), static_cast<int64>(77));
+	TestTrue(TEXT("the ceiling is shown"), Controller->GetComputeCeiling().bOk);
+	TestTrue(TEXT("with no note"), Controller->GetComputeCeilingNote().IsEmpty());
+	TestEqual(TEXT("instances"), Controller->GetComputeCeiling().MaxInstances, static_cast<int64>(12));
+	TestEqual(TEXT("reserved memory"), Controller->GetComputeCeiling().MaxReservedMb, static_cast<int64>(4096));
+	TestTrue(TEXT("funded"), Controller->GetComputeCeiling().bFunded);
+	TestEqual(TEXT("an operator's reason"), Controller->GetComputeCeiling().Reason, FString(TEXT("launch event")));
+
+	FString Body;
+	Client->GetLastTestRequestBody(Body);
+	TestTrue(TEXT("the read asked for the ceiling"), Body.Contains(TEXT("orgComputeCeiling")));
+	TestTrue(TEXT("of organization 77"), Body.Contains(TEXT("\"77\"")));
+
+	Controller->ApplyComputeCeiling(88, FCrowdyCppComputeCeiling());
+	TestTrue(TEXT("an answer for another organization is dropped"), Controller->GetComputeCeiling().bOk);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyProjectPageComputeCeilingRefusalReadsPlainlyTest,
+	"CrowdySDK.CrowdyStudio.ProjectPage.ComputeCeilingRefusalReadsPlainly", CrowdyProjectPageTestFlags)
+
+bool FCrowdyProjectPageComputeCeilingRefusalReadsPlainlyTest::RunTest(const FString& /*Parameters*/)
+{
+	const TSharedPtr<FCrowdyCppClient> Client = FCrowdyCppClient::MakeForTest(
+		TEXT("{\"errors\":[{\"message\":\"missing permission view_compute_diagnostics\",\"extensions\":{\"code\":\"FORBIDDEN\"}}],\"data\":null}"), 200);
+	if (!TestTrue(TEXT("test client constructed"), Client.IsValid()))
+	{
+		return false;
+	}
+	const TSharedRef<FCrowdyStudioController> Controller = MakeProjectPageController(Client);
+	FString Status;
+	Controller->OnStatusMessage.AddLambda([&Status](const FString& Message, bool) { Status = Message; });
+
+	Controller->FetchComputeCeiling(77);
+	DrainProjectPageClient(Client);
+
+	TestFalse(TEXT("no ceiling is shown"), Controller->GetComputeCeiling().bOk);
+	TestEqual(TEXT("the card says plainly why"), Controller->GetComputeCeilingNote(), FString(TEXT("Your role cannot see compute limits")));
+	TestTrue(TEXT("the refusal raises no status error"), Status.IsEmpty());
+
+	FCrowdyCppComputeCeiling Other;
+	Other.ErrorMessage = TEXT("Server returned HTTP 500");
+	TestEqual(TEXT("another failure keeps the server's words"), FCrowdyStudioController::DescribeComputeCeilingFailure(Other), FString(TEXT("Server returned HTTP 500")));
 	return true;
 }
 

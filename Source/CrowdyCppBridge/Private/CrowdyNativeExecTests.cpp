@@ -673,6 +673,165 @@ bool FCrowdyNativeAppTokenCarriesRuntimeGateTest::RunTest(const FString& Paramet
 	return true;
 }
 
+// The user an app-token answer signs in reaches the result, and is 0 when the answer has none.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyNativeAppTokenCarriesUserIdTest,
+	"CrowdySDK.CrowdyCppBridge.AppTokenCarriesUserId", CrowdyNativeExecTestFlags)
+bool FCrowdyNativeAppTokenCarriesUserIdTest::RunTest(const FString& Parameters)
+{
+	const auto Mint = [](const TCHAR* User)
+	{
+		const TSharedPtr<FCrowdyCppClient> Client = FCrowdyCppClient::MakeForTest(FString::Printf(
+			TEXT("{\"data\":{\"mintAppToken\":{\"token\":\"app-xyz\",\"gameTokenId\":\"5150\"%s,\"appId\":\"42\",\"expiresAt\":\"2026-07-27T12:00:00Z\"}}}"), User), 200);
+		FCrowdyCppAppTokenResult Result;
+		if (!Client.IsValid())
+		{
+			return Result;
+		}
+		Client->SetManagementToken(TEXT("identity-bearer"));
+		Client->MintAppToken(42, [&Result](FCrowdyCppAppTokenResult In) { Result = MoveTemp(In); });
+		Client->Poll();
+		return Result;
+	};
+
+	const FCrowdyCppAppTokenResult WithUser = Mint(TEXT(",\"userId\":\"9007199254740993\""));
+	TestTrue(TEXT("the mint succeeded"), WithUser.bOk);
+	TestEqual(TEXT("the user id keeps every digit"), WithUser.UserID, static_cast<int64>(9007199254740993LL));
+
+	const FCrowdyCppAppTokenResult WithoutUser = Mint(TEXT(""));
+	TestTrue(TEXT("the mint without a user succeeded"), WithoutUser.bOk);
+	TestEqual(TEXT("an absent user id is 0"), WithoutUser.UserID, static_cast<int64>(0));
+	return true;
+}
+
+namespace
+{
+	FCrowdyCppComputeCeiling FetchCeilingAnswering(const FString& Body)
+	{
+		FCrowdyCppComputeCeiling Result;
+		const TSharedPtr<FCrowdyCppClient> Client = FCrowdyCppClient::MakeForTest(Body, 200);
+		if (!Client.IsValid())
+		{
+			return Result;
+		}
+		Client->SetManagementToken(TEXT("identity-bearer"));
+		Client->FetchComputeCeiling(77, [&Result](FCrowdyCppComputeCeiling In) { Result = MoveTemp(In); });
+		Client->Poll();
+		return Result;
+	}
+}
+
+// Every field of the compute ceiling reaches the result, including an operator's reason and date.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyNativeComputeCeilingMapsEveryFieldTest,
+	"CrowdySDK.CrowdyCppBridge.ComputeCeilingMapsEveryField", CrowdyNativeExecTestFlags)
+bool FCrowdyNativeComputeCeilingMapsEveryFieldTest::RunTest(const FString& Parameters)
+{
+	const FCrowdyCppComputeCeiling Set = FetchCeilingAnswering(TEXT("{\"data\":{\"orgComputeCeiling\":{\"orgId\":\"77\",\"maxInstances\":12,\"maxReservedMb\":4096,"
+		"\"operatorSet\":true,\"funded\":true,\"defaultMaxInstances\":4,\"defaultMaxReservedMb\":1024,\"reason\":\"launch event\",\"updatedAt\":\"2026-11-20T10:00:00Z\"}}}"));
+	TestTrue(TEXT("the read succeeded"), Set.bOk);
+	TestEqualSensitive(TEXT("the organization"), Set.OrgID, FString(TEXT("77")));
+	TestEqual(TEXT("instances"), Set.MaxInstances, static_cast<int64>(12));
+	TestEqual(TEXT("reserved memory"), Set.MaxReservedMb, static_cast<int64>(4096));
+	TestTrue(TEXT("an operator set it"), Set.bOperatorSet);
+	TestTrue(TEXT("the organization is funded"), Set.bFunded);
+	TestEqual(TEXT("the default instances"), Set.DefaultMaxInstances, static_cast<int64>(4));
+	TestEqual(TEXT("the default memory"), Set.DefaultMaxReservedMb, static_cast<int64>(1024));
+	TestEqualSensitive(TEXT("the reason"), Set.Reason, FString(TEXT("launch event")));
+	TestEqualSensitive(TEXT("the date"), Set.UpdatedAt, FString(TEXT("2026-11-20T10:00:00Z")));
+
+	const FCrowdyCppComputeCeiling Defaults = FetchCeilingAnswering(TEXT("{\"data\":{\"orgComputeCeiling\":{\"orgId\":\"77\",\"maxInstances\":4,\"maxReservedMb\":1024,"
+		"\"operatorSet\":false,\"funded\":false,\"defaultMaxInstances\":4,\"defaultMaxReservedMb\":1024,\"reason\":null,\"updatedAt\":null}}}"));
+	TestTrue(TEXT("the defaults read succeeded"), Defaults.bOk);
+	TestFalse(TEXT("no operator set them"), Defaults.bOperatorSet);
+	TestFalse(TEXT("the organization is not funded"), Defaults.bFunded);
+	TestTrue(TEXT("a null reason is empty"), Defaults.Reason.IsEmpty());
+	TestTrue(TEXT("a null date is empty"), Defaults.UpdatedAt.IsEmpty());
+	return true;
+}
+
+// The operator's reason is server text bound for a log line and a card, and a number past int64 must not wrap.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyNativeComputeCeilingBoundsItsReasonAndNumbersTest,
+	"CrowdySDK.CrowdyCppBridge.ComputeCeilingBoundsItsReasonAndNumbers", CrowdyNativeExecTestFlags)
+bool FCrowdyNativeComputeCeilingBoundsItsReasonAndNumbersTest::RunTest(const FString& Parameters)
+{
+	const FString Long = FString::ChrN(600, TEXT('x'));
+	const FCrowdyCppComputeCeiling Read = FetchCeilingAnswering(FString::Printf(
+		TEXT("{\"data\":{\"orgComputeCeiling\":{\"orgId\":\"77\",\"maxInstances\":1e300,\"maxReservedMb\":-1e300,"
+			"\"reason\":\"one\\nline\\t\\t two %s\"}}}"), *Long));
+	TestTrue(TEXT("the read succeeded"), Read.bOk);
+	TestTrue(TEXT("the reason is one line, each run of blanks one space"), Read.Reason.StartsWith(TEXT("one line two xxx"), ESearchCase::CaseSensitive));
+	TestEqual(TEXT("and is cut at 500 bytes"), Read.Reason.Len(), 500);
+	TestEqual(TEXT("a number past the top of int64 reads as the top"), Read.MaxInstances, MAX_int64);
+	TestEqual(TEXT("and one past the bottom as the bottom"), Read.MaxReservedMb, MIN_int64);
+	return true;
+}
+
+// A role without the permission is answered FORBIDDEN, and the result carries that code for the Studio to word plainly.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyNativeComputeCeilingForbiddenCarriesItsCodeTest,
+	"CrowdySDK.CrowdyCppBridge.ComputeCeilingForbiddenCarriesItsCode", CrowdyNativeExecTestFlags)
+bool FCrowdyNativeComputeCeilingForbiddenCarriesItsCodeTest::RunTest(const FString& Parameters)
+{
+	const FCrowdyCppComputeCeiling Refused = FetchCeilingAnswering(
+		TEXT("{\"errors\":[{\"message\":\"missing permission view_compute_diagnostics\",\"extensions\":{\"code\":\"FORBIDDEN\"}}],\"data\":null}"));
+	TestFalse(TEXT("the read failed"), Refused.bOk);
+	TestEqualSensitive(TEXT("the code is carried"), Refused.ErrorCode, FString(TEXT("FORBIDDEN")));
+	return true;
+}
+
+// Removing managed players refuses none or more than one call takes before any request, and maps each id's outcome.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyNativeRemoveManagedPlayersTest,
+	"CrowdySDK.CrowdyCppBridge.RemoveManagedPlayers", CrowdyNativeExecTestFlags)
+bool FCrowdyNativeRemoveManagedPlayersTest::RunTest(const FString& Parameters)
+{
+	const auto Remove = [](const TArray<FString>& Ids, FString& OutRequestUrl)
+	{
+		FCrowdyCppManagedPlayersRemoved Result;
+		const TSharedPtr<FCrowdyCppClient> Client = FCrowdyCppClient::MakeForTest(
+			TEXT("{\"data\":{\"deleteManagedPlayers\":{\"deleted\":1,\"notFound\":1,\"held\":1,\"players\":["
+				"{\"externalId\":\"alpha\",\"outcome\":\"DELETED\"},{\"externalId\":\"beta\",\"outcome\":\"NOT_FOUND\"},{\"externalId\":\"gamma\",\"outcome\":\"LEGAL_HOLD\"}]}}}"), 200);
+		if (!Client.IsValid())
+		{
+			return Result;
+		}
+		Client->SetManagementToken(TEXT("identity-bearer"));
+		Client->RemoveManagedPlayers(77, Ids, [&Result](FCrowdyCppManagedPlayersRemoved In) { Result = MoveTemp(In); });
+		Client->Poll();
+		FString Authorization;
+		Client->GetLastTestRequest(OutRequestUrl, Authorization);
+		return Result;
+	};
+
+	FString Url;
+	const FCrowdyCppManagedPlayersRemoved None = Remove(TArray<FString>(), Url);
+	TestFalse(TEXT("no ids is refused"), None.bOk);
+	TestTrue(TEXT("no request was sent for no ids"), Url.IsEmpty());
+
+	TArray<FString> TooMany;
+	for (int32 Index = 0; Index <= FCrowdyCppClient::MaxRemoveManagedPlayers; ++Index)
+	{
+		TooMany.Add(FString::Printf(TEXT("p%d"), Index));
+	}
+	TestEqual(TEXT("the batch is one over the limit"), TooMany.Num(), 101);
+	const FCrowdyCppManagedPlayersRemoved Over = Remove(TooMany, Url);
+	TestFalse(TEXT("101 ids is refused"), Over.bOk);
+	TestTrue(TEXT("no request was sent for 101 ids"), Url.IsEmpty());
+	TestFalse(TEXT("the refusal names no id"), Over.ErrorMessage.Contains(TEXT("p100")));
+
+	const FCrowdyCppManagedPlayersRemoved Done = Remove({ TEXT("alpha"), TEXT("beta"), TEXT("gamma") }, Url);
+	TestTrue(TEXT("the removal succeeded"), Done.bOk);
+	TestEqual(TEXT("deleted"), Done.Deleted, 1);
+	TestEqual(TEXT("not found"), Done.NotFound, 1);
+	TestEqual(TEXT("held"), Done.Held, 1);
+	if (!TestEqual(TEXT("one row per id"), Done.Players.Num(), 3))
+	{
+		return false;
+	}
+	TestEqualSensitive(TEXT("the first id"), Done.Players[0].ExternalId, FString(TEXT("alpha")));
+	TestTrue(TEXT("the first outcome"), Done.Players[0].Outcome == ECrowdyCppManagedPlayerOutcome::Deleted);
+	TestTrue(TEXT("the second outcome"), Done.Players[1].Outcome == ECrowdyCppManagedPlayerOutcome::NotFound);
+	TestTrue(TEXT("the third outcome"), Done.Players[2].Outcome == ECrowdyCppManagedPlayerOutcome::LegalHold);
+	return true;
+}
+
 // A failure the bridge decides itself says why, rather than leaving CrowdyCPP's "no host for this app".
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyNativeExecDialWithoutTokenSaysWhyTest,
 	"CrowdySDK.CrowdyCppBridge.ExecDialWithoutTokenSaysWhy", CrowdyNativeExecTestFlags)

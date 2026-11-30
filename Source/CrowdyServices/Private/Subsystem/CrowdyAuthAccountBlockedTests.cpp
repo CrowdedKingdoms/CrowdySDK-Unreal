@@ -435,4 +435,101 @@ bool FCrowdyRuntimeGateNoGateAnswerKeepsAPauseRaisedElsewhereTest::RunTest(const
 	return true;
 }
 
+// TOKEN_EXPIRED arrives unsigned, so it is answered with a refresh that names the current server (which keeps the
+// player there while the token is good) at most once every 30 s; only the refresh failing re-mints.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyTokenExpiredRefreshesFirstTest,
+	"CrowdySDK.Auth.TokenExpiredRefreshesFirstAndIsPaced", BlockedTestFlags)
+
+bool FCrowdyTokenExpiredRefreshesFirstTest::RunTest(const FString& Parameters)
+{
+	FBlockedRig Rig(0);
+	if (!TestTrue(TEXT("the scripted client was built"), Rig.Client.IsValid()))
+	{
+		return false;
+	}
+
+	Rig.Auth->RecoverExpiredAppToken();
+	FString Body;
+	Rig.Client->GetLastTestRequestBody(Body);
+	TestTrue(TEXT("a TOKEN_EXPIRED is answered with a refresh"), Body.Contains(TEXT("refreshAppToken")));
+	TestFalse(TEXT("not a re-mint"), Body.Contains(TEXT("mintAppToken")));
+	Rig.Drain();
+
+	Rig.Auth->RecoverExpiredAppToken();
+	TestEqual(TEXT("a second one inside 30 s sends nothing"), Rig.Client->NumPendingRequests(), 0);
+
+	Rig.Auth->ResetExpiryPacingForTest();
+	Rig.Auth->RecoverExpiredAppToken();
+	TestEqual(TEXT("one after the window is answered again"), Rig.Client->NumPendingRequests(), 1);
+	Rig.Drain();
+
+	Rig.Auth->ClearSavedSession();
+	Rig.Session->SetSessionToken(TEXT("session-abc"));
+	Rig.Session->SetGameToken(TEXT("app-old"));
+	Rig.Auth->RecoverExpiredAppToken();
+	TestEqual(TEXT("a sign-out forgets the window, so the next player's first one is answered"),
+		Rig.Client->NumPendingRequests(), 1);
+	Rig.Drain();
+	return true;
+}
+
+// A refresh refused for its bearer says nothing about the currentServer argument, so repeated expiries never stop
+// later refreshes from naming the server; the Game API's own refusal of the token re-mints at once, unpaced.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyTokenExpiredKeepsNamingTheServerTest,
+	"CrowdySDK.Auth.TokenExpiredKeepsNamingTheServer", BlockedTestFlags)
+
+bool FCrowdyTokenExpiredKeepsNamingTheServerTest::RunTest(const FString& Parameters)
+{
+	const TCHAR* const LapsedAnswer = TEXT(
+		"{\"errors\":[{\"message\":\"Token expired.\",\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}],\"data\":null}");
+	FBlockedRig Rig(0);
+	if (!TestTrue(TEXT("the scripted client was built"), Rig.Client.IsValid()))
+	{
+		return false;
+	}
+	Rig.Session->SetReplicationServer(TEXT("10.0.0.5"), 7000);
+	AddExpectedMessage(TEXT("refreshAppToken failed"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 0, false);
+	for (int32 Expiry = 0; Expiry < 3; ++Expiry)
+	{
+		Rig.Client->SetTestResponseScript({TPair<int32, FString>(401, FString(LapsedAnswer))});
+		Rig.Auth->ResetExpiryPacingForTest();
+		Rig.Auth->RecoverExpiredAppToken();
+		FString Body;
+		Rig.Client->GetLastTestRequestBody(Body);
+		TestTrue(TEXT("each expiry's refresh names the current server"), Body.Contains(TEXT("10.0.0.5")));
+		Rig.Drain();
+	}
+	TestFalse(TEXT("bearer refusals never stop naming the server"), Rig.Auth->IsServerNamingDisabledForTest());
+
+	// An API that refuses the argument itself does stop it, after two refusals in a row.
+	const TCHAR* const ArgumentRefused = TEXT(
+		"{\"errors\":[{\"message\":\"Unknown argument currentServer.\",\"extensions\":{\"code\":\"GRAPHQL_VALIDATION_FAILED\"}}],\"data\":null}");
+	for (int32 Refusal = 0; Refusal < 2; ++Refusal)
+	{
+		TestFalse(TEXT("fewer than two argument refusals keep naming the server"), Rig.Auth->IsServerNamingDisabledForTest());
+		Rig.Client->SetTestResponseScript({TPair<int32, FString>(400, FString(ArgumentRefused))});
+		Rig.Auth->RefreshAppToken();
+		Rig.Drain();
+	}
+	TestTrue(TEXT("two argument refusals stop naming the server"), Rig.Auth->IsServerNamingDisabledForTest());
+	Rig.Client->SetTestResponseScript({TPair<int32, FString>(400, FString(ArgumentRefused))});
+	Rig.Auth->RefreshAppToken();
+	TestEqual(TEXT("the next refresh is sent"), Rig.Client->NumPendingRequests(), 1);
+	FString Unnamed;
+	Rig.Client->GetLastTestRequestBody(Unnamed);
+	TestTrue(TEXT("as a refresh"), Unnamed.Contains(TEXT("refreshAppToken")));
+	TestFalse(TEXT("and it leaves the server out"), Unnamed.Contains(TEXT("10.0.0.5")));
+	Rig.Drain();
+
+	Rig.Auth->RecoverExpiredAppToken();
+	TestEqual(TEXT("inside the window a realtime TOKEN_EXPIRED sends nothing"), Rig.Client->NumPendingRequests(), 0);
+	Rig.Auth->RecoverRejectedAppToken();
+	TestEqual(TEXT("but the Game API's own refusal is answered at once"), Rig.Client->NumPendingRequests(), 1);
+	FString Body;
+	Rig.Client->GetLastTestRequestBody(Body);
+	TestTrue(TEXT("with a re-mint"), Body.Contains(TEXT("mintAppToken")));
+	Rig.Drain();
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

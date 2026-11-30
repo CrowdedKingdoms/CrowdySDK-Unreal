@@ -138,6 +138,7 @@ void UCrowdyGameSession::SetAccessEnded(const FString& Reason, const FString& Bl
 	bAccessEnded = true;
 	AccessEndedReason = Reason;
 	AccessBlockedUntil = BlockedUntil;
+	ClearNotPresent();
 	OnAccessEnded.Broadcast(Reason, BlockedUntil);
 }
 
@@ -146,4 +147,43 @@ void UCrowdyGameSession::ClearAccessEnded()
 	bAccessEnded = false;
 	AccessEndedReason.Empty();
 	AccessBlockedUntil.Empty();
+}
+
+void UCrowdyGameSession::EndSignIn()
+{
+	bSignedIn = false;
+	ClearNotPresent();
+}
+
+bool UCrowdyGameSession::GetNotPresentChunk(int64& ChunkX, int64& ChunkY, int64& ChunkZ) const
+{
+	ChunkX = NotPresentChunk.X;
+	ChunkY = NotPresentChunk.Y;
+	ChunkZ = NotPresentChunk.Z;
+	return bNotPresent;
+}
+
+void UCrowdyGameSession::SetPresence(const bool bPresent, const FInt64Vector Chunk, const ECrowdyPresenceChange Reason)
+{
+	const bool bChanges = bPresent
+		? bNotPresent && NotPresentChunk == Chunk
+		: !bNotPresent || NotPresentChunk != Chunk;
+	if (!bChanges)
+	{
+		return;
+	}
+	bNotPresent = !bPresent;
+	NotPresentChunk = bPresent ? FInt64Vector(0, 0, 0) : Chunk;
+	OnPresenceChanged.Broadcast(bPresent, Chunk.X, Chunk.Y, Chunk.Z, Reason);
+}
+
+void UCrowdyGameSession::ClearNotPresent()
+{
+	SetPresence(true, NotPresentChunk, ECrowdyPresenceChange::Stopped);
+}
+
+void UCrowdyGameSession::ForgetNotPresent()
+{
+	bNotPresent = false;
+	NotPresentChunk = FInt64Vector(0, 0, 0);
 }

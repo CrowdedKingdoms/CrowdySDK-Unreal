@@ -46,6 +46,31 @@ namespace
 		return ECrowdyCppConnState::Idle;
 	}
 
+	ECrowdyCppNotPresentEnd ToUnrealNotPresentEnd(const crowdy::replication::NotPresentEnd Why)
+	{
+		switch (Why)
+		{
+		case crowdy::replication::NotPresentEnd::Accepted: return ECrowdyCppNotPresentEnd::Accepted;
+		case crowdy::replication::NotPresentEnd::Moved:    return ECrowdyCppNotPresentEnd::Moved;
+		case crowdy::replication::NotPresentEnd::Stopped:  return ECrowdyCppNotPresentEnd::Stopped;
+		}
+		return ECrowdyCppNotPresentEnd::Stopped;
+	}
+
+	/** Borrows the report's id, so the result lives no longer than the report. */
+	FCrowdyCppNotPresent ToNotPresent(const crowdy::replication::ActorNotPresent& Report)
+	{
+		FCrowdyCppNotPresent Out;
+		Out.Uuid = TArrayView<const uint8>(reinterpret_cast<const uint8*>(Report.uuid.data()),
+			static_cast<int32>(Report.uuid.size()));
+		Out.ChunkX = Report.chunk.x;
+		Out.ChunkY = Report.chunk.y;
+		Out.ChunkZ = Report.chunk.z;
+		Out.Sequence = Report.sequence;
+		Out.bVerified = Report.verified;
+		return Out;
+	}
+
 	/** True while the connection has a socket to work with, which is the only time pumping or sending achieves anything. */
 	bool IsLiveState(const crowdy::replication::ConnState State)
 	{
@@ -120,6 +145,14 @@ namespace
 
 		crowdy::Result<crowdy::replication::Assignment> assignServer() override
 		{
+			crowdy::replication::AssignmentFailure Unused;
+			return assignServerOrSayWhy(Unused);
+		}
+
+		/** The library bounds what this fills in (one line, 500 bytes, a 30 second wait) before it keeps or logs it. */
+		crowdy::Result<crowdy::replication::Assignment> assignServerOrSayWhy(
+			crowdy::replication::AssignmentFailure& Why) override
+		{
 			if (IsAborting())
 			{
 				return crowdy::Errc::Closed;
@@ -158,8 +191,13 @@ namespace
 
 			if (!Answer.bOk)
 			{
-				UE_LOG(LogCrowdyCpp, Warning, TEXT("Replication: server assignment failed: %s"),
-					*TruncateForLog(Answer.ErrorMessage));
+				Why.code = std::string(TCHAR_TO_UTF8(*Answer.ErrorCode));
+				Why.message = std::string(TCHAR_TO_UTF8(*Answer.ErrorMessage));
+				Why.retryAfterMs = Answer.RetryAfterMs;
+				const crowdy::ApiFailure Logged = crowdy::bounded(Why);
+				UE_LOG(LogCrowdyCpp, Warning, TEXT("Replication: server assignment failed (%s, retry after %lld ms): %s"),
+					Logged.code.empty() ? TEXT("no code") : UTF8_TO_TCHAR(Logged.code.c_str()),
+					static_cast<int64>(Logged.retryAfterMs), *TruncateForLog(UTF8_TO_TCHAR(Logged.message.c_str())));
 				return crowdy::Errc::Rejected;
 			}
 
@@ -1013,6 +1051,7 @@ TSharedPtr<FCrowdyCppReplication> FCrowdyCppReplication::Make(const FCrowdyCppRe
 		FCrowdyCppSendError Reported;
 		Reported.Sequence = Error.sequence;
 		Reported.ErrorCode = static_cast<uint8>(Error.code);
+		Reported.bKeepalive = Error.keepalive;
 		Reported.bAttributed = Attributed.bUsed;
 		if (Attributed.bUsed)
 		{
@@ -1037,6 +1076,41 @@ TSharedPtr<FCrowdyCppReplication> FCrowdyCppReplication::Make(const FCrowdyCppRe
 		catch (...)
 		{
 			UE_LOG(LogCrowdyCpp, Error, TEXT("Replication: an error handler threw a non-standard exception."));
+		}
+	};
+
+	Forward.notPresent = [Raw](const crowdy::replication::ActorNotPresent& Report)
+	{
+		if (!Raw->ActiveHandlers.OnNotPresent)
+		{
+			return;
+		}
+
+		try
+		{
+			Raw->ActiveHandlers.OnNotPresent(ToNotPresent(Report));
+		}
+		catch (...)
+		{
+			UE_LOG(LogCrowdyCpp, Error, TEXT("Replication: a not-present handler threw."));
+		}
+	};
+
+	Forward.notPresentEnded = [Raw](const crowdy::replication::ActorNotPresent& Report,
+		const crowdy::replication::NotPresentEnd Why)
+	{
+		if (!Raw->ActiveHandlers.OnNotPresentEnded)
+		{
+			return;
+		}
+
+		try
+		{
+			Raw->ActiveHandlers.OnNotPresentEnded(ToNotPresent(Report), ToUnrealNotPresentEnd(Why));
+		}
+		catch (...)
+		{
+			UE_LOG(LogCrowdyCpp, Error, TEXT("Replication: a not-present-ended handler threw."));
 		}
 	};
 
@@ -1089,17 +1163,17 @@ void FCrowdyCppReplication::SetHandlers(FCrowdyCppReplicationHandlers Handlers)
 	Impl->Handlers = MoveTemp(Handlers);
 }
 
-void FCrowdyCppReplication::SetToken(const FCrowdyCppReplicationToken& Token)
+bool FCrowdyCppReplication::SetToken(const FCrowdyCppReplicationToken& Token)
 {
 	if (Impl->bClosed.load(std::memory_order_acquire) || !Impl->Connection)
 	{
-		return;
+		return false;
 	}
 
 	if (!IsUsableToken(Token))
 	{
 		UE_LOG(LogCrowdyCpp, Warning, TEXT("Replication: refused a token that cannot sign; keeping the current one."));
-		return;
+		return false;
 	}
 
 	try
@@ -1109,10 +1183,41 @@ void FCrowdyCppReplication::SetToken(const FCrowdyCppReplicationToken& Token)
 		{
 			Impl->bCapabilitiesDue.store(true, std::memory_order_release);
 		}
+		return true;
 	}
 	catch (...)
 	{
 		UE_LOG(LogCrowdyCpp, Error, TEXT("Replication: installing a token threw."));
+		return false;
+	}
+}
+
+bool FCrowdyCppReplication::IsAssignedTo(const FString& Ip4, const int32 ClientPort) const
+{
+	if (Ip4.IsEmpty() || ClientPort <= 0 || Impl->bClosed.load(std::memory_order_acquire) || !Impl->Connection)
+	{
+		return false;
+	}
+
+	// Read under the connection's own lock, as a reassignment on the network thread may be replacing it.
+	const crowdy::replication::Assignment Current = Impl->Connection->assignmentSnapshot();
+	return Current.clientPort == ClientPort && Current.ip4 == std::string(TCHAR_TO_UTF8(*Ip4));
+}
+
+void FCrowdyCppReplication::RequestReassignment()
+{
+	if (Impl->bClosed.load(std::memory_order_acquire) || !Impl->Connection)
+	{
+		return;
+	}
+
+	try
+	{
+		Impl->Connection->requestReassignment();
+	}
+	catch (...)
+	{
+		UE_LOG(LogCrowdyCpp, Error, TEXT("Replication: requesting a reassignment threw."));
 	}
 }
 
@@ -1723,6 +1828,31 @@ FCrowdyCppSessionAssignment FCrowdyCppReplication::GetAssignment() const
 	catch (...)
 	{
 		UE_LOG(LogCrowdyCpp, Error, TEXT("Replication: reading the assignment threw."));
+	}
+
+	return Out;
+}
+
+FCrowdyCppAssignmentFailure FCrowdyCppReplication::GetLastAssignmentFailure() const
+{
+	FCrowdyCppAssignmentFailure Out;
+	if (!Impl->Connection)
+	{
+		return Out;
+	}
+
+	try
+	{
+		const crowdy::replication::AssignmentFailure Why = Impl->Connection->lastAssignmentFailure();
+		Out.bFailed = Why.failed();
+		Out.Code = FString(UTF8_TO_TCHAR(Why.code.c_str()));
+		Out.Message = FString(UTF8_TO_TCHAR(Why.message.c_str()));
+		Out.RetryAfterMs = Why.retryAfterMs;
+		Out.bPlatformBusy = Why.platformBusy();
+	}
+	catch (...)
+	{
+		UE_LOG(LogCrowdyCpp, Error, TEXT("Replication: reading the assignment failure threw."));
 	}
 
 	return Out;
