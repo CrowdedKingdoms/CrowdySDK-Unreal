@@ -777,6 +777,10 @@ void FCrowdyStudioController::SignOut()
 	Organizations.Reset();
 	Apps.Reset();
 	ClearPlacementCache();
+	ComputeCeiling = FCrowdyCppComputeCeiling();
+	ComputeCeilingNote.Reset();
+	ComputeCeilingOrgId = 0;
+	bComputeCeilingFetching = false;
 	SelectedOrgId = 0;
 	// Cleared before the state below, not after: views compare the app they loaded for against the live selection to
 	// decide whether their own editor panes are stale, and that comparison has to see the selection already gone.
@@ -937,6 +941,97 @@ void FCrowdyStudioController::FetchMyOrganizations()
 			SetStatus(FString::Printf(TEXT("%d organization(s)."), Organizations.Num()), false);
 			OnOrganizationsChanged.Broadcast();
 		});
+}
+
+FString FCrowdyStudioController::DescribeComputeCeilingFailure(const FCrowdyCppComputeCeiling& Result)
+{
+	if (Result.ErrorCode.Equals(TEXT("FORBIDDEN"), ESearchCase::CaseSensitive))
+	{
+		return TEXT("Your role cannot see compute limits");
+	}
+	bool bWasCanceled = false;
+	return DescribeApiFailure(Result.ErrorMessage, bWasCanceled);
+}
+
+void FCrowdyStudioController::ApplyComputeCeiling(int64 OrgId, const FCrowdyCppComputeCeiling& Result)
+{
+	if (OrgId != ComputeCeilingOrgId)
+	{
+		return;
+	}
+	bComputeCeilingFetching = false;
+	ComputeCeiling = Result;
+	ComputeCeilingNote = Result.bOk ? FString() : DescribeComputeCeilingFailure(Result);
+	OnComputeCeilingChanged.Broadcast();
+}
+
+void FCrowdyStudioController::FetchComputeCeiling(int64 OrgId)
+{
+	if (OrgId <= 0)
+	{
+		return;
+	}
+	ComputeCeilingOrgId = OrgId;
+	ComputeCeiling = FCrowdyCppComputeCeiling();
+	ComputeCeilingNote.Reset();
+
+	const TSharedPtr<FCrowdyCppClient> Client = ResolveApiClient(TEXT("orgComputeCeiling"));
+	if (!Client.IsValid())
+	{
+		bComputeCeilingFetching = false;
+		ComputeCeilingNote = ClientUnavailableMessage;
+		OnComputeCeilingChanged.Broadcast();
+		return;
+	}
+
+	bComputeCeilingFetching = true;
+	OnComputeCeilingChanged.Broadcast();
+	BeginRequest();
+	TWeakPtr<FCrowdyStudioController> WeakThis = AsShared();
+	Client->FetchComputeCeiling(OrgId, [WeakThis, OrgId](FCrowdyCppComputeCeiling Result)
+	{
+		const TSharedPtr<FCrowdyStudioController> Self = WeakThis.Pin();
+		if (!Self.IsValid())
+		{
+			return;
+		}
+		Self->EndRequest();
+		Self->ApplyComputeCeiling(OrgId, Result);
+	});
+}
+
+void FCrowdyStudioController::RemoveManagedPlayers(int64 OrgId, const TArray<FString>& ExternalIds,
+	TFunction<void(const FCrowdyCppManagedPlayersRemoved&)> OnDone)
+{
+	FCrowdyCppManagedPlayersRemoved Refused;
+	if (ExternalIds.IsEmpty() || ExternalIds.Num() > FCrowdyCppClient::MaxRemoveManagedPlayers)
+	{
+		Refused.ErrorMessage = FString::Printf(TEXT("Deleting players takes 1 to %d external ids, and was given %d"),
+			FCrowdyCppClient::MaxRemoveManagedPlayers, ExternalIds.Num());
+	}
+	const TSharedPtr<FCrowdyCppClient> Client = Refused.ErrorMessage.IsEmpty() ? ResolveApiClient(TEXT("removeManagedPlayers")) : nullptr;
+	if (!Client.IsValid())
+	{
+		if (Refused.ErrorMessage.IsEmpty())
+		{
+			Refused.ErrorMessage = ClientUnavailableMessage;
+		}
+		OnDone(Refused);
+		return;
+	}
+
+	BeginRequest();
+	TWeakPtr<FCrowdyStudioController> WeakThis = AsShared();
+	Client->RemoveManagedPlayers(OrgId, ExternalIds, [WeakThis, OnDone = MoveTemp(OnDone)](FCrowdyCppManagedPlayersRemoved Result)
+	{
+		const TSharedPtr<FCrowdyStudioController> Self = WeakThis.Pin();
+		if (!Self.IsValid())
+		{
+			return;
+		}
+		Self->EndRequest();
+		OnDone(Result);
+	});
 }
 
 void FCrowdyStudioController::CreateOrganization(const FString& Name, const FString& Slug)

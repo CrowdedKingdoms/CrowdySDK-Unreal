@@ -17,6 +17,7 @@
 #include "Network/UDP/CrowdyCppSendAdapter.h"
 #include "Network/UDP/CrowdyUDPSubsystem.h"
 #include "Network/UDP/FCrowdyUDPEndpoint.h"
+#include "Serialization/CrowdyActorId.h"
 #include "Serialization/FCrowdyMessageParser.h"
 #include "Subsystem/CrowdyGameSession.h"
 
@@ -157,6 +158,12 @@ namespace
 		return Parsed.ToUnixTimestamp() * 1000;
 	}
 
+	/** Whether Actor is the session's own id, whatever the case of its hexadecimal digits. */
+	bool IsLocalPlayerActor(const UCrowdyGameSession& Session, const FCrowdyActorId& Actor)
+	{
+		return Actor.IsSet() && Actor.ToString().Equals(Session.GetUUID(), ESearchCase::IgnoreCase);
+	}
+
 	/**
 	 * Wait for work queued on the game thread, from a thread that is not the game thread.
 	 *
@@ -270,6 +277,8 @@ namespace
 							}
 
 							Answer.ErrorMessage = Result.ErrorMessage;
+							Answer.ErrorCode = Result.ErrorCode;
+							Answer.RetryAfterMs = FMath::Max<int64>(Result.RetryAfterMs.Get(0), 0);
 							Finish(MoveTemp(Answer));
 							return;
 						}
@@ -457,6 +466,11 @@ void UCrowdyCppReplicationSubsystem::Deinitialize()
 	// detach.
 	DisarmLocalDelivery();
 
+	// Quietly, so nothing tells a game being torn down that its player became present.
+	if (UCrowdyGameSession* Session = ResolveGameSession())
+	{
+		Session->ForgetNotPresent();
+	}
 	SetConnection(nullptr);
 	SetReceiveTarget(nullptr, nullptr, nullptr);
 
@@ -539,6 +553,12 @@ void UCrowdyCppReplicationSubsystem::SetConnection(TSharedPtr<FCrowdyCppReplicat
 	if (!Retiring.IsValid())
 	{
 		return;
+	}
+
+	// The retiring connection's reports go with it; the next one makes its own.
+	if (UCrowdyGameSession* Session = ResolveGameSession())
+	{
+		Session->ClearNotPresent();
 	}
 
 	// Held over when this call came from inside delivery. Disposing there would destroy the handler that is running,
@@ -689,12 +709,35 @@ bool UCrowdyCppReplicationSubsystem::InstallToken(const FString& Token, const in
 	Material.GameTokenId = GameTokenId;
 	Material.ExpiresAtEpochMs = ParseExpiryEpochMs(ExpiresAtIso8601);
 
-	Installed->SetToken(Material);
+	if (!Installed->SetToken(Material))
+	{
+		return true;
+	}
 
 	// Kept in step with what the connection is signing with, so a later request carrying this same token is
 	// recognised as a reconnect rather than rebuilding a connection that is already using it.
 	OpenedWithToken = Token;
+
+	// The connection does not chase its own expiry, so it moves only when told: it stays only while connected to the
+	// server this token is authorized on. A connect still under way may have been assigned with the token before this
+	// one, so it is followed by a move; a connection not running drops the request at its next connect.
+	const UCrowdyGameSession* Session = ResolveGameSession();
+	const bool bAssignedWhereAuthorized = Session
+		&& Installed->IsAssignedTo(Session->GetAppTokenAuthorizedServerIp4(), Session->GetAppTokenAuthorizedServerClientPort());
+	if (KeepsServerAfterInstall(Installed->GetState(), bAssignedWhereAuthorized))
+	{
+		return true;
+	}
+
+	UE_CLOG(CrowdyNetTrace::Net(), LogCrowdyNet, Log,
+		TEXT("The installed app token is not authorized on a server this connection is connected to, so it will re-assign."));
+	Installed->RequestReassignment();
 	return true;
+}
+
+bool UCrowdyCppReplicationSubsystem::KeepsServerAfterInstall(const ECrowdyCppConnState State, const bool bAssignedWhereAuthorized)
+{
+	return State == ECrowdyCppConnState::Connected && bAssignedWhereAuthorized;
 }
 
 void UCrowdyCppReplicationSubsystem::SetOwnMediaEcho(const bool bOn)
@@ -808,6 +851,11 @@ void UCrowdyCppReplicationSubsystem::ApplySpeakers(FCrowdyCppReplication& Target
 
 void UCrowdyCppReplicationSubsystem::ApplyConnectionState(const ECrowdyCppConnState State)
 {
+	if (State == ECrowdyCppConnState::Failed)
+	{
+		ReportConnectFailed();
+	}
+
 	UCrowdyUDPSubsystem* Udp = ReceiveStats.Get();
 	if (!Udp)
 	{
@@ -929,11 +977,13 @@ void UCrowdyCppReplicationSubsystem::InstallReceiveHandlers(const TSharedPtr<FCr
 			return;
 		}
 
+		// Repeated every few seconds wherever the player has no access, and reported once through OnNotPresent instead.
+		const bool bKeepaliveRefused = Error.bKeepalive && FCrowdyCppReplication::IsUnauthorizedErrorCode(Error.ErrorCode);
 		if (FCrowdyCppReplication::IsAppPausedErrorCode(Error.ErrorCode))
 		{
 			Self->NoteAppPausedByServer();
 		}
-		else
+		else if (!bKeepaliveRefused)
 		{
 			Self->ReportSendError(Error);
 		}
@@ -946,6 +996,22 @@ void UCrowdyCppReplicationSubsystem::InstallReceiveHandlers(const TSharedPtr<FCr
 		// Held here rather than inside the builder, because the frame borrows these two octets.
 		const uint8 Body[] = { Error.Sequence, Error.ErrorCode };
 		Self->DeliverFrame(CrowdyCppInboundFrame::FromError(Body));
+	};
+
+	Handlers.OnNotPresent = [WeakThis](const FCrowdyCppNotPresent& Report)
+	{
+		if (UCrowdyCppReplicationSubsystem* Self = WeakThis.Get())
+		{
+			Self->NoteNotPresent(Report);
+		}
+	};
+
+	Handlers.OnNotPresentEnded = [WeakThis](const FCrowdyCppNotPresent& Report, const ECrowdyCppNotPresentEnd Why)
+	{
+		if (UCrowdyCppReplicationSubsystem* Self = WeakThis.Get())
+		{
+			Self->NoteNotPresentEnded(Report, Why);
+		}
 	};
 
 	Handlers.OnSendReceipt = [WeakThis](const FCrowdyCppSendReceipt& Receipt)
@@ -1370,6 +1436,66 @@ bool UCrowdyCppReplicationSubsystem::TickAppPausedExpiry(float DeltaTime)
 	AppPausedTickerHandle.Reset();
 	Session->SetAppPaused(false, FString());
 	return false;
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+void UCrowdyCppReplicationSubsystem::SetGameSessionForTest(UCrowdyGameSession* Session)
+{
+	GameSessionForTest = Session;
+}
+#endif
+
+UCrowdyGameSession* UCrowdyCppReplicationSubsystem::ResolveGameSession() const
+{
+#if WITH_DEV_AUTOMATION_TESTS
+	if (UCrowdyGameSession* Override = GameSessionForTest.Get())
+	{
+		return Override;
+	}
+#endif
+	const UGameInstance* Instance = GetGameInstance();
+	return Instance ? Instance->GetSubsystem<UCrowdyGameSession>() : nullptr;
+}
+
+void UCrowdyCppReplicationSubsystem::NoteNotPresent(const FCrowdyCppNotPresent& Report)
+{
+	const FCrowdyActorId Actor = FCrowdyActorId::FromOctets(Report.Uuid);
+	UCrowdyGameSession* Session = ResolveGameSession();
+	if (!Session || !IsLocalPlayerActor(*Session, Actor))
+	{
+		UE_CLOG(CrowdyNetTrace::Net(), LogCrowdyNet, Log, TEXT("The server does not place actor %s in chunk (%lld, %lld, %lld), where it has no access."),
+			*Actor.ToString(), Report.ChunkX, Report.ChunkY, Report.ChunkZ);
+		return;
+	}
+
+	UE_LOG(LogCrowdyNet, Warning,
+		TEXT("The player has no access in chunk (%lld, %lld, %lld), so the server does not place actor %s there: nobody there sees it and nothing of the place arrives. It is placed within seconds once access is granted."),
+		Report.ChunkX, Report.ChunkY, Report.ChunkZ, *Actor.ToString());
+	Session->SetPresence(false, FInt64Vector(Report.ChunkX, Report.ChunkY, Report.ChunkZ), ECrowdyPresenceChange::NoAccess);
+}
+
+void UCrowdyCppReplicationSubsystem::NoteNotPresentEnded(const FCrowdyCppNotPresent& Report, const ECrowdyCppNotPresentEnd Why)
+{
+	const ECrowdyPresenceChange Change = Why == ECrowdyCppNotPresentEnd::Accepted ? ECrowdyPresenceChange::Accepted
+		: Why == ECrowdyCppNotPresentEnd::Moved ? ECrowdyPresenceChange::Moved
+		: ECrowdyPresenceChange::Stopped;
+	const FCrowdyActorId Actor = FCrowdyActorId::FromOctets(Report.Uuid);
+	UE_CLOG(CrowdyNetTrace::Net(), LogCrowdyNet, Log, TEXT("Actor %s is no longer refused in chunk (%lld, %lld, %lld): %s."),
+		*Actor.ToString(), Report.ChunkX, Report.ChunkY, Report.ChunkZ,
+		*StaticEnum<ECrowdyPresenceChange>()->GetNameStringByValue(static_cast<int64>(Change)));
+
+	UCrowdyGameSession* Session = ResolveGameSession();
+	if (!Session || !IsLocalPlayerActor(*Session, Actor))
+	{
+		return;
+	}
+	Session->SetPresence(true, FInt64Vector(Report.ChunkX, Report.ChunkY, Report.ChunkZ), Change);
+}
+
+void UCrowdyCppReplicationSubsystem::ReportConnectFailed()
+{
+	const TSharedPtr<FCrowdyCppReplication> Failed = GetConnection();
+	OnConnectFailed.Broadcast(Failed.IsValid() ? Failed->GetLastAssignmentFailure() : FCrowdyCppAssignmentFailure());
 }
 
 void UCrowdyCppReplicationSubsystem::ReportNetworkStats(const FCrowdyCppReplication& Polled)

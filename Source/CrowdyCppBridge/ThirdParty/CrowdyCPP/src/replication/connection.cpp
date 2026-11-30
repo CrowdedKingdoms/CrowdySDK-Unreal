@@ -1,6 +1,7 @@
 #include "crowdy/replication/connection.hpp"
 
 #include "crowdy/media/video_frames.hpp"
+#include "dispatch.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -97,27 +98,48 @@ void Connection::signalEvents() {
   config_.onEventsReady();
 }
 
+Status Connection::failAssignment(AssignmentFailure why) {
+  const Status failed = why.error;
+  std::lock_guard lock(assignmentMutex_);
+  // A session provider's account of what a server said: bounded before it is kept or logged.
+  assignmentFailure_ = bounded(std::move(why));
+  return failed;
+}
+
+AssignmentFailure Connection::lastAssignmentFailure() const {
+  std::lock_guard lock(assignmentMutex_);
+  return assignmentFailure_;
+}
+
 Status Connection::doAssign() {
-  auto assigned = provider_->assignServer();
-  if (!assigned.ok()) return assigned.error();
+  AssignmentFailure why;
+  auto assigned = provider_->assignServerOrSayWhy(why);
+  if (!assigned.ok()) {
+    why.error = assigned.error();
+    return failAssignment(std::move(why));
+  }
   const Assignment endpoint = assigned.value();
 
-  const std::string& host =
-      (config_.preferIpv6 && !endpoint.ip6.empty()) ? endpoint.ip6 : endpoint.ip4;
-  if (host.empty() || endpoint.clientPort <= 0) return Errc::Rejected;
+  const std::string& host = connectAddress(endpoint, config_.preferIpv6);
+  if (host.empty() || endpoint.clientPort <= 0) {
+    return failAssignment({Errc::Rejected, {}, 0, "the assignment names no server"});
+  }
 
   Status st = socket_.open(host, endpoint.clientPort, config_.socketRecvBufferBytes,
                            config_.socketSendBufferBytes);
-  if (!st.ok()) return st;
+  if (!st.ok()) return failAssignment({st.code, {}, 0, "the socket to the assigned server did not open"});
   {
     std::lock_guard lock(assignmentMutex_);
     assignment_ = endpoint;
+    assignmentFailure_ = AssignmentFailure{};
   }
 
   readyAtMs_ = clock_.monotonicMillis() + config_.sessionReadyWaitMs;
-  lastRecvMs_ = 0;
-  lastSendMs_ = 0;
+  lastVerifiedMs_.store(clock_.monotonicMillis(), std::memory_order_relaxed);
+  lastRecvMs_.store(0, std::memory_order_relaxed);
+  lastSendMs_.store(0, std::memory_order_relaxed);
   lastCapsMs_ = 0;  // a new server knows nothing about us
+  presenceRestart();
   {
     // A new nonce per assignment, so a control frame bound to an earlier one is refused.
     std::uint64_t nonce = 0;
@@ -167,7 +189,13 @@ Status Connection::connect() {
 
 void Connection::disconnect() {
   running_.store(false, std::memory_order_release);
-  if (netThread_.joinable()) netThread_.join();
+  if (netThread_.joinable()) {
+    // The network thread ends its receive pass at the batch in hand (receiveBatch), so this
+    // wait does not depend on what is still arriving.
+    if (logger_.enabled(core::LogLevel::Debug))
+      logger_.log(core::LogLevel::Debug, "disconnect: stopping the network thread");
+    netThread_.join();
+  }
   // Whatever the last frame queued goes out before the socket does.
   (void)flushSends();
   socket_.close();
@@ -189,7 +217,7 @@ void Connection::disconnect() {
 Status Connection::sendDatagram(const std::uint8_t* data, std::size_t len) {
   Status st = socket_.send(Bytes(data, len));
   if (st.ok()) {
-    lastSendMs_ = clock_.monotonicMillis();
+    lastSendMs_.store(clock_.monotonicMillis(), std::memory_order_relaxed);
     std::lock_guard lock(statsMutex_);
     ++stats_.datagramsSent;
     stats_.bytesSent += len;
@@ -198,13 +226,56 @@ Status Connection::sendDatagram(const std::uint8_t* data, std::size_t len) {
   // A deferred datagram never reached the wire, so it must not advance
   // lastSendMs_: the silence watchdog reassigns when sends are flowing and
   // nothing comes back, and backpressure is not traffic going out.
-  std::lock_guard lock(statsMutex_);
-  if (st.code == Errc::WouldBlock) {
-    ++stats_.sendsDeferred;
-  } else {
-    ++stats_.sendsFailed;
+  {
+    std::lock_guard lock(statsMutex_);
+    if (st.code == Errc::WouldBlock) {
+      ++stats_.sendsDeferred;
+    } else {
+      ++stats_.sendsFailed;
+    }
+  }
+  // A fault the socket reported (not a full buffer, and not a socket that is closed between
+  // two servers) is named, with the operating system's code, at the first and then at every
+  // doubling of their count: enough to say which fault it is without a line per datagram.
+  if (st.code == Errc::SocketError) {
+    const std::uint64_t faults = socketFaults_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((faults & (faults - 1)) == 0 && logger_.enabled(core::LogLevel::Warn)) {
+      logger_.log(core::LogLevel::Warn,
+                  "a datagram could not be sent: SocketError, system error " +
+                      std::to_string(socket_.lastSendFault()) + " (" + std::to_string(faults) +
+                      " so far)");
+    }
   }
   return st;
+}
+
+void Connection::fleetSessionReleased(std::uint8_t reason) {
+  if (fleet_->sessionReleased) fleet_->sessionReleased(reason);
+  Event e;
+  e.kind = Event::Kind::Fleet;
+  e.data[0] = static_cast<std::uint8_t>(MessageType::CommandSessionReleasedBound);
+  e.data[1] = reason;
+  e.len = 2;
+  e.verified = true;
+  if (ring_.tryPush(e)) signalEvents();
+}
+
+void Connection::countNotOwn(bool wrongApp, const wire::LongSpatialView& view) {
+  std::uint64_t count = 0;
+  {
+    std::lock_guard lock(statsMutex_);
+    count = wrongApp ? ++stats_.wrongApp : ++stats_.unsignedNotifications;
+  }
+  if ((count & (count - 1)) != 0 || !logger_.enabled(core::LogLevel::Warn)) return;
+  logger_.log(core::LogLevel::Warn,
+              std::string(wrongApp ? "dropped a notification of another app: app "
+                                   : "dropped a notification nothing signed: app ") +
+                  std::to_string(view.appId) + ", message type " +
+                  std::to_string(static_cast<int>(view.type)) + ", chunk (" +
+                  std::to_string(view.chunk.x) + ", " + std::to_string(view.chunk.y) + ", " +
+                  std::to_string(view.chunk.z) + "), " + std::to_string(count) +
+                  " so far. The realtime server should never send a session this: "
+                  "report it to Crowded Kingdoms");
 }
 
 void Connection::countMessageSent(std::uint8_t type) {
@@ -320,7 +391,8 @@ int Connection::receiveWaitMs(int maxWaitMs) {
   return remaining < maxWaitMs ? static_cast<int>(remaining) : maxWaitMs;
 }
 
-Result<std::uint8_t> Connection::sendLongSpatial(MessageType type, const SpatialSend& p) {
+Result<std::uint8_t> Connection::sendLongSpatial(MessageType type, const SpatialSend& p,
+                                                 Sender as) {
   if (!socket_.isOpen()) return Errc::NotConnected;
   // One lock for everything the token owns: the id, the key and the pre-keyed
   // MAC used to sign with it. Reading them separately took the same lock twice
@@ -338,8 +410,9 @@ Result<std::uint8_t> Connection::sendLongSpatial(MessageType type, const Spatial
   params.decay = p.decay;
   params.uuid = p.uuid;
   params.payload = p.payload;
-  params.gameTokenId = creds.gameTokenId;
-  params.sequence = nextSequence();
+  params.gameTokenId = as != nullptr ? *as : creds.gameTokenId;
+  const std::uint32_t number = nextSendNumber();
+  params.sequence = static_cast<std::uint8_t>(number);
 
   std::uint8_t buf[wire::kMaxDatagramSize];
   auto n = wire::encodeLongSpatial(crypto_, params, creds.token, MutableBytes(buf, sizeof(buf)),
@@ -348,7 +421,154 @@ Result<std::uint8_t> Connection::sendLongSpatial(MessageType type, const Spatial
   Status st = transmit(buf, n.value());
   if (!st.ok()) return st.code;
   noteGameplaySend(type, p);
+  const std::int64_t player = params.gameTokenId != creds.gameTokenId ? params.gameTokenId : 0;
+  if (type == MessageType::ClientActorHeartbeat) {
+    noteKeepaliveSent(number, player, p);
+  } else if (type == MessageType::ActorUpdateRequest &&
+             notPresentCount_.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+    noteActorUpdateSent(player, p);
+  }
+  if (fleet_ && fleet_->sent) fleet_->sent(params.sequence, player);
   return params.sequence;
+}
+
+// ---------------------------------------------------------------------------
+// Keepalives the server refuses (ActorNotPresent)
+//
+// From realtime servers v0.51.0 a keepalive is accepted only where the player's actor
+// update would be. Where the player has no access every keepalive is answered
+// [3][sequence][UNAUTHORIZED], every few seconds, for as long as it is sent, and it must go
+// on being sent at the same rate: access granted later admits the next one. So the
+// connection changes nothing on such a refusal. It makes one report for the actor and the
+// place, keeps it readable, and ends it when a keepalive there is accepted, the actor moves
+// or its keepalives stop. A player's session is sent the refusal unsigned, so the report is
+// all that an unsigned refusal can cause here.
+// ---------------------------------------------------------------------------
+
+void Connection::noteKeepaliveSent(std::uint32_t number, std::int64_t player, const SpatialSend& p) {
+  const std::int64_t now = clock_.monotonicMillis();
+  std::lock_guard lock(presenceMutex_);
+  KeepaliveSent& sent = keepalivesSent_[static_cast<std::uint8_t>(number)];
+  sent.set = true;
+  sent.number = number;
+  sent.sentAtMs = now;
+  sent.player = player;
+  sent.uuid = p.uuid;
+  sent.chunk = p.chunk;
+  const auto it = notPresent_.find(PresenceKey{player, p.uuid});
+  if (it == notPresent_.end()) return;
+  if (!(it->second.report.chunk == p.chunk)) {
+    endReportLocked(it, NotPresentEnd::Moved);
+    return;
+  }
+  it->second.lastKeepaliveMs = now;
+  if (it->second.unansweredSinceMs == 0) it->second.unansweredSinceMs = now;
+}
+
+void Connection::noteActorUpdateSent(std::int64_t player, const SpatialSend& p) {
+  std::lock_guard lock(presenceMutex_);
+  const auto it = notPresent_.find(PresenceKey{player, p.uuid});
+  if (it != notPresent_.end() && !(it->second.report.chunk == p.chunk))
+    endReportLocked(it, NotPresentEnd::Moved);
+}
+
+std::optional<Connection::KeepaliveSent> Connection::keepaliveAnswered(std::uint8_t sequence) const {
+  const std::int64_t now = clock_.monotonicMillis();
+  const std::uint32_t next = sendNumber_.load(std::memory_order_relaxed);
+  std::lock_guard lock(presenceMutex_);
+  const KeepaliveSent& sent = keepalivesSent_[sequence];
+  // The keepalive is still the last message under its number (the next one is 256 on), and
+  // it left within the time a refusal takes.
+  if (!sent.set || next - sent.number > 256 || now - sent.sentAtMs > kKeepaliveAnswerWaitMs)
+    return std::nullopt;
+  return sent;
+}
+
+std::optional<ActorNotPresent> Connection::keepaliveRefused(const KeepaliveSent& sent,
+                                                            std::uint8_t sequence, bool verified) {
+  std::lock_guard lock(presenceMutex_);
+  const PresenceKey key{sent.player, sent.uuid};
+  if (auto it = notPresent_.find(key); it != notPresent_.end()) {
+    if (it->second.report.chunk == sent.chunk) {
+      // Refused there again: the report stands. A keepalive sent after this one is still
+      // to be answered.
+      NotPresentReport& standing = it->second;
+      standing.unansweredSinceMs = standing.lastKeepaliveMs > sent.sentAtMs ? standing.lastKeepaliveMs : 0;
+      return std::nullopt;
+    }
+    // A late answer about a place the actor has left: the report for where it is stands.
+    return std::nullopt;
+  }
+  if (notPresent_.size() >= kMaxNotPresentReports) return std::nullopt;
+  NotPresentReport made;
+  made.report.uuid = sent.uuid;
+  made.report.chunk = sent.chunk;
+  made.report.sequence = sequence;
+  made.report.verified = verified;
+  made.report.playerGameTokenId = sent.player;
+  made.lastKeepaliveMs = sent.sentAtMs;
+  const ActorNotPresent report = made.report;
+  notPresent_.emplace(key, std::move(made));
+  notPresentCount_.store(notPresent_.size(), std::memory_order_relaxed);
+  {
+    std::lock_guard stats(statsMutex_);
+    ++stats_.notPresentReports;
+  }
+  return report;
+}
+
+void Connection::endReportLocked(std::map<PresenceKey, NotPresentReport>::iterator it,
+                                 NotPresentEnd why) {
+  notPresentEnded_.emplace_back(it->second.report, why);
+  notPresent_.erase(it);
+  notPresentCount_.store(notPresent_.size(), std::memory_order_relaxed);
+  notPresentEndedCount_.store(notPresentEnded_.size(), std::memory_order_relaxed);
+}
+
+void Connection::noteActorEchoed(const core::ActorUuid& uuid, const wire::ChunkCoord& chunk) {
+  std::lock_guard lock(presenceMutex_);
+  const auto it = notPresent_.find(PresenceKey{0, uuid});
+  if (it != notPresent_.end() && it->second.report.chunk == chunk)
+    endReportLocked(it, NotPresentEnd::Accepted);
+}
+
+void Connection::presencePass(const Handlers& handlers) {
+  const std::int64_t now = clock_.monotonicMillis();
+  std::vector<std::pair<ActorNotPresent, NotPresentEnd>> ended;
+  {
+    std::lock_guard lock(presenceMutex_);
+    for (auto it = notPresent_.begin(); it != notPresent_.end();) {
+      const NotPresentReport& standing = it->second;
+      const auto here = it++;
+      if (standing.unansweredSinceMs != 0 && now - standing.unansweredSinceMs >= kKeepaliveAnswerWaitMs) {
+        endReportLocked(here, NotPresentEnd::Accepted);
+      } else if (now - standing.lastKeepaliveMs >= kNotPresentIdleMs) {
+        endReportLocked(here, NotPresentEnd::Stopped);
+      }
+    }
+    ended.swap(notPresentEnded_);
+    notPresentEndedCount_.store(0, std::memory_order_relaxed);
+  }
+  if (!handlers.notPresentEnded) return;
+  for (const auto& [report, why] : ended) handlers.notPresentEnded(report, why);
+}
+
+void Connection::presenceRestart() {
+  if (notPresentCount_.load(std::memory_order_relaxed) == 0) return;
+  std::lock_guard lock(presenceMutex_);
+  // Keepalives sent to the server the connection left get no answer, and that is not
+  // acceptance: the first one on the new assignment is the one to wait on.
+  for (auto& [key, standing] : notPresent_) standing.unansweredSinceMs = 0;
+  for (KeepaliveSent& sent : keepalivesSent_) sent.set = false;
+}
+
+std::optional<ActorNotPresent> Connection::notPresentFor(std::int64_t player,
+                                                         const core::ActorUuid& uuid) const {
+  if (notPresentCount_.load(std::memory_order_relaxed) == 0) return std::nullopt;
+  std::lock_guard lock(presenceMutex_);
+  const auto it = notPresent_.find(PresenceKey{player, uuid});
+  if (it == notPresent_.end()) return std::nullopt;
+  return it->second.report;
 }
 
 void Connection::noteGameplaySend(MessageType type, const SpatialSend& p) {
@@ -416,6 +636,14 @@ Result<std::uint8_t> Connection::sendVoxelUpdate(const wire::ChunkCoord& chunk,
                                                  std::int16_t y, std::int16_t z,
                                                  std::int16_t voxelType, Bytes voxelState,
                                                  std::uint8_t distance, wire::DecayRate decay) {
+  return sendVoxelUpdateAs(nullptr, chunk, uuid, x, y, z, voxelType, voxelState, distance, decay);
+}
+
+Result<std::uint8_t> Connection::sendVoxelUpdateAs(Sender as, const wire::ChunkCoord& chunk,
+                                                   const core::ActorUuid& uuid, std::int16_t x,
+                                                   std::int16_t y, std::int16_t z,
+                                                   std::int16_t voxelType, Bytes voxelState,
+                                                   std::uint8_t distance, wire::DecayRate decay) {
   if (voxelState.size() > wire::voxel::kMaxStateSize) return Errc::InvalidArgument;
   std::uint8_t payload[wire::kMaxLongSpatialPayload];
   auto pn = wire::encodeVoxelPayload(x, y, z, voxelType, voxelState,
@@ -427,13 +655,20 @@ Result<std::uint8_t> Connection::sendVoxelUpdate(const wire::ChunkCoord& chunk,
   p.payload = Bytes(payload, pn.value());
   p.distance = distance;
   p.decay = decay;
-  return sendLongSpatial(MessageType::VoxelUpdateRequest, p);
+  return sendLongSpatial(MessageType::VoxelUpdateRequest, p, as);
 }
 
 Result<std::uint8_t> Connection::sendClientEvent(const wire::ChunkCoord& chunk,
                                                  const core::ActorUuid& uuid,
                                                  std::uint16_t eventType, Bytes state,
                                                  std::uint8_t distance, wire::DecayRate decay) {
+  return sendClientEventAs(nullptr, chunk, uuid, eventType, state, distance, decay);
+}
+
+Result<std::uint8_t> Connection::sendClientEventAs(Sender as, const wire::ChunkCoord& chunk,
+                                                   const core::ActorUuid& uuid,
+                                                   std::uint16_t eventType, Bytes state,
+                                                   std::uint8_t distance, wire::DecayRate decay) {
   std::uint8_t payload[wire::kMaxLongSpatialPayload];
   auto pn = wire::encodeEventPayload(eventType, state, MutableBytes(payload, sizeof(payload)));
   if (!pn.ok()) return pn.error();
@@ -443,13 +678,20 @@ Result<std::uint8_t> Connection::sendClientEvent(const wire::ChunkCoord& chunk,
   p.payload = Bytes(payload, pn.value());
   p.distance = distance;
   p.decay = decay;
-  return sendLongSpatial(MessageType::ClientEventNotification, p);
+  return sendLongSpatial(MessageType::ClientEventNotification, p, as);
 }
 
 Result<std::size_t> Connection::sendVideoFrame(const wire::ChunkCoord& chunk,
                                                const core::ActorUuid& uuid, Bytes frame,
                                                std::uint16_t frameId, std::uint8_t codec,
                                                std::uint8_t distance, wire::DecayRate decay) {
+  return sendVideoFrameAs(nullptr, chunk, uuid, frame, frameId, codec, distance, decay);
+}
+
+Result<std::size_t> Connection::sendVideoFrameAs(Sender as, const wire::ChunkCoord& chunk,
+                                                 const core::ActorUuid& uuid, Bytes frame,
+                                                 std::uint16_t frameId, std::uint8_t codec,
+                                                 std::uint8_t distance, wire::DecayRate decay) {
   const auto fragments =
       media::fragmentFrame(frame, frameId, static_cast<media::VideoCodec>(codec));
   if (fragments.empty()) return Errc::InvalidArgument;  // empty, or > 16 fragments
@@ -460,7 +702,7 @@ Result<std::size_t> Connection::sendVideoFrame(const wire::ChunkCoord& chunk,
     p.payload = Bytes(fragment.data(), fragment.size());
     p.distance = distance;
     p.decay = decay;
-    auto r = sendLongSpatial(MessageType::ClientVideoPacket, p);
+    auto r = sendLongSpatial(MessageType::ClientVideoPacket, p, as);
     if (!r.ok()) return r.error();
   }
   return fragments.size();
@@ -469,13 +711,20 @@ Result<std::size_t> Connection::sendVideoFrame(const wire::ChunkCoord& chunk,
 Result<std::uint8_t> Connection::sendSingleActorMessage(const wire::ChunkCoord& targetChunk,
                                                         const core::ActorUuid& targetUuid,
                                                         Bytes payload) {
+  return sendSingleActorMessageAs(nullptr, targetChunk, targetUuid, payload);
+}
+
+Result<std::uint8_t> Connection::sendSingleActorMessageAs(Sender as,
+                                                          const wire::ChunkCoord& targetChunk,
+                                                          const core::ActorUuid& targetUuid,
+                                                          Bytes payload) {
   SpatialSend p;
   p.chunk = targetChunk;
   p.uuid = targetUuid;
   p.payload = payload;
   p.distance = 0;  // ignored by the server for single-actor messages
   p.decay = wire::DecayRate::None;
-  return sendLongSpatial(MessageType::SingleActorMessage, p);
+  return sendLongSpatial(MessageType::SingleActorMessage, p, as);
 }
 
 Result<std::uint8_t> Connection::sendChannelMessage(std::int64_t channelId,
@@ -489,7 +738,8 @@ Result<std::uint8_t> Connection::sendChannelAudio(std::int64_t channelId,
 }
 
 Result<std::uint8_t> Connection::sendChannelRequest(MessageType type, std::int64_t channelId,
-                                                    const core::ActorUuid& uuid, Bytes payload) {
+                                                    const core::ActorUuid& uuid, Bytes payload,
+                                                    Sender as) {
   if (!socket_.isOpen()) return Errc::NotConnected;
   const Credentials creds = credentials();
 
@@ -497,8 +747,8 @@ Result<std::uint8_t> Connection::sendChannelRequest(MessageType type, std::int64
   params.channelId = channelId;
   params.uuid = uuid;
   params.payload = payload;
-  params.gameTokenId = creds.gameTokenId;
-  params.sequence = nextSequence();
+  params.gameTokenId = as != nullptr ? *as : creds.gameTokenId;
+  params.sequence = static_cast<std::uint8_t>(nextSendNumber());
 
   std::uint8_t buf[wire::kMaxDatagramSize];
   auto n = wire::encodeChannelRequest(type, crypto_, params, creds.token,
@@ -507,6 +757,8 @@ Result<std::uint8_t> Connection::sendChannelRequest(MessageType type, std::int64
   Status st = transmit(buf, n.value());
   if (!st.ok()) return st.code;
   noteGameplaySend(type, SpatialSend{});
+  if (fleet_ && fleet_->sent)
+    fleet_->sent(params.sequence, params.gameTokenId != creds.gameTokenId ? params.gameTokenId : 0);
   return params.sequence;
 }
 
@@ -515,6 +767,14 @@ Result<std::uint8_t> Connection::sendRangedChannelMessage(std::int64_t channelId
                                                           Bytes payload,
                                                           const wire::ChunkCoord& origin,
                                                           std::uint32_t maxDistance) {
+  return sendRangedChannelMessageAs(nullptr, channelId, uuid, payload, origin, maxDistance);
+}
+
+Result<std::uint8_t> Connection::sendRangedChannelMessageAs(Sender as, std::int64_t channelId,
+                                                            const core::ActorUuid& uuid,
+                                                            Bytes payload,
+                                                            const wire::ChunkCoord& origin,
+                                                            std::uint32_t maxDistance) {
   if (!socket_.isOpen()) return Errc::NotConnected;
   if (maxDistance > wire::channel_ranged::kMaxDistance) return Errc::InvalidArgument;
   const Credentials creds = credentials();
@@ -526,8 +786,8 @@ Result<std::uint8_t> Connection::sendRangedChannelMessage(std::int64_t channelId
   params.origin = origin;
   params.maxDistance = maxDistance;
   params.payload = payload;
-  params.gameTokenId = creds.gameTokenId;
-  params.sequence = nextSequence();
+  params.gameTokenId = as != nullptr ? *as : creds.gameTokenId;
+  params.sequence = static_cast<std::uint8_t>(nextSendNumber());
 
   std::uint8_t buf[wire::kMaxDatagramSize];
   auto n = wire::encodeRangedChannelMessage(crypto_, params, creds.token,
@@ -536,6 +796,8 @@ Result<std::uint8_t> Connection::sendRangedChannelMessage(std::int64_t channelId
   Status st = transmit(buf, n.value());
   if (!st.ok()) return st.code;
   noteGameplaySend(MessageType::ChannelMessageRangedRequest, SpatialSend{});
+  if (fleet_ && fleet_->sent)
+    fleet_->sent(params.sequence, params.gameTokenId != creds.gameTokenId ? params.gameTokenId : 0);
   return params.sequence;
 }
 
@@ -547,6 +809,7 @@ Result<std::uint8_t> Connection::sendCapabilities() {
       nonce != 0 ? wire::ClientCapability::kAll
                  : (wire::ClientCapability::kAll & ~wire::ClientCapability::kBoundControl);
   if (ownMediaEcho_.load(std::memory_order_acquire)) flags |= wire::ClientCapability::kOwnMediaEcho;
+  if (fleet_) flags |= fleet_->capabilities.load(std::memory_order_acquire);
   le::writeU32(payload, flags);
   std::memcpy(payload + 4, &nonce, wire::kControlNonceSize);
   SpatialSend p;
@@ -562,7 +825,8 @@ void Connection::setOwnMediaEcho(bool on) {
   if (config_.advertiseCapabilities && state() == ConnState::Connected) (void)sendCapabilities();
 }
 
-Result<std::uint8_t> Connection::sendSpeakerLists(const SpeakerList& voice, const SpeakerList& video) {
+Result<std::uint8_t> Connection::sendSpeakerLists(const SpeakerList& voice, const SpeakerList& video,
+                                                  Sender as) {
   // [voiceMode][voiceCount][videoMode][videoCount][names x 32B]
   std::vector<std::uint8_t> payload(4 + (voice.names.size() + video.names.size()) *
                                             sizeof(core::ActorUuid));
@@ -582,7 +846,7 @@ Result<std::uint8_t> Connection::sendSpeakerLists(const SpeakerList& voice, cons
   p.distance = 0;
   p.decay = wire::DecayRate::None;
   p.payload = Bytes(payload.data(), payload.size());
-  return sendLongSpatial(MessageType::ClientMediaSpeakers, p);
+  return sendLongSpatial(MessageType::ClientMediaSpeakers, p, as);
 }
 
 Status Connection::setSpeakers(SpeakerList voice, SpeakerList video) {
@@ -626,17 +890,74 @@ void Connection::resendSpeakerLists() {
 
 Result<std::uint8_t> Connection::sendHeartbeat(const wire::ChunkCoord& chunk,
                                                const core::ActorUuid& uuid) {
+  return sendHeartbeatAs(nullptr, chunk, uuid);
+}
+
+Result<std::uint8_t> Connection::sendHeartbeatAs(Sender as, const wire::ChunkCoord& chunk,
+                                                 const core::ActorUuid& uuid) {
   SpatialSend p;
   p.chunk = chunk;
   p.uuid = uuid;
   p.distance = 0;
   p.decay = wire::DecayRate::None;
-  return sendLongSpatial(MessageType::ClientActorHeartbeat, p);
+  return sendLongSpatial(MessageType::ClientActorHeartbeat, p, as);
 }
 
 // ---------------------------------------------------------------------------
 // Receive path
 // ---------------------------------------------------------------------------
+
+bool Connection::admitFleetFrame(Bytes& message, bool signedBundle, const Credentials& creds,
+                                 std::int64_t now) {
+  const std::uint8_t type = message[0];
+  const wire::Token64& token = creds.token;
+  // A fleet session's three frames. Inside a signed bundle the bundle's HMAC, checked
+  // above, vouches for them. Anywhere else (alone, or in a plain bundle) each is
+  // followed by its own HMAC, which is checked and taken off here; what is queued is
+  // the frame without it, so the largest datagram (1,242 bytes) queues as 1,210.
+  Errc verdict = Errc::Ok;
+  if (!signedBundle) {
+    const auto frame = wire::verifyFleetFrame(crypto_, message, token, creds.mac.get());
+    if (frame.ok()) {
+      message = frame.value();
+      lastVerifiedMs_.store(now, std::memory_order_relaxed);
+    } else {
+      verdict = frame.error();
+    }
+  }
+  if (verdict != Errc::Ok) {
+    // dropped below
+  } else if (type == static_cast<std::uint8_t>(MessageType::FleetCarryResult)) {
+    verdict = wire::parseFleetCarryResult(message).error();
+  } else if (type == static_cast<std::uint8_t>(MessageType::FleetReleased)) {
+    verdict = wire::parseFleetReleased(message).error();
+  } else {
+    // The notification inside is what a player's own session would have been sent, in
+    // its unsigned form: nothing here is taken on its own word.
+    const auto delivery = wire::parseFleetDelivery(message);
+    if (!delivery.ok()) {
+      verdict = delivery.error();
+    } else if (delivery->channel()) {
+      verdict = wire::parseFleetDeliveredChannel(delivery->notification).error();
+    } else {
+      const auto inner = wire::parseFleetDeliveredSpatial(delivery->notification);
+      if (!inner.ok()) {
+        verdict = inner.error();
+      } else if (inner->appId != config_.appId) {
+        // Signed, and another app's: not this session's, whoever it lists.
+        countNotOwn(/*wrongApp=*/true, inner.value());
+        return false;
+      }
+    }
+  }
+  if (verdict != Errc::Ok) {
+    std::lock_guard lock(statsMutex_);
+    if (verdict == Errc::HmacMismatch) ++stats_.hmacFailures;
+    else ++stats_.malformed;
+    return false;
+  }
+  return true;
+}
 
 void Connection::handleDatagram(Bytes datagram) {
   {
@@ -644,7 +965,9 @@ void Connection::handleDatagram(Bytes datagram) {
     ++stats_.datagramsReceived;
     stats_.bytesReceived += datagram.size();
   }
-  lastRecvMs_ = clock_.monotonicMillis();
+  // The one clock read of a datagram: the time it arrived, and the time of what verifies in it.
+  const std::int64_t now = clock_.monotonicMillis();
+  lastRecvMs_.store(now, std::memory_order_relaxed);
 
   // The bound forms (Buddy v0.45.0) carry this assignment's nonce inside their signature, so
   // a verified one cannot be a frame captured earlier: it is final, without the idle guard.
@@ -672,6 +995,7 @@ void Connection::handleDatagram(Bytes datagram) {
     }
     if (n == 0) verdict = Errc::Rejected;  // we never asked for bound frames
     if (verdict == Errc::Ok) {
+      lastVerifiedMs_.store(now, std::memory_order_relaxed);
       if (ack) {
         // Bound to the nonce it verified: after a reassignment it matches nothing.
         boundNonce_.store(n, std::memory_order_release);
@@ -681,6 +1005,11 @@ void Connection::handleDatagram(Bytes datagram) {
         reconnectRequested_.store(true, std::memory_order_release);
       } else if (reason == static_cast<std::uint8_t>(wire::ReleaseReason::Idle)) {
         idleReleased_.store(true, std::memory_order_release);
+      } else if (fleet_) {
+        // The server ended this fleet session (its token was deauthorized or expired, or
+        // the server lets it go): a refresh is due now. A player's connection keeps to the
+        // watchdog or the next reassignment for these reasons, as before.
+        fleetSessionReleased(reason);
       }
     } else {
       std::lock_guard lock(statsMutex_);
@@ -747,6 +1076,11 @@ void Connection::handleDatagram(Bytes datagram) {
       } else {
         idleReleased_.store(true, std::memory_order_release);
       }
+    } else if (fleet_) {
+      // As the bound form above: any other reason ends a fleet session, and a refresh is
+      // due now. (Once the server acknowledged the bound forms this legacy form is dropped
+      // before it gets here: it signs fixed bytes, so one captured earlier would verify.)
+      fleetSessionReleased(reason.value());
     }
     return;
   }
@@ -771,6 +1105,7 @@ void Connection::handleDatagram(Bytes datagram) {
       ++stats_.hmacFailures;
       return;
     }
+    lastVerifiedMs_.store(now, std::memory_order_relaxed);
   }
   bool queued = false;
   Status bundleStatus = wire::forEachMessage(datagram, [&](Bytes message) {
@@ -793,11 +1128,17 @@ void Connection::handleDatagram(Bytes datagram) {
         return;
       }
       e.kind = Event::Kind::Channel;
-    } else if (type == static_cast<std::uint8_t>(MessageType::ClientCapabilities) ||
-               type == static_cast<std::uint8_t>(MessageType::ClientMediaSpeakers)) {
+    } else if (wire::isClientOnlyControlType(type)) {
       // Client-originated. Sharing the long-spatial layout must not enqueue a
       // server echo as a spatial notification; a client never expects one back.
       return;
+    } else if (fleet_ && (type == static_cast<std::uint8_t>(MessageType::FleetCarryResult) ||
+                          type == static_cast<std::uint8_t>(MessageType::FleetReleased) ||
+                          type == static_cast<std::uint8_t>(MessageType::FleetDelivery))) {
+      // A fleet session's three frames, read out of line: a player's connection is never
+      // sent one, and its path through here stays as short as it was before them.
+      if (!admitFleetFrame(message, signedBundle, creds, now)) return;
+      e.kind = Event::Kind::Fleet;
     } else if (wire::isLongSpatialLayout(type)) {
       auto parsed = wire::parseLongSpatial(message);
       if (!parsed.ok()) {
@@ -809,6 +1150,26 @@ void Connection::handleDatagram(Bytes datagram) {
           !wire::verifyLongSpatial(crypto_, message, token, creds.mac.get()).ok()) {
         std::lock_guard lock(statsMutex_);
         ++stats_.hmacFailures;
+        return;
+      }
+      if (parsed->containsAuth && config_.verifyNotifications)
+        lastVerifiedMs_.store(now, std::memory_order_relaxed);
+      // Nothing signed it: no HMAC of its own, and not a member of a signed bundle whose HMAC
+      // held. The realtime servers sign every long-spatial notification they send a session,
+      // so this one did not come from them. A fleet session never takes it. A player's
+      // connection takes it only when the application switched verification off
+      // (Config::verifyNotifications), as it then takes one whose HMAC it did not check.
+      if (!signedBundle && !parsed->containsAuth && (fleet_ || config_.verifyNotifications))
+          [[unlikely]] {
+        countNotOwn(/*wrongApp=*/false, parsed.value());
+        return;
+      }
+      // Another app's, however it was signed: a connection is in one app (Config::appId), so
+      // this is not its own. A player's connection that was given no app (0) has nothing to
+      // compare, and a notification that names no app (0) names no other app.
+      if (parsed->appId != config_.appId &&
+          (fleet_ || (parsed->appId != 0 && config_.appId != 0))) [[unlikely]] {
+        countNotOwn(/*wrongApp=*/true, parsed.value());
         return;
       }
       {
@@ -828,6 +1189,7 @@ void Connection::handleDatagram(Bytes datagram) {
     }
     std::memcpy(e.data, message.data(), message.size());
     e.len = static_cast<std::uint16_t>(message.size());
+    e.verified = signedBundle;
     {
       std::lock_guard lock(statsMutex_);
       ++stats_.messagesReceived;
@@ -849,15 +1211,25 @@ void Connection::handleDatagram(Bytes datagram) {
 
 std::size_t Connection::receiveBatch(int timeoutMs) {
   // Batched receive: one syscall per burst on Linux (recvmmsg), a drain loop
-  // elsewhere. 2048-byte slots comfortably hold any 1232-byte datagram.
+  // elsewhere. 2048-byte slots comfortably hold any 1232-byte datagram, and the 1,242
+  // bytes a fleet session can be sent (wire::fleet::kMaxReceiveDatagramSize).
   constexpr std::size_t kSlot = 2048;
-  constexpr std::size_t kBatch = 16;
+  constexpr std::size_t kBatch = kReceiveBatchDatagrams;
   std::uint8_t slab[kSlot * kBatch];
   std::size_t lengths[kBatch];
 
+  // A pass ends when the socket is drained (a short batch), and also after
+  // kReceivePassDatagrams whatever is still queued: datagrams that arrive faster than they
+  // are verified must not keep this thread from the bundle window, from housekeeping (the
+  // token refresh, the capabilities) or, in manual-pump mode, from the application. What is
+  // left is read by the next pass, which the network thread starts at once. The network
+  // thread also ends its pass at the batch in hand once disconnect() asked it to stop, so
+  // disconnect() waits for 16 datagrams at most (0.95.0; a pass used to end only on a short
+  // batch, so neither returned while a full batch was always waiting).
+  const bool stoppable = !config_.manualPump;
   std::size_t processed = 0;
   int wait = timeoutMs;
-  for (;;) {
+  while (processed < kReceivePassDatagrams) {
     auto n = socket_.recvBatch(slab, kSlot, kBatch, lengths, wait);
     if (!n.ok() || n.value() == 0) break;
     for (std::size_t i = 0; i < n.value(); ++i) {
@@ -865,6 +1237,7 @@ std::size_t Connection::receiveBatch(int timeoutMs) {
     }
     processed += n.value();
     if (n.value() < kBatch) break;  // drained
+    if (stoppable && !running_.load(std::memory_order_acquire)) break;
     wait = 0;
   }
   return processed;
@@ -897,16 +1270,30 @@ void Connection::housekeeping() {
     }
     // The speaker lists live with the session on the server, as the capabilities do.
     resendSpeakerLists();
+    if (fleet_ && fleet_->advertised) fleet_->advertised();
   }
 
-  // Proactive token refresh.
+  // Proactive token refresh, and the check an unverified TOKEN_EXPIRED asks for: the same
+  // call, whose answer is the Application API's and so can be trusted where the frame cannot.
+  // The check is paced, so frames sent to the flow cost one call every kTokenCheckIntervalMs
+  // at most, and an application that switched the refresh off (refreshLeadMs 0) manages its
+  // token itself: it has the frame from Handlers::genericError.
   std::int64_t expiresAt = 0;
   {
     std::lock_guard lock(tokenMutex_);
     expiresAt = token_.expiresAtEpochMs;
   }
-  if (config_.refreshLeadMs > 0 && expiresAt > 0 &&
-      clock_.epochMillis() >= expiresAt - config_.refreshLeadMs) {
+  const bool due = config_.refreshLeadMs > 0 && expiresAt > 0 &&
+                   clock_.epochMillis() >= expiresAt - config_.refreshLeadMs;
+  bool asked = false;
+  if (tokenCheckRequested_.exchange(false, std::memory_order_acq_rel) && !due &&
+      config_.refreshLeadMs > 0 && state() == ConnState::Connected &&
+      (!tokenChecked_ || nowMono - lastTokenCheckMs_ >= kTokenCheckIntervalMs)) {
+    asked = true;
+    tokenChecked_ = true;
+    lastTokenCheckMs_ = nowMono;
+  }
+  if (due || asked) {
     Assignment current;
     {
       std::lock_guard lock(assignmentMutex_);
@@ -929,18 +1316,25 @@ void Connection::housekeeping() {
                     "app token refreshed; not authorized on the current server, reassigning");
         reconnectRequested_.store(true, std::memory_order_release);
       }
-    } else {
+    } else if (due) {
       // Push expiry forward a little so a failing refresh endpoint does not
       // busy-loop; the server will emit TOKEN_EXPIRED if it truly lapses.
       std::lock_guard lock(tokenMutex_);
       token_.expiresAtEpochMs += 30 * 1000;
       logger_.log(core::LogLevel::Warn, "app token refresh failed; will retry");
+    } else {
+      logger_.log(core::LogLevel::Warn,
+                  "an unverified TOKEN_EXPIRED arrived and no fresh app token could be had; "
+                  "nothing changes");
     }
   }
 
-  // Silent-drop watchdog (opt-in).
-  if (config_.watchdogSilenceMs > 0 && state() == ConnState::Connected && lastRecvMs_ > 0 &&
-      lastSendMs_ > lastRecvMs_ && nowMono - lastRecvMs_ > config_.watchdogSilenceMs) {
+  // Silent-drop watchdog (opt-in). A fleet session has its own rule (FleetSession::
+  // checkSilence, from the tick below): it counts only what verified, and it is on by default.
+  const std::int64_t lastRecv = lastRecvMs_.load(std::memory_order_relaxed);
+  if (!fleet_ && config_.watchdogSilenceMs > 0 && state() == ConnState::Connected && lastRecv > 0 &&
+      lastSendMs_.load(std::memory_order_relaxed) > lastRecv &&
+      nowMono - lastRecv > config_.watchdogSilenceMs) {
     logger_.log(core::LogLevel::Warn, "watchdog: sends flowing but nothing received; reassigning");
     reconnectRequested_.store(true, std::memory_order_release);
   }
@@ -960,10 +1354,18 @@ void Connection::housekeeping() {
     if (st.ok()) {
       setState(ConnState::Connecting);
     } else {
-      logger_.log(core::LogLevel::Error, "reassignment failed");
+      const AssignmentFailure why = lastAssignmentFailure();
+      logger_.log(core::LogLevel::Error,
+                  why.code.empty() ? std::string("reassignment failed")
+                                   : "reassignment failed: " + why.code +
+                                         (why.retryAfterMs > 0
+                                              ? " (retry after " + std::to_string(why.retryAfterMs) + " ms)"
+                                              : std::string()));
       setState(ConnState::Failed);
     }
   }
+
+  if (fleet_ && fleet_->tick) fleet_->tick();
 }
 
 void Connection::netLoop() {
@@ -1085,6 +1487,9 @@ std::size_t Connection::poll(std::size_t maxEvents) {
   eventsSignalled_.store(false, std::memory_order_release);
   std::size_t dispatched = 0;
   bool drained = false;
+  // Read once for the drain, and again only after an error frame, which is what makes a
+  // report: a notification pays a test of this and no more.
+  bool reportsStand = notPresentCount_.load(std::memory_order_relaxed) != 0;
   while (dispatched < maxEvents) {
     auto event = ring_.tryPop();
     if (!event) {
@@ -1100,19 +1505,53 @@ std::size_t Connection::poll(std::size_t maxEvents) {
         if (handlers.status) handlers.status(e.statusValue);
         break;
 
+      case Event::Kind::Fleet:
+        if (fleet_ && fleet_->message) fleet_->message(message);
+        break;
+
       case Event::Kind::Error: {
         auto err = wire::parseGenericError(message);
         if (err.ok()) {
-          if (err->code == wire::ErrorCode::TokenExpired) {
-            // Refresh + reassign; the session provider re-mints server-side.
-            reconnectRequested_.store(true, std::memory_order_release);
+          // To a fleet session the frame answers one send for a carried player and is about
+          // that player's token (the fleet token's own expiry is a signed
+          // COMMAND_SESSION_RELEASED, reason 2): it changes nothing here, whatever its code,
+          // and FleetSession tells the application whose send it was. A player's connection
+          // takes a verified TOKEN_EXPIRED as its own token's and reassigns. One that nothing
+          // verified is 3 bytes anyone on the flow could have sent: it moves the session
+          // nowhere, and housekeeping asks the session provider instead.
+          if (err->code == wire::ErrorCode::TokenExpired && !fleet_) {
+            if (e.verified) {
+              reconnectRequested_.store(true, std::memory_order_release);
+            } else {
+              {
+                std::lock_guard lock(statsMutex_);
+                ++stats_.unverifiedTokenExpired;
+              }
+              tokenCheckRequested_.store(true, std::memory_order_release);
+            }
           }
           if (pendingWait_.active && !pendingWait_.done &&
               err->sequence == pendingWait_.sequence) {
             pendingWait_.outcome.error = err->code;
             pendingWait_.done = true;
           }
-          if (handlers.genericError) handlers.genericError({err->sequence, err->code});
+          // A keepalive's refusal: every one reaches genericError, marked, and UNAUTHORIZED
+          // makes one report for the actor and the place. Nothing else here changes on it,
+          // whatever sent it. A fleet session decides for itself which refusal names a
+          // player (FleetSession::onGenericError), so it makes its own reports.
+          const std::optional<KeepaliveSent> keepalive = keepaliveAnswered(err->sequence);
+          const bool notPresent = keepalive && err->code == wire::ErrorCode::Unauthorized;
+          if (notPresent) {
+            std::lock_guard lock(statsMutex_);
+            ++stats_.keepalivesRefused;
+          }
+          if (handlers.genericError)
+            handlers.genericError({err->sequence, err->code, e.verified, keepalive.has_value()});
+          if (notPresent && !fleet_) {
+            const auto report = keepaliveRefused(*keepalive, err->sequence, e.verified);
+            if (report && handlers.notPresent) handlers.notPresent(*report);
+          }
+          reportsStand = notPresentCount_.load(std::memory_order_relaxed) != 0;
         }
         break;
       }
@@ -1142,58 +1581,12 @@ std::size_t Connection::poll(std::size_t maxEvents) {
           pendingWait_.outcome.serverEpochMs = v->epochMillisOrTokenId;
           pendingWait_.done = true;
         }
-        if (handlers.any) handlers.any(n);
-        switch (v->type) {
-          case MessageType::ActorUpdateNotification:
-            if (handlers.actorUpdate) handlers.actorUpdate(n);
-            break;
-          case MessageType::VoxelUpdateNotification: {
-            if (handlers.voxelUpdate) {
-              auto voxel = wire::parseVoxelPayload(v->payload);
-              if (voxel.ok()) handlers.voxelUpdate(n, voxel.value());
-            }
-            break;
-          }
-          case MessageType::ClientAudioNotification:
-            if (handlers.audio) handlers.audio(n);
-            break;
-          case MessageType::ClientVideoNotification:
-            if (handlers.video) handlers.video(n);
-            break;
-          case MessageType::ActorLeftNotification:
-            if (handlers.actorLeft)
-              handlers.actorLeft(n, wire::actorLeftReason(v->payload.data(), v->payload.size()));
-            break;
-          case MessageType::ChunkChangedNotification:
-            if (handlers.chunkChanged)
-              handlers.chunkChanged(n, wire::chunkChangedUpdatedAtMs(v->payload));
-            break;
-          case MessageType::ClientTextNotification:
-            if (handlers.text) handlers.text(n);
-            break;
-          case MessageType::ClientEventNotification: {
-            if (handlers.clientEvent) {
-              auto ev = wire::parseEventPayload(v->payload);
-              if (ev.ok()) handlers.clientEvent(n, ev.value());
-            }
-            break;
-          }
-          case MessageType::ServerEventNotification: {
-            if (handlers.serverEvent) {
-              auto ev = wire::parseEventPayload(v->payload);
-              if (ev.ok()) handlers.serverEvent(n, ev.value());
-            }
-            break;
-          }
-          case MessageType::GenericSpatial1:
-            if (handlers.genericSpatial) handlers.genericSpatial(n);
-            break;
-          case MessageType::SingleActorMessage:
-            if (handlers.singleActorMessage) handlers.singleActorMessage(n);
-            break;
-          default:
-            break;
+        // The actor's own update came back from a place where a report says it is not
+        // present: it is. (Signed, where the keepalive's refusal was not.)
+        if (reportsStand && v->type == MessageType::ActorUpdateNotification && !fleet_) [[unlikely]] {
+          noteActorEchoed(n.uuidArray(), v->chunk);
         }
+        detail::dispatchSpatial(handlers, n);
         break;
       }
     }
@@ -1201,6 +1594,10 @@ std::size_t Connection::poll(std::size_t maxEvents) {
   // The maxEvents bound stopped the drain with events still queued: nothing new
   // will arrive to signal them, so signal now.
   if (!drained) signalEvents();
+  if (notPresentCount_.load(std::memory_order_relaxed) != 0 ||
+      notPresentEndedCount_.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+    presencePass(handlers);
+  }
   return dispatched;
 }
 
@@ -1214,7 +1611,9 @@ ReplicationClient::ConnectResult ReplicationClient::connectWithStatus(
     std::lock_guard lock(connectionMutex_);
     activeConnection_ = conn;
   }
-  return {conn, conn->connect()};
+  ConnectResult result{conn, conn->connect(), {}};
+  if (!result.status.ok()) result.failure = conn->lastAssignmentFailure();
+  return result;
 }
 
 std::shared_ptr<Connection> ReplicationClient::connect(

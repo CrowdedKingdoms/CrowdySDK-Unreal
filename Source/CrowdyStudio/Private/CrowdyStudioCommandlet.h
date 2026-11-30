@@ -63,6 +63,8 @@ struct FCrowdyStudioCommandRequest
 	FString ClassFilter;
 	/** -norebuild: registry reads the saved baked registry instead of rebuilding it first. */
 	bool bNoRebuild = false;
+	/** -ids or -idsfile: the external ids deleteplayers removes. */
+	TArray<FString> ExternalIds;
 };
 
 /**
@@ -136,6 +138,9 @@ public:
 
 	/** The reason a confirmed sync must not write Config/DefaultGame.ini now, or empty when it may. */
 	static FString FindSyncWriteProblem(const FCrowdyStudioCommandRequest& Request, bool bEditorRunning);
+
+	/** The refusal for deleteplayers when Ids is empty or longer than one call takes, or empty when it fits. Names no id. */
+	static FString FindDeleteIdsProblem(const TArray<FString>& Ids);
 
 	static TSharedPtr<FStudioApp> FindApp(const TArray<TSharedPtr<FStudioApp>>& Apps, int64 AppId);
 

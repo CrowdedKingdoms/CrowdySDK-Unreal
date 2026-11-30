@@ -208,6 +208,22 @@ public:
 	// True while a feature define, grant or revoke is awaiting its reply.
 	bool IsAccessWriteInFlight() const { return AccessWritesInFlight > 0; }
 
+	// Read-only: what each app of OrgId may run in one datacenter once the organization is funded. Needs
+	// view_compute_diagnostics on the organization; a refusal is kept as a plain note for the card, not as a status error.
+	void FetchComputeCeiling(int64 OrgId);
+	void ApplyComputeCeiling(int64 OrgId, const FCrowdyCppComputeCeiling& Result);
+	const FCrowdyCppComputeCeiling& GetComputeCeiling() const { return ComputeCeiling; }
+	// The organization the last fetch was issued for; 0 before any, so a page can fetch only when the org changed.
+	int64 GetComputeCeilingOrgId() const { return ComputeCeilingOrgId; }
+	bool IsFetchingComputeCeiling() const { return bComputeCeilingFetching; }
+	// Why the ceiling is not shown, or empty when it is.
+	const FString& GetComputeCeilingNote() const { return ComputeCeilingNote; }
+	static FString DescribeComputeCeilingFailure(const FCrowdyCppComputeCeiling& Result);
+
+	// Deletes managed players of OrgId by external id, 1 to FCrowdyCppClient::MaxRemoveManagedPlayers of them, and hands
+	// the answer to OnDone. Nothing is sent, and OnDone gets a refusal, for none or more.
+	void RemoveManagedPlayers(int64 OrgId, const TArray<FString>& ExternalIds, TFunction<void(const FCrowdyCppManagedPlayersRemoved&)> OnDone);
+
 	// Selection
 	void SelectOrg(int64 OrgId);
 	// bPersist false selects for this controller only, leaving the app the editor reopens on untouched.
@@ -300,6 +316,7 @@ public:
 	FSimpleMulticastDelegate OnTierFeaturesChanged;
 	FSimpleMulticastDelegate OnAccessTiersChanged;
 	FSimpleMulticastDelegate OnMyProfileChanged;
+	FSimpleMulticastDelegate OnComputeCeilingChanged;
 	FOnStudioStatusMessage OnStatusMessage;
 
 private:
@@ -597,6 +614,11 @@ private:
 
 	int64 SelectedOrgId = 0;
 	int64 SelectedAppId = 0;
+
+	FCrowdyCppComputeCeiling ComputeCeiling;
+	FString ComputeCeilingNote;
+	int64 ComputeCeilingOrgId = 0;
+	bool bComputeCeilingFetching = false;
 
 	int32 InFlightCount = 0;
 	FString StatusMessage;

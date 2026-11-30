@@ -18,6 +18,7 @@ namespace CrowdyAuthPayloads
 		FCrowdyAppTokenFields Fields;
 		Fields.AppToken       = Result.AppToken;
 		Fields.AppGameTokenID = Result.AppGameTokenID;
+		Fields.UserID         = Result.UserID;
 		Fields.ExpiresAt      = Result.ExpiresAt;
 		Fields.GameApiUrl     = Result.GameApiUrl;
 		Fields.GameApiWsUrl   = Result.GameApiWsUrl;

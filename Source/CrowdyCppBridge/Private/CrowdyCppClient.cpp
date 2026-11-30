@@ -19,6 +19,7 @@ THIRD_PARTY_INCLUDES_START
 #include "crowdy/client.hpp"
 #include "crowdy/core/crypto.hpp"
 #include "crowdy/core/result.hpp"
+#include "crowdy/domains/admin.hpp"
 #include "crowdy/domains/auth.hpp"
 #include "crowdy/domains/exec.hpp"
 #include "crowdy/domains/portal.hpp"
@@ -38,6 +39,7 @@ THIRD_PARTY_INCLUDES_END
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -1173,6 +1175,7 @@ namespace
 		}
 
 		Result.AppGameTokenID = FCString::Atoi64(*Utf8ToFString(Value.gameTokenId));
+		Result.UserID = FCString::Atoi64(*Utf8ToFString(Value.userId));
 		Result.AppID = Utf8ToFString(Value.appId);
 		Result.ExpiresAt = Utf8ToFString(Value.expiresAt);
 		Result.GameApiUrl = Utf8ToFString(Value.applicationApiUrl.valueOrEmpty());
@@ -1428,6 +1431,115 @@ namespace
 		for (const std::string& Call : Value.capabilitySummary.hostFunctions)
 		{
 			Result.HostFunctions.Add(Utf8ToFString(Call));
+		}
+		Result.bOk = true;
+		return Result;
+	}
+
+	// An integer the server sent as a JSON number or, for a BigInt, as a decimal string; 0 when absent.
+	int64 ReadInt64Field(const FJsonObject& Object, const TCHAR* Name)
+	{
+		// 2^63. Casting a number outside the int64 range is undefined, so one there reads as the nearer end.
+		constexpr double Int64Limit = 9223372036854775808.0;
+		double Number = 0.0;
+		if (Object.TryGetNumberField(Name, Number))
+		{
+			return Number >= Int64Limit ? MAX_int64 : Number > -Int64Limit ? static_cast<int64>(Number) : MIN_int64;
+		}
+		FString Text;
+		return Object.TryGetStringField(Name, Text) ? FCString::Atoi64(*Text) : 0;
+	}
+
+	int32 ReadInt32Field(const FJsonObject& Object, const TCHAR* Name)
+	{
+		return static_cast<int32>(FMath::Clamp<int64>(ReadInt64Field(Object, Name), MIN_int32, MAX_int32));
+	}
+
+	FCrowdyCppComputeCeiling MapComputeCeiling(const crowdy::graphql::GraphQLOutcome& Out, const crowdy::graphql::Json& Data)
+	{
+		FCrowdyCppComputeCeiling Result;
+		if (!Out.ok())
+		{
+			Result.ErrorMessage = OutcomeErrorMessage(Out);
+			Result.ErrorCode = OutcomeErrorCode(Out);
+			return Result;
+		}
+		const TSharedPtr<FJsonValue> Value = UnwrappedJsonToUeValue(Data);
+		const TSharedPtr<FJsonObject>* Object = nullptr;
+		if (!Value.IsValid() || !Value->TryGetObject(Object) || !Object || !Object->IsValid())
+		{
+			Result.ErrorMessage = TEXT("malformed response: expected the compute ceiling object");
+			return Result;
+		}
+		const FJsonObject& Fields = **Object;
+		Result.OrgID = Fields.HasTypedField<EJson::String>(TEXT("orgId")) ? Fields.GetStringField(TEXT("orgId")) : FString();
+		Result.MaxInstances = ReadInt64Field(Fields, TEXT("maxInstances"));
+		Result.MaxReservedMb = ReadInt64Field(Fields, TEXT("maxReservedMb"));
+		Result.DefaultMaxInstances = ReadInt64Field(Fields, TEXT("defaultMaxInstances"));
+		Result.DefaultMaxReservedMb = ReadInt64Field(Fields, TEXT("defaultMaxReservedMb"));
+		Fields.TryGetBoolField(TEXT("operatorSet"), Result.bOperatorSet);
+		Fields.TryGetBoolField(TEXT("funded"), Result.bFunded);
+		// The operator's text reaches a log line, the JSON and a card, so it is made one bounded line first.
+		FString RawReason;
+		Fields.TryGetStringField(TEXT("reason"), RawReason);
+		Result.Reason = Utf8ToFString(crowdy::serverText(std::string(TCHAR_TO_UTF8(*RawReason))));
+		Fields.TryGetStringField(TEXT("updatedAt"), Result.UpdatedAt);
+		Result.bOk = true;
+		return Result;
+	}
+
+	ECrowdyCppManagedPlayerOutcome ReadManagedPlayerOutcome(const FString& Text)
+	{
+		if (Text == TEXT("DELETED"))
+		{
+			return ECrowdyCppManagedPlayerOutcome::Deleted;
+		}
+		if (Text == TEXT("NOT_FOUND"))
+		{
+			return ECrowdyCppManagedPlayerOutcome::NotFound;
+		}
+		return Text == TEXT("LEGAL_HOLD") ? ECrowdyCppManagedPlayerOutcome::LegalHold : ECrowdyCppManagedPlayerOutcome::Unknown;
+	}
+
+	FCrowdyCppManagedPlayersRemoved MapManagedPlayersRemoved(const crowdy::graphql::GraphQLOutcome& Out, const crowdy::graphql::Json& Data)
+	{
+		FCrowdyCppManagedPlayersRemoved Result;
+		if (!Out.ok())
+		{
+			Result.ErrorMessage = OutcomeErrorMessage(Out);
+			Result.ErrorCode = OutcomeErrorCode(Out);
+			return Result;
+		}
+		const TSharedPtr<FJsonValue> Value = UnwrappedJsonToUeValue(Data);
+		const TSharedPtr<FJsonObject>* Object = nullptr;
+		if (!Value.IsValid() || !Value->TryGetObject(Object) || !Object || !Object->IsValid())
+		{
+			Result.ErrorMessage = TEXT("malformed response: expected the removal result");
+			return Result;
+		}
+		const FJsonObject& Fields = **Object;
+		Result.Deleted = ReadInt32Field(Fields, TEXT("deleted"));
+		Result.NotFound = ReadInt32Field(Fields, TEXT("notFound"));
+		Result.Held = ReadInt32Field(Fields, TEXT("held"));
+		const TArray<TSharedPtr<FJsonValue>>* Players = nullptr;
+		if (!Fields.TryGetArrayField(TEXT("players"), Players))
+		{
+			Result.bOk = true;
+			return Result;
+		}
+		for (const TSharedPtr<FJsonValue>& Entry : *Players)
+		{
+			const TSharedPtr<FJsonObject>* Player = nullptr;
+			if (!Entry.IsValid() || !Entry->TryGetObject(Player) || !Player || !Player->IsValid())
+			{
+				continue;
+			}
+			FCrowdyCppManagedPlayerRemoval Row;
+			(*Player)->TryGetStringField(TEXT("externalId"), Row.ExternalId);
+			FString Outcome;
+			(*Player)->TryGetStringField(TEXT("outcome"), Outcome);
+			Row.Outcome = ReadManagedPlayerOutcome(Outcome);
+			Result.Players.Add(MoveTemp(Row));
 		}
 		Result.bOk = true;
 		return Result;
@@ -3028,6 +3140,39 @@ FCrowdyCppRequestHandle FCrowdyCppClient::FetchModClientArtifact(int64 AppId, co
 			Client.exec().modClientArtifactBytesAsync(AppIdStr, ModIdStr, std::move(Cb));
 		},
 		&MapModClientArtifact);
+}
+
+FCrowdyCppRequestHandle FCrowdyCppClient::FetchComputeCeiling(int64 OrgId, TFunction<void(FCrowdyCppComputeCeiling)> OnDone)
+{
+	const std::string OrgIdStr = std::string(TCHAR_TO_UTF8(*LexToString(OrgId)));
+	return RunAuthOp<FCrowdyCppComputeCeiling, crowdy::graphql::Json>(
+		Impl ? Impl->UseBearer(FImpl::EBearerChoice::Management) : nullptr, Impl ? Impl->Requests : nullptr,
+		TEXT("orgComputeCeiling"), MoveTemp(OnDone),
+		[OrgIdStr](crowdy::CrowdyClient& Client, FJsonPayloadCallback Cb)
+		{
+			Client.exec().orgComputeCeilingAsync(OrgIdStr, AsJsonPayloadCallback(std::move(Cb)));
+		},
+		&MapComputeCeiling, MakeAuthRetry(Impl.Get(), ECrowdyCppTokenPlane::Management));
+}
+
+FCrowdyCppRequestHandle FCrowdyCppClient::RemoveManagedPlayers(int64 OrgId, const TArray<FString>& ExternalIds,
+	TFunction<void(FCrowdyCppManagedPlayersRemoved)> OnDone)
+{
+	const std::string OrgIdStr = std::string(TCHAR_TO_UTF8(*LexToString(OrgId)));
+	std::vector<std::string> Ids;
+	Ids.reserve(ExternalIds.Num());
+	for (const FString& Id : ExternalIds)
+	{
+		Ids.push_back(std::string(TCHAR_TO_UTF8(*Id)));
+	}
+	return RunAuthOp<FCrowdyCppManagedPlayersRemoved, crowdy::graphql::Json>(
+		Impl ? Impl->UseBearer(FImpl::EBearerChoice::Management) : nullptr, Impl ? Impl->Requests : nullptr,
+		TEXT("removeManagedPlayers"), MoveTemp(OnDone),
+		[OrgIdStr, Ids = std::move(Ids)](crowdy::CrowdyClient& Client, FJsonPayloadCallback Cb)
+		{
+			Client.admin().managedPlayers().removeManyAsync(OrgIdStr, Ids, AsJsonPayloadCallback(std::move(Cb)));
+		},
+		&MapManagedPlayersRemoved);
 }
 
 // CrowdyCPP's model list reader under the SDK's own bounds; modelsAsync hands back no body to bound, so getAsync's is read.
