@@ -14,6 +14,25 @@ DECLARE_MULTICAST_DELEGATE_TwoParams(FOnHostIDUpdated, const FGuid& /*NewWriterI
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnCrowdyAppPausedChanged, bool, bPaused, const FString&, Reason);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnCrowdyAccessEnded, const FString&, Reason, const FString&, BlockedUntil);
 
+/** Why the player started or stopped being present in a chunk. The server sends the refusal behind it unsigned, so show it but do not act on it as proof. */
+UENUM(BlueprintType)
+enum class ECrowdyPresenceChange : uint8
+{
+	/** The player has no access in this chunk, so the server does not place them there. */
+	NoAccess UMETA(DisplayName = "No Access"),
+
+	/** The server places the player in this chunk again, as it does within seconds of access being granted. */
+	Accepted UMETA(DisplayName = "Access Granted"),
+
+	/** The player moved to another chunk; what that chunk allows is not known yet. */
+	Moved UMETA(DisplayName = "Moved Away"),
+
+	/** No keepalive was sent in this chunk for 30 seconds, which also happens while the player keeps moving inside it, or the player signed out, lost access, or the connection closed. It does not mean access was granted. */
+	Stopped UMETA(DisplayName = "Stopped")
+};
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_FiveParams(FOnCrowdyPresenceChanged, bool, bPresent, int64, ChunkX, int64, ChunkY, int64, ChunkZ, ECrowdyPresenceChange, Reason);
+
 /**
  * 
  */
@@ -175,6 +194,27 @@ public:
 	/** Game thread only. Forgets an ended access, as a new sign-in does. */
 	void ClearAccessEnded();
 
+	/** Fired on the game thread when the server stops or starts placing the player in a chunk: where the player has no access, nobody there sees them and nothing of the place arrives, though the connection stays up. Chunk is where it changed; Reason says why. The server sends this refusal unsigned, so show it to the player but do not act on it as proof: never kick to a lobby on it. */
+	UPROPERTY(BlueprintAssignable, Category="Crowdy SDK|Game Session")
+	FOnCrowdyPresenceChanged OnPresenceChanged;
+
+	/** False while the server does not place the player where they stand, because they have no access in that chunk. Taken from an unsigned refusal, so it is for display, not proof. */
+	UFUNCTION(BlueprintPure, Category="Crowdy SDK|Game Session")
+	bool IsPresentHere() const { return !bNotPresent; }
+
+	/** The chunk the player has no access in while Is Present Here is false; returns false, with zeros, while the player is present. */
+	UFUNCTION(BlueprintPure, Category="Crowdy SDK|Game Session")
+	bool GetNotPresentChunk(int64& ChunkX, int64& ChunkY, int64& ChunkZ) const;
+
+	/** Game thread only. Records that the player is or is not present in Chunk, and broadcasts OnPresenceChanged only when that changes; an end naming another chunk than the one recorded is ignored. */
+	void SetPresence(bool bPresent, FInt64Vector Chunk, ECrowdyPresenceChange Reason);
+
+	/** Game thread only. Ends a standing not-present state as Stopped, as a sign-out, an ended access or a closed connection does. */
+	void ClearNotPresent();
+
+	/** Game thread only. Ends a standing not-present state without broadcasting, for a teardown nobody should hear about. */
+	void ForgetNotPresent();
+
 	UFUNCTION(BlueprintCallable, Category = "Crowdy SDK|Game Session")
 	void SetAppID(const int64 InAppID) {GameSessionInfo.AppID = InAppID;}
 	
@@ -188,7 +228,7 @@ public:
 	void BeginSignIn();
 
 	/** Ends the current sign-in without forgetting its id, so the next sign-in replaces it rather than adopting it. */
-	void EndSignIn() { bSignedIn = false; }
+	void EndSignIn();
 
 	/** True between a completed sign-in and its sign-out. */
 	bool IsSignedIn() const { return bSignedIn; }
@@ -403,4 +443,8 @@ private:
 	FString AccessEndedReason;
 
 	FString AccessBlockedUntil;
+
+	bool bNotPresent = false;
+
+	FInt64Vector NotPresentChunk = {0, 0, 0};
 };

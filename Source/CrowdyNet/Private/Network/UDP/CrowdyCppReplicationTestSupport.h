@@ -285,6 +285,9 @@ namespace CrowdyReplicationTestSupport
 		 */
 		bool bAdvertiseCapabilities = false;
 
+		/** Zero so the connection is up once assigned; a test about a connect still under way holds it in Connecting. */
+		int64 SessionReadyWaitMs = 0;
+
 		/**
 		 * A test that deliberately provokes a re-assignment should pass zero for the floor, so the re-assignment
 		 * completes instead of waiting out several seconds and then reporting a failure when the test tears down.
@@ -301,7 +304,7 @@ namespace CrowdyReplicationTestSupport
 			Config.AppId = AppId;
 			Config.Token = GoodToken(GameTokenId);
 			// Nothing but the message under test may reach the socket, and nothing may re-assign underneath it.
-			Config.SessionReadyWaitMs = 0;
+			Config.SessionReadyWaitMs = SessionReadyWaitMs;
 			Config.RefreshLeadMs = 0;
 			Config.WatchdogSilenceMs = 0;
 			Config.MinReassignIntervalMs = MinReassignIntervalMs;

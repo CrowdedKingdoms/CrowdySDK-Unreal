@@ -1764,10 +1764,12 @@ void UCrowdyAuthentication::DispatchRefresh()
 			// every later rotation would pay the same failed round trip and re-mint. Stop naming the server once
 			// that looks like what is happening.
 			//
-			// Counted only for an error the SERVER reported: a transport failure carries no code and says nothing
-			// about the argument, and giving the feature up over a dropped connection would be a permanent answer
+			// Counted only for a refusal of the document or an argument: a transport failure, or a lapsed or refused
+			// bearer, says nothing about the argument, and giving the feature up over one would be a permanent answer
 			// to a temporary problem.
-			if (bNamedCurrentServer && !Result.ErrorCode.IsEmpty() && !Self->bRefreshRejectedCurrentServer)
+			const bool bArgumentRefused = Result.ErrorCode.Equals(TEXT("GRAPHQL_VALIDATION_FAILED"), ESearchCase::CaseSensitive)
+				|| Result.ErrorCode.Equals(TEXT("BAD_USER_INPUT"), ESearchCase::CaseSensitive);
+			if (bNamedCurrentServer && bArgumentRefused && !Self->bRefreshRejectedCurrentServer)
 			{
 				++Self->ServerNamedRefusals;
 				if (Self->ServerNamedRefusals >= MaxServerNamedRefusals)
@@ -1861,6 +1863,13 @@ void UCrowdyAuthentication::ApplyAppTokenAndFinish(const FCrowdyAppTokenFields& 
 	{
 		EndPreviousSignIn();
 		AdoptPendingSignIn();
+	}
+
+	const int64 SignedInUserId = GameSession ? GameSession->GetUserID() : 0;
+	if (Token.UserID != 0 && SignedInUserId != 0 && Token.UserID != SignedInUserId)
+	{
+		UE_LOG(LogCrowdyServices, Warning, TEXT("[CrowdyAuth] The app token answered for user %lld, not the signed-in user %lld; keeping the signed-in user."),
+			Token.UserID, SignedInUserId);
 	}
 
 	// The mint returns gameApiUrl as a bare host; the Game API GraphQL lives at /graphql, so
@@ -2087,7 +2096,39 @@ void UCrowdyAuthentication::RecoverExpiredAppToken()
 	if (IsTokenRotationInFlight() || HeldConsentFlow.IsSet())
 		return;
 
+	// The realtime server sends TOKEN_EXPIRED unsigned, so anyone on the player's flow can forge one: it is a hint,
+	// answered at most once a window.
+	const double Now = FPlatformTime::Seconds();
+	if (LastExpiryRecoverySeconds > 0.0 && Now - LastExpiryRecoverySeconds < ExpiryRecoveryIntervalSeconds)
+	{
+		return;
+	}
+	LastExpiryRecoverySeconds = Now;
+
+	// A refresh naming the current server keeps the player there while the token is still good; only a token that
+	// has lapsed fails it, and the re-mint that follows is what moves the connection.
+	if (!GameSession->GetGameToken().IsEmpty())
+	{
+		UE_CLOG(CrowdyServicesTrace::Services(), LogCrowdyServices, Log, TEXT("[CrowdyAuth] TOKEN_EXPIRED: refreshing the app token first."));
+		DispatchRefresh();
+		return;
+	}
 	UE_CLOG(CrowdyServicesTrace::Services(), LogCrowdyServices, Log, TEXT("[CrowdyAuth] Recovering expired app token (re-mint)."));
+	DispatchMint(EAuthFlow::Refresh, FOnAuthSuccess(), FOnAuthError());
+}
+
+void UCrowdyAuthentication::RecoverRejectedAppToken()
+{
+	// The Game API's own answer, which a third party cannot forge, so it is neither paced nor refreshed first.
+	if (!GameSession || GameSession->GetSessionToken().IsEmpty() || bAccessRefused || bEmailConfirmationRequired)
+	{
+		return;
+	}
+	if (IsTokenRotationInFlight() || HeldConsentFlow.IsSet())
+	{
+		return;
+	}
+	UE_CLOG(CrowdyServicesTrace::Services(), LogCrowdyServices, Log, TEXT("[CrowdyAuth] The Game API refused the app token; re-minting."));
 	DispatchMint(EAuthFlow::Refresh, FOnAuthSuccess(), FOnAuthError());
 }
 
@@ -2314,6 +2355,7 @@ void UCrowdyAuthentication::ClearSavedSession()
 {
 	// Zeroed before any caller is answered, so a handler that starts a new sign-in is counted.
 	++SignInGeneration;
+	LastExpiryRecoverySeconds = 0.0;
 	StaleSignInMessage = SignedOutMessage;
 	PendingSignIns = 0;
 	bPendingSignInSavedSession = false;

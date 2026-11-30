@@ -5,55 +5,22 @@ games with large numbers of concurrent players. It connects your project to the 
 platform and gives you a small C++ and Blueprint surface for real-time replication, server-owned
 gameplay state, voice, teams, channels, and avatars.
 
-**Current version: 2.31.0** (Unreal Engine 5.8). See the
-[changelog](https://docs.crowdedkingdoms.com/releases/intro) and
-[What's Changed](https://docs.crowdedkingdoms.com/unreal-sdk/guides/whats-changed) for a project
-that integrated an earlier release.
+**Current version: 2.32.0** (Unreal Engine 5.8).
 
 **Upgrading? Read [MIGRATION.md](MIGRATION.md): every release from 2.24.0 lists what changed and the exact steps to migrate.**
 
-**New in 2.31.0:** Get Communication Settings says whether the player ever made each voice and video choice
-(Voice Send Chosen and three more), so a game can give a new player its own starting scopes without overwriting a
-choice. Nothing breaks.
+**New in 2.32.0:** the game session tells you when the server stops placing the local player where they stand
+because they have no access there (On Presence Changed, Is Present Here, Get Not Present Chunk; needs realtime
+servers v0.51.0), and the Crowdy SDK subsystem says why a realtime connection was refused (On Connect Failed, Get
+Last Connect Failure) and waits the time the platform names, at most 30 seconds, before connecting again. Crowdy
+Studio shows the organization's compute ceiling and can delete managed players from the command line. A keepalive
+refused for lack of access no longer fires On Send Refused. CrowdyCPP 0.95.0. Nothing breaks; follow MIGRATION.md.
 
-**New in 2.30.0:** crowd rows built from an actor class cast a shadow when the class's mesh does (turn it off
-with Derived Rows Cast Shadows), Crowdy Studio creates channels whose members can speak, any FString marked
-CrowdyChannelPicker gets a Pick menu of your app's channels, and voice on a channel can come from where each
-speaker stands (Directional Channel Voice, with an optional Channel Attenuation). Nothing breaks; derived rows
-now cost some GPU time for their shadows, so read MIGRATION.md.
-
-**New in 2.29.0:** choose the voice microphone (Get Voice Input Devices, Set Voice Input Device), turn
-every voice down at once (Set Voice Playback Volume), list the remote entities the actor tracker holds
-(Get Tracked Remote Entities), learn when a near tier actor starts or stops standing for an entity (On
-Entity Binding Changed, and On Near Tier Binding Changed for the whole world), and keep the signed-in
-player's private per-app state (the Get My App State and Set My App State async nodes). Nothing breaks;
-follow MIGRATION.md.
-
-**New in 2.28.1:** a patch release. Get Avatar App State answers an avatar with no state for your app
-as success with an empty RawState, and Get Avatar App State As gives its output the type's defaults;
-a saved state whose size does not match the struct it is read into now fails instead of half-filling it. A
-PIE session no longer logs the plugin's own test errors. CrowdyCPP 0.93.0, with no change to the
-plugin. Nothing breaks; follow MIGRATION.md.
-
-**New in 2.28.0:** Toggle Owner Echo plays your own voice back again on realtime servers from
-v0.48.0, which send it only when asked. Set Voice Speakers and Set Video Speakers have the server
-send a player spatial voice or webcam video only from the actor ids named (at most 32, or the app's
-own lower cap; nobody for an empty list), and Hear All Voice Speakers and See All Video Speakers go
-back to everyone in range; channel voice is not affected, and which players to name is the game's
-choice. Speaker lists need realtime server v0.49.0. Studio says plainly when an organization has reached its app
-limit. CrowdyCPP 0.92.0 reads the Application API's new address names, so every tier you ship to
-needs Application API v2.85.0. Nothing breaks; follow MIGRATION.md.
-
-**New in 2.27.0:** reach is set per map. Map profiles gain Movement Distance (8 chunks), Voice
-Distance (1 chunk, was 8), Emote Distance, Snap Distance and Movement Decay, and the Crowdy State
-Relevance Distance defaults to 8 chunks (was 4). Other players' copies snap across a teleport
-instead of gliding. A Crowdy Voice settings page adds flat or spatial playback, with a shipped
-attenuation you can replace; the nearest speakers are heard instead of the first 16; and each
-player's voice can be muted or turned down by user id. Channel voice lets you hear a channel's
-members wherever they are and, in Talk mode, be heard by them (Listen mode sends nothing), with a
-new Send Voice permission and Create Channel's Members Can Speak (off by default). CrowdyCPP 0.88.0. Blueprint needs nothing but a new Limit Reached pin to wire; in C++,
-`FillEmoteRequest`, `FCrowdyVoiceSettings::ApplyTo` and `CreateChannel` take one more argument and
-`FCrowdyVoiceSettings::DistanceChunks` is a `TOptional`. Follow MIGRATION.md.
+**Earlier releases:** each one's notes are on this repository's
+[releases page](https://github.com/CrowdedKingdoms/CrowdySDK-Unreal/releases), in the
+[changelog](https://docs.crowdedkingdoms.com/releases/intro) and in
+[What's Changed](https://docs.crowdedkingdoms.com/unreal-sdk/guides/whats-changed), and the steps to move from
+each one are in [MIGRATION.md](MIGRATION.md).
 
 Full usage docs: **[docs.crowdedkingdoms.com/unreal-sdk](https://docs.crowdedkingdoms.com/unreal-sdk/intro)**
 
@@ -100,11 +67,11 @@ The SDK replicates state on two planes, and everything else follows from the spl
   being an actor.
 - **Channels, voice, teams, avatars.** Named delivery groups for chat and lobby state; spatial and
   channel voice; teams and roles; per-app avatars and profiles.
-- **Authentication.** Passwordless sign-in (email and password, magic link, social sign-in) with
-  a short-lived, app-scoped gameplay token minted after sign-in.
+- **Authentication.** Sign-in by email and password, magic link or social sign-in, with a
+  short-lived, app-scoped gameplay token minted after sign-in.
 - **Pluggable rendering.** Remote entities are drawn per map by the shipped actor-pool backend,
-  customised through two policy classes or replaced by a backend of your own; a Mass Entity
-  backend exists as a separate, opt-in plugin.
+  customised through two policy classes or replaced by a backend of your own; the Mass crowd
+  backend (the `CrowdyMass` module) is opt-in per map.
 - **Crowdy Studio.** An in-editor console to sign in, sync your app configuration, manage teams
   and channels, and reach the web console. Its **Access** page manages features and tier-feature
   grants. Its **Server Compute** page deploys your server code, lists and restores versions,
@@ -159,7 +126,7 @@ The plugin is split into focused modules under `Source/`:
 ## Documentation
 
 - [SDK guide](https://docs.crowdedkingdoms.com/unreal-sdk/intro), start here
-- [Server Logic: Server Objects](https://docs.dev.crowdedkingdoms.com/unreal-sdk/exec/overview) (dev docs until the next release)
+- [Server Logic: Server Objects](https://docs.crowdedkingdoms.com/unreal-sdk/exec/overview)
 - [Reference: subsystems, delegates, meta keys, console variables](https://docs.crowdedkingdoms.com/unreal-sdk/reference/subsystems)
 - [Changelog](https://docs.crowdedkingdoms.com/releases/intro)
 

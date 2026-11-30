@@ -25,6 +25,8 @@ struct FCrowdyUDPEndpoint;
 struct FGameSessionInfo;
 struct FWorldInitializationValues;
 
+struct FCrowdyCppAssignmentFailure;
+
 // Interfaces
 class ICrowdyMessage;
 
@@ -56,6 +58,31 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnCrowdyHUDReady);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnVoiceMicStateChanged, ECrowdyVoiceMicState, State);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnVoiceSpeakerTalking, FString, SpeakerUuid, bool, bTalking);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnVoiceChannelSpeakerTalking, int64, ChannelId, FString, SpeakerUuid, bool, bTalking);
+
+/** Why the last realtime connection attempt failed. The code and message are the server's words: show them, do not branch on the message. */
+USTRUCT(BlueprintType)
+struct CROWDYSDK_API FCrowdyConnectFailure
+{
+	GENERATED_BODY()
+
+	/** The platform's refusal code, such as PLATFORM_BUSY; empty when the failure carried none. */
+	UPROPERTY(BlueprintReadOnly, Category = "Crowdy SDK|Connection")
+	FString Code;
+
+	/** Why, in words, on one line. Empty when no connection attempt has failed since the last success. */
+	UPROPERTY(BlueprintReadOnly, Category = "Crowdy SDK|Connection")
+	FString Message;
+
+	/** How long the platform asked you to wait before connecting again, in milliseconds (at most 30,000); -1 when it named no wait. */
+	UPROPERTY(BlueprintReadOnly, Category = "Crowdy SDK|Connection")
+	int32 RetryAfterMs = -1;
+
+	/** True when the platform was shedding load: wait Retry After Ms, then connect again. */
+	UPROPERTY(BlueprintReadOnly, Category = "Crowdy SDK|Connection")
+	bool bPlatformBusy = false;
+};
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnConnectFailed, const FCrowdyConnectFailure&, Failure);
 
 /**
  *
@@ -94,6 +121,14 @@ public:
 	/** The server released this player's session after the app's idle timeout; nothing reconnects until Request UDP Access. */
 	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Connection", meta=(DisplayName="On UDP Session Inactive"))
 	FOnUDPSessionInactive OnUDPSessionInactive;
+
+	/** Fires once for each realtime connection attempt that fails, with why, ahead of the On UDP Timed Out or failed On UDP Address Notify that reports it. For a full app it fires after On UDP Address Notify (true, true) instead, and no On UDP Timed Out follows. When Platform Busy is true, wait Retry After Ms and connect again. */
+	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Connection")
+	FOnConnectFailed OnConnectFailed;
+
+	/** Why the last realtime connection attempt failed; empty (Retry After Ms -1) when the last one succeeded or none has failed. */
+	UFUNCTION(BlueprintPure, Category = "Crowdy SDK|Connection")
+	FCrowdyConnectFailure GetLastConnectFailure() const { return LastConnectFailure; }
 	
 	UPROPERTY(BlueprintAssignable, Category= "Crowdy SDK|Permissions")
 	FOnTeleportPermission OnTeleportPermission;
@@ -468,6 +503,15 @@ public:
 
 	/** The Studio agent Logout hands the sign-out to, for one built outside a subsystem collection. */
 	void SetStudioAgentForTest(UCrowdyStudioAgent* Agent);
+
+	/** What the replication subsystem's OnConnectFailed, which Initialize binds, hands this subsystem. */
+	void HandleConnectFailedForTest(const FCrowdyCppAssignmentFailure& Why) { HandleConnectFailed(Why); }
+
+	/** What the UDP subsystem's connection-up signal, which Initialize binds, does here. */
+	void HandleConnectedForTest() { OnUDPConnectionSuccessful(); }
+
+	/** How long a reconnect after this failure waits, in seconds; 0 reconnects at once. */
+	static float GetReconnectDelaySecondsForTest(const FCrowdyConnectFailure& Failure) { return ReconnectDelaySeconds(Failure); }
 #endif
 
 private:
@@ -535,6 +579,7 @@ private:
 	// A fresh connection counts as activity, so a player who has not touched an input yet is not idle from the first tick.
 	double LastConnectedSeconds = 0.0;
 	FTSTicker::FDelegateHandle IdleWatchHandle;
+	FTSTicker::FDelegateHandle ReconnectHandle;
 	bool UpdateLocalPlayerIdle(float DeltaTime);
 	bool bIsRegistered = false;
 
@@ -597,6 +642,12 @@ private:
 	 *  caller's stack, so the game hears the outcomes of a connection attempt in the order they happened. */
 	void FailUDPAccess(const FString& Reason) const;
 
+	/** Records why a connection attempt failed and fires OnConnectFailed with it. */
+	void HandleConnectFailed(const FCrowdyCppAssignmentFailure& Why);
+	void NoteConnectFailed(const FCrowdyConnectFailure& Failure);
+
+	FCrowdyConnectFailure LastConnectFailure;
+
 	/** Answers a version query that cannot succeed, with empty versions, so a caller waiting on OnVersionInfo
 	 *  is never left without an answer. */
 	void FailVersionInfo(const FString& Reason) const;
@@ -634,6 +685,8 @@ private:
 
 	UFUNCTION()
 	void OnUDPTimeout();
+	bool ReconnectWhenDue(float DeltaTime);
+	static float ReconnectDelaySeconds(const FCrowdyConnectFailure& Failure);
 
 	UFUNCTION()
 	void OnUDPInactive();

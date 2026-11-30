@@ -20,6 +20,7 @@
 #include "Network/UDP/CrowdyUDPSubsystem.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
+#include "Subsystem/CrowdyGameSession.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -128,6 +129,107 @@ bool FCrowdyReplicationRefusedAssignmentTest::RunTest(const FString& Parameters)
 
 	Connection->Disconnect();
 	Connection.Reset();
+	return true;
+}
+
+// A busy platform's refusal reaches the game with its code, its wait and its message on one line, once per failed
+// connect, and the next assignment that succeeds clears it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyReplicationRefusedAssignmentSaysWhyTest,
+	"CrowdySDK.Transport.RefusedAssignmentSaysWhy",
+	CrowdyReplicationTestSupport::CrowdyReplicationTestFlags)
+
+bool FCrowdyReplicationRefusedAssignmentSaysWhyTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyReplicationTestSupport;
+
+	FLoopbackServer Server;
+	if (!TestTrue(TEXT("a stand-in server is listening"), Server.Open()))
+	{
+		return false;
+	}
+
+	// Declared before the connection so it outlives the network thread that reads it.
+	std::atomic<int32> AssignCalls{0};
+	const int32 Port = Server.Port;
+
+	FCrowdyCppReplicationConfig Config;
+	Config.AppId = 7;
+	Config.Token = GoodToken();
+	Config.SessionReadyWaitMs = 0;
+	Config.RefreshLeadMs = 0;
+	Config.MinReassignIntervalMs = 0;
+	Config.bAdvertiseCapabilities = false;
+
+	TSharedPtr<FCrowdyCppReplication> Connection = FCrowdyCppReplication::Make(Config,
+		[&AssignCalls, Port](const FCrowdyCppShouldAbort&)
+		{
+			FCrowdyCppSessionAssignment Answer;
+			if (AssignCalls.fetch_add(1) > 0)
+			{
+				Answer.bOk = true;
+				Answer.Ip4 = TEXT("127.0.0.1");
+				Answer.ClientPort = Port;
+				return Answer;
+			}
+			Answer.ErrorCode = TEXT("PLATFORM_BUSY");
+			Answer.ErrorMessage = TEXT("The platform is busy.\nTry again shortly.");
+			Answer.RetryAfterMs = 2500;
+			return Answer;
+		},
+		NeverRefresh());
+	if (!TestNotNull(TEXT("a valid configuration yields a connection"), Connection.Get()))
+	{
+		Server.Close();
+		return false;
+	}
+
+	const TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GetTransientPackage()));
+	const TStrongObjectPtr<UCrowdyUDPSubsystem> Udp(NewObject<UCrowdyUDPSubsystem>(Instance.Get()));
+	const TStrongObjectPtr<UCrowdyCppReplicationSubsystem> Routing(NewObject<UCrowdyCppReplicationSubsystem>(Instance.Get()));
+	Routing->SetReceiveTarget(nullptr, nullptr, Udp.Get());
+
+	TArray<FCrowdyCppAssignmentFailure> Told;
+	Routing->OnConnectFailed.AddLambda([&Told](const FCrowdyCppAssignmentFailure& Why) { Told.Add(Why); });
+	Routing->SetConnection(Connection);
+
+	Connection->ConnectAsync();
+	const bool bFailed = WaitUntil([&Connection, &Told]()
+	{
+		Connection->Poll();
+		return Told.Num() > 0;
+	});
+	if (!TestTrue(TEXT("a refused assignment is told through OnConnectFailed"), bFailed))
+	{
+		Routing->OnConnectFailed.Clear();
+		Routing->SetConnection(nullptr);
+		Server.Close();
+		return false;
+	}
+
+	Connection->Poll();
+	TestEqual(TEXT("once per failed connect"), Told.Num(), 1);
+	const FCrowdyCppAssignmentFailure& Why = Told[0];
+	TestTrue(TEXT("as a failure"), Why.bFailed);
+	TestEqualSensitive(TEXT("with the platform's code"), Why.Code, FString(TEXT("PLATFORM_BUSY")));
+	TestTrue(TEXT("which reads as a busy platform"), Why.bPlatformBusy);
+	TestEqual(TEXT("with the wait it named"), Why.RetryAfterMs, static_cast<int64>(2500));
+	TestEqualSensitive(TEXT("and its message on one line"), Why.Message, FString(TEXT("The platform is busy. Try again shortly.")));
+	TestTrue(TEXT("the connection keeps the same answer"), Connection->GetLastAssignmentFailure().bPlatformBusy);
+
+	Connection->ConnectAsync();
+	const bool bAssigned = WaitUntil([&Connection]()
+	{
+		Connection->Poll();
+		return Connection->GetAssignment().bOk;
+	});
+	TestTrue(TEXT("the next assignment succeeds"), bAssigned);
+	const FCrowdyCppAssignmentFailure Cleared = Connection->GetLastAssignmentFailure();
+	TestTrue(TEXT("and clears the failure"), !Cleared.bFailed && Cleared.Code.IsEmpty() && !Cleared.bPlatformBusy);
+	TestEqual(TEXT("a success tells OnConnectFailed nothing"), Told.Num(), 1);
+
+	Routing->OnConnectFailed.Clear();
+	Routing->SetConnection(nullptr);
+	Server.Close();
 	return true;
 }
 
@@ -2539,6 +2641,143 @@ bool FCrowdyBoundAckDropsUnboundControlTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("a new token sends the capabilities again within 2 s, for the same assignment"),
 		Advertised == Nonce && FPlatformTime::Seconds() - TokenAt < 2.0);
 
+	Fixture.Shut();
+	return true;
+}
+
+// The connection is opened not to chase its own token expiry, so a rotated token installed on it moves it to a new
+// server unless the session says that token was installed on the server it is on.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyInstalledTokenReassignsUnlessAuthorizedHereTest,
+	"CrowdySDK.Transport.InstalledTokenReassignsUnlessAuthorizedHere",
+	CrowdyReplicationTestSupport::CrowdyReplicationTestFlags)
+
+bool FCrowdyInstalledTokenReassignsUnlessAuthorizedHereTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyReplicationTestSupport;
+
+	FConnectedFixture Fixture;
+	if (!TestTrue(TEXT("a connection to a local stand-in server came up"), Fixture.Open(7, 123456789, 0)))
+	{
+		Fixture.Shut();
+		return false;
+	}
+
+	const TStrongObjectPtr<UGameInstance> OuterInstance(NewObject<UGameInstance>(GetTransientPackage()));
+	const TStrongObjectPtr<UCrowdyGameSession> Session(NewObject<UCrowdyGameSession>(OuterInstance.Get()));
+	const TStrongObjectPtr<UCrowdyCppReplicationSubsystem> Routing(
+		NewObject<UCrowdyCppReplicationSubsystem>(OuterInstance.Get()));
+	Routing->SetGameSessionForTest(Session.Get());
+	Routing->SetConnection(Fixture.Connection);
+	Session->SetReplicationServer(TEXT("127.0.0.1"), Fixture.Server.Port);
+
+	// Open returns once assigned; an install before the connection is up would move it, by the rule under test.
+	const bool bUp = WaitUntil([&Fixture]()
+	{
+		Fixture.Connection->Poll();
+		return Fixture.Connection->GetState() == ECrowdyCppConnState::Connected;
+	});
+	if (!TestTrue(TEXT("and is connected"), bUp))
+	{
+		Routing->SetConnection(nullptr);
+		Fixture.Shut();
+		return false;
+	}
+
+	const auto Reconnects = [&Fixture]() { return Fixture.Connection->GetStats().Reconnects; };
+	const int64 ReconnectsBefore = Reconnects();
+
+	Session->SetGameToken(GoldenTokenString());
+	Session->SetAppTokenAuthorizedServer(TEXT("127.0.0.1"), Fixture.Server.Port);
+	TestTrue(TEXT("a token authorized on this server was installed"), Routing->InstallToken(GoldenTokenString(), 123456789, FString()));
+	WaitUntil([&Fixture]() { Fixture.Connection->Poll(); return false; }, 0.5);
+	TestEqual(TEXT("and the connection keeps its server"), Reconnects(), ReconnectsBefore);
+
+	// A rotation whose answer named no server leaves the session's pair empty.
+	Session->SetGameToken(GoldenTokenString());
+	TestTrue(TEXT("a token authorized nowhere was installed"), Routing->InstallToken(GoldenTokenString(), 123456789, FString()));
+	// Waits for the new assignment too: shutting down while it is in flight fails it, and that logs an error.
+	const bool bReassigned = WaitUntil([&Fixture, &Reconnects, ReconnectsBefore]()
+	{
+		Fixture.Connection->Poll();
+		return Reconnects() > ReconnectsBefore && Fixture.Connection->GetState() != ECrowdyCppConnState::Reconnecting;
+	});
+	TestTrue(TEXT("and the connection re-assigns"), bReassigned);
+
+	Routing->SetConnection(nullptr);
+	Fixture.Shut();
+	return true;
+}
+
+// A token install keeps the connection's server only while connected to the one the token is authorized on. A
+// connect under way may have been assigned with the previous token, so every other state moves.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyInstalledTokenKeepsOnlyWhenConnectedTest,
+	"CrowdySDK.Transport.InstalledTokenKeepsOnlyWhenConnected",
+	CrowdyReplicationTestSupport::CrowdyReplicationTestFlags)
+
+bool FCrowdyInstalledTokenKeepsOnlyWhenConnectedTest::RunTest(const FString& Parameters)
+{
+	using EState = ECrowdyCppConnState;
+	TestTrue(TEXT("connected where authorized keeps the server"),
+		UCrowdyCppReplicationSubsystem::KeepsServerAfterInstallForTest(EState::Connected, true));
+	TestFalse(TEXT("connected elsewhere moves"),
+		UCrowdyCppReplicationSubsystem::KeepsServerAfterInstallForTest(EState::Connected, false));
+	TestFalse(TEXT("a connect under way moves, whatever its stale assignment says"),
+		UCrowdyCppReplicationSubsystem::KeepsServerAfterInstallForTest(EState::Connecting, true));
+	TestFalse(TEXT("a reconnect under way moves"),
+		UCrowdyCppReplicationSubsystem::KeepsServerAfterInstallForTest(EState::Reconnecting, true));
+	TestFalse(TEXT("a failed connection asks too, and its next connect drops the request"),
+		UCrowdyCppReplicationSubsystem::KeepsServerAfterInstallForTest(EState::Failed, true));
+	return true;
+}
+
+// A connect still under way may have been assigned with the token before the rotated one, so a token installed then
+// moves it even when the session says the token is authorized on the server it was given.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyInstalledTokenMovesAConnectUnderWayTest,
+	"CrowdySDK.Transport.InstalledTokenMovesAConnectUnderWay",
+	CrowdyReplicationTestSupport::CrowdyReplicationTestFlags)
+
+bool FCrowdyInstalledTokenMovesAConnectUnderWayTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyReplicationTestSupport;
+
+	FConnectedFixture Fixture;
+	Fixture.SessionReadyWaitMs = 3000;
+	if (!TestTrue(TEXT("a connection to a local stand-in server was assigned"), Fixture.Open(7, 123456789, 0)))
+	{
+		Fixture.Shut();
+		return false;
+	}
+
+	const TStrongObjectPtr<UGameInstance> OuterInstance(NewObject<UGameInstance>(GetTransientPackage()));
+	const TStrongObjectPtr<UCrowdyGameSession> Session(NewObject<UCrowdyGameSession>(OuterInstance.Get()));
+	const TStrongObjectPtr<UCrowdyCppReplicationSubsystem> Routing(
+		NewObject<UCrowdyCppReplicationSubsystem>(OuterInstance.Get()));
+	Routing->SetGameSessionForTest(Session.Get());
+	Routing->SetConnection(Fixture.Connection);
+	Session->SetReplicationServer(TEXT("127.0.0.1"), Fixture.Server.Port);
+
+	const int64 ReconnectsBefore = Fixture.Connection->GetStats().Reconnects;
+	Session->SetGameToken(GoldenTokenString());
+	Session->SetAppTokenAuthorizedServer(TEXT("127.0.0.1"), Fixture.Server.Port);
+	TestTrue(TEXT("the connection is assigned where the token is authorized"),
+		Fixture.Connection->IsAssignedTo(TEXT("127.0.0.1"), Fixture.Server.Port));
+	if (!TestTrue(TEXT("and is still connecting"), Fixture.Connection->GetState() == ECrowdyCppConnState::Connecting))
+	{
+		Routing->SetConnection(nullptr);
+		Fixture.Shut();
+		return false;
+	}
+	TestTrue(TEXT("a token authorized on the server being connected was installed"),
+		Routing->InstallToken(GoldenTokenString(), 123456789, FString()));
+	const bool bReassigned = WaitUntil([&Fixture, ReconnectsBefore]()
+	{
+		Fixture.Connection->Poll();
+		return Fixture.Connection->GetStats().Reconnects > ReconnectsBefore
+			&& Fixture.Connection->GetState() != ECrowdyCppConnState::Reconnecting;
+	}, 6.0);
+	TestTrue(TEXT("and the connection re-assigns"), bReassigned);
+
+	Routing->SetConnection(nullptr);
 	Fixture.Shut();
 	return true;
 }

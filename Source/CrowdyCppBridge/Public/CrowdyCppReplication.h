@@ -117,6 +117,43 @@ struct FCrowdyCppSendError
 	 * to settle its own send by asking the server again, never as proof the send was refused.
 	 */
 	uint64 SendTicket = 0;
+
+	/** True when the frame answers a keepalive (CLIENT_ACTOR_HEARTBEAT) sent within the last few seconds. */
+	bool bKeepalive = false;
+};
+
+/** Why a not-present report ended. */
+enum class ECrowdyCppNotPresentEnd : uint8
+{
+	/** A keepalive there went unrefused for a few seconds, or the actor's own update came back: it is present. */
+	Accepted,
+
+	/** The actor's next keepalive or update named another chunk. */
+	Moved,
+
+	/** No keepalive was sent for the actor there for 30 seconds. */
+	Stopped
+};
+
+/**
+ * An actor's keepalive was refused as unauthorized: the player has no access in that chunk, so the server does not
+ * place the actor there, tells nobody there of it and sends the session nothing of the place. The session stays
+ * connected. A player's session gets the refusal unsigned, so treat this as something to show, not as proof.
+ */
+struct FCrowdyCppNotPresent
+{
+	/** 32 ASCII octets, valid only for the duration of the callback. */
+	TArrayView<const uint8> Uuid;
+
+	int64 ChunkX = 0;
+	int64 ChunkY = 0;
+	int64 ChunkZ = 0;
+
+	/** The sequence number of the first refused keepalive. */
+	uint8 Sequence = 0;
+
+	/** Whether that refusal arrived inside a signed bundle that verified; false on a player's own session. */
+	bool bVerified = false;
 };
 
 enum class ECrowdyCppSendReceiptKind : uint8
@@ -159,6 +196,12 @@ struct FCrowdyCppReplicationHandlers
 	 */
 	TFunction<void(const FCrowdyCppSendError&)> OnError;
 
+	/** Once per actor and place, after OnError for the same frame; the refusals that repeat every few seconds reach OnError only. */
+	TFunction<void(const FCrowdyCppNotPresent&)> OnNotPresent;
+
+	/** Once when that report ends. */
+	TFunction<void(const FCrowdyCppNotPresent&, ECrowdyCppNotPresentEnd)> OnNotPresentEnded;
+
 	/** One per change in a tracked send's fate. Untracked sends produce none. */
 	TFunction<void(const FCrowdyCppSendReceipt&)> OnSendReceipt;
 
@@ -175,6 +218,31 @@ struct FCrowdyCppSessionAssignment
 
 	/** Written to the log on failure, so keep credentials and raw server responses out of it. */
 	FString ErrorMessage;
+
+	/** The Application API's refusal code on failure, such as PLATFORM_BUSY; empty when the failure carried none. */
+	FString ErrorCode;
+
+	/** How long the Application API asked the caller to wait before asking again, in milliseconds; 0 when it named no wait. */
+	int64 RetryAfterMs = 0;
+};
+
+/**
+ * Why the last server assignment failed, as the Application API said it. The code and message are a server's text,
+ * cut to one line of at most 500 bytes, and the wait is capped at 30 seconds: show them, do not branch on the message.
+ */
+struct FCrowdyCppAssignmentFailure
+{
+	/** False when the last assignment succeeded or none was made. */
+	bool bFailed = false;
+
+	FString Code;
+	FString Message;
+
+	/** 0 when the server named no wait. */
+	int64 RetryAfterMs = 0;
+
+	/** The platform was shedding load: wait RetryAfterMs, then connect again. */
+	bool bPlatformBusy = false;
 };
 
 /**
@@ -458,8 +526,14 @@ public:
 	/** Replace the handler set. A handler already running finishes first. */
 	void SetHandlers(FCrowdyCppReplicationHandlers Handlers);
 
-	/** Install new token material after an external rotation. Ignored when the token cannot sign. */
-	void SetToken(const FCrowdyCppReplicationToken& Token);
+	/** Install new token material after an external rotation. False, and ignored, when the token cannot sign. */
+	bool SetToken(const FCrowdyCppReplicationToken& Token);
+
+	/** Whether the connection is assigned to the server at Ip4 and ClientPort. False for an empty address. */
+	bool IsAssignedTo(const FString& Ip4, int32 ClientPort) const;
+
+	/** Ask for a fresh server assignment on the network thread's next pass, keeping the current token. */
+	void RequestReassignment();
 
 	/**
 	 * Assign a server and open the socket, on the network thread. Returns immediately: the outcome arrives as a
@@ -557,6 +631,9 @@ public:
 
 	/** The endpoint currently in use. Reports nothing once the connection is down or has never come up. */
 	FCrowdyCppSessionAssignment GetAssignment() const;
+
+	/** Why the last server assignment failed, cleared by the next one that succeeds. Any thread. */
+	FCrowdyCppAssignmentFailure GetLastAssignmentFailure() const;
 
 	/**
 	 * True for an opcode the client is allowed to send. It answers about the opcode only: a send can still be

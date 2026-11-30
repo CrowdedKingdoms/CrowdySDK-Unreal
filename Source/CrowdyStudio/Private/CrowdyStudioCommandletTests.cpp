@@ -7,7 +7,11 @@
 #include "CrowdyStudioCommandlet.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Model/CrowdyStudioControllerTestAccess.h"
 #include "Settings/CrowdyStudioUserSettings.h"
 #include "UObject/StrongObjectPtr.h"
@@ -155,7 +159,8 @@ bool FCrowdyStudioCommandletRequiresYesTest::RunTest(const FString& /*Parameters
 		TEXT("-op=deletegroup -kind=channel -group=7"),
 		TEXT("-op=setteampolicy -creation=admin"),
 		TEXT("-op=setchannelpolicy -maxmembers=0"),
-		TEXT("-op=gridlimits -grid=9 -nolimit") };
+		TEXT("-op=gridlimits -grid=9 -nolimit"),
+		TEXT("-op=deleteplayers -org=5 -ids=a,b") };
 	for (const TCHAR* Params : Changing)
 	{
 		FCrowdyStudioCommandRequest Without;
@@ -1047,6 +1052,133 @@ bool FCrowdyStudioCommandletListsTheBakedRegistryTest::RunTest(const FString& /*
 	TestEqual(TEXT("the filtered counts follow the kept class"), static_cast<int32>(Filtered->GetNumberField(TEXT("eventCount"))), 1);
 	TestEqual(TEXT("a class with no state has none listed"), static_cast<int32>(Filtered->GetNumberField(TEXT("stateCount"))), 0);
 	TestEqual(TEXT("a filter matching nothing lists no class"), static_cast<int32>(UCrowdyStudioCommandlet::BuildRegistryJson(*Registry, TEXT("zzz"))->GetNumberField(TEXT("classCount"))), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyStudioCommandletParsesComputeCeilingTest, "CrowdySDK.CrowdyStudio.Commandlet.ParsesComputeCeiling", CrowdyStudioCommandletTestFlags)
+
+bool FCrowdyStudioCommandletParsesComputeCeilingTest::RunTest(const FString& /*Parameters*/)
+{
+	TestTrue(TEXT("computeceiling needs -org"), Refuses(TEXT("-op=computeceiling"), TEXT("-org")));
+	TestTrue(TEXT("-org must be an id"), Refuses(TEXT("-op=computeceiling -org=abc"), TEXT("-org")));
+
+	FCrowdyStudioCommandRequest Request;
+	if (!TestTrue(TEXT("a complete computeceiling parses"), Accepts(TEXT("-op=computeceiling -org=74637546537472"), Request)))
+	{
+		return false;
+	}
+	TestEqual(TEXT("the organization is read"), Request.OrgId, static_cast<int64>(74637546537472LL));
+	TestFalse(TEXT("computeceiling only reads, so it never needs -yes"), UCrowdyStudioCommandlet::NeedsConfirmation(Request));
+
+	const FString Usage = UCrowdyStudioCommandlet::GetUsage();
+	TestTrue(TEXT("the usage names computeceiling"), Usage.Contains(TEXT("computeceiling")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyStudioCommandletDeletePlayersRefusesBeforeAnyRequestTest, "CrowdySDK.CrowdyStudio.Commandlet.DeletePlayersRefusesBeforeAnyRequest", CrowdyStudioCommandletTestFlags)
+
+bool FCrowdyStudioCommandletDeletePlayersRefusesBeforeAnyRequestTest::RunTest(const FString& /*Parameters*/)
+{
+	TestTrue(TEXT("deleteplayers needs -org"), Refuses(TEXT("-op=deleteplayers -ids=a,b"), TEXT("-org")));
+	TestTrue(TEXT("no ids is refused"), RefusesWith(TEXT("-op=deleteplayers -org=5"), TEXT("-ids"), TEXT("1 to 100")));
+
+	TArray<FString> Ids;
+	for (int32 Index = 0; Index < 101; ++Index)
+	{
+		Ids.Add(FString::Printf(TEXT("player%d"), Index));
+	}
+	const FString Over = FString::Printf(TEXT("-op=deleteplayers -org=5 -ids=%s"), *FString::Join(Ids, TEXT(",")));
+	FCrowdyStudioCommandRequest Request;
+	FString Error;
+	TestFalse(TEXT("101 ids is refused"), UCrowdyStudioCommandlet::ParseRequest(Over, Request, Error));
+	TestTrue(TEXT("the refusal says how many were given and the most one call takes"), Error.Contains(TEXT("101")) && Error.Contains(TEXT("100")));
+	TestFalse(TEXT("the refusal prints no id"), Error.Contains(TEXT("player")));
+
+	Ids.SetNum(100);
+	const FString AtLimit = FString::Printf(TEXT("-op=deleteplayers -org=5 -ids=%s"), *FString::Join(Ids, TEXT(",")));
+	TestTrue(TEXT("100 ids is accepted"), Accepts(AtLimit, Request));
+	TestEqual(TEXT("every id is kept"), Request.ExternalIds.Num(), 100);
+
+	// The API matches external ids exactly, so two that differ only in case are two players.
+	if (TestTrue(TEXT("ids differing only in case parse"), Accepts(TEXT("-op=deleteplayers -org=5 -ids=User42,user42,User42"), Request))
+		&& TestEqual(TEXT("both are kept and only the exact repeat is dropped"), Request.ExternalIds.Num(), 2))
+	{
+		TestEqualSensitive(TEXT("the first keeps its case"), Request.ExternalIds[0], FString(TEXT("User42")));
+		TestEqualSensitive(TEXT("and so does the second"), Request.ExternalIds[1], FString(TEXT("user42")));
+	}
+
+	const FString LongestId = FString::ChrN(256, TEXT('a'));
+	TestTrue(TEXT("an id of 256 characters is accepted"), Accepts(FString::Printf(TEXT("-op=deleteplayers -org=5 -ids=%s"), *LongestId), Request));
+	TestTrue(TEXT("one of 257 is refused"), RefusesWith(FString::Printf(TEXT("-op=deleteplayers -org=5 -ids=%sa"), *LongestId), TEXT("-ids"), TEXT("256")));
+
+	TestTrue(TEXT("-ids and -idsfile together are refused"), RefusesWith(TEXT("-op=deleteplayers -org=5 -ids=a -idsfile=ids.txt"), TEXT("-ids"), TEXT("not both")));
+
+	TestTrue(TEXT("the shared helper refuses none"), !UCrowdyStudioCommandlet::FindDeleteIdsProblem(TArray<FString>()).IsEmpty());
+	TestTrue(TEXT("and accepts one"), UCrowdyStudioCommandlet::FindDeleteIdsProblem({ TEXT("a") }).IsEmpty());
+
+	const FString Usage = UCrowdyStudioCommandlet::GetUsage();
+	for (const TCHAR* Needle : { TEXT("deleteplayers"), TEXT("-ids="), TEXT("-idsfile=") })
+	{
+		TestTrue(FString::Printf(TEXT("the usage names %s"), Needle), Usage.Contains(Needle));
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyStudioCommandletDeletePlayersReadsAnIdsFileTest, "CrowdySDK.CrowdyStudio.Commandlet.DeletePlayersReadsAnIdsFile", CrowdyStudioCommandletTestFlags)
+
+bool FCrowdyStudioCommandletDeletePlayersReadsAnIdsFileTest::RunTest(const FString& /*Parameters*/)
+{
+	const FString Path = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Automation") / TEXT("CrowdyDeletePlayersIds.txt"));
+	ON_SCOPE_EXIT { IFileManager::Get().Delete(*Path); };
+
+	TestTrue(TEXT("the ids file was written"), FFileHelper::SaveStringToFile(TEXT("alpha\n  beta  \n\nalpha\r\ngamma\n"), *Path));
+	const FString Params = FString::Printf(TEXT("-op=deleteplayers -org=5 -idsfile=\"%s\" -yes"), *Path);
+	FCrowdyStudioCommandRequest Request;
+	if (!TestTrue(TEXT("a complete deleteplayers parses"), Accepts(Params, Request)))
+	{
+		return false;
+	}
+	if (!TestEqual(TEXT("blanks and repeats are dropped"), Request.ExternalIds.Num(), 3))
+	{
+		return false;
+	}
+	TestEqual(TEXT("the first id"), Request.ExternalIds[0], FString(TEXT("alpha")));
+	TestEqual(TEXT("lines are trimmed"), Request.ExternalIds[1], FString(TEXT("beta")));
+	TestEqual(TEXT("the last id"), Request.ExternalIds[2], FString(TEXT("gamma")));
+	TestFalse(TEXT("with -yes it goes ahead"), UCrowdyStudioCommandlet::NeedsConfirmation(Request));
+	Accepts(Params.Replace(TEXT(" -yes"), TEXT("")), Request);
+	TestTrue(TEXT("without -yes it needs confirmation"), UCrowdyStudioCommandlet::NeedsConfirmation(Request));
+
+	FString Lines;
+	for (int32 Index = 0; Index < 101; ++Index)
+	{
+		Lines += FString::Printf(TEXT("player%d\n"), Index);
+	}
+	TestTrue(TEXT("the long ids file was written"), FFileHelper::SaveStringToFile(Lines, *Path));
+	FString Error;
+	TestFalse(TEXT("101 lines is refused"), UCrowdyStudioCommandlet::ParseRequest(Params, Request, Error));
+	TestTrue(TEXT("the refusal names the most one call takes"), Error.Contains(TEXT("more than 100")));
+	TestFalse(TEXT("and prints no id"), Error.Contains(TEXT("player")));
+
+	TestTrue(TEXT("an ids file with ids differing only in case was written"), FFileHelper::SaveStringToFile(TEXT("User42\nuser42\n"), *Path));
+	if (TestTrue(TEXT("it parses"), Accepts(Params, Request)) && TestEqual(TEXT("both lines are kept"), Request.ExternalIds.Num(), 2))
+	{
+		TestEqualSensitive(TEXT("the first keeps its case"), Request.ExternalIds[0], FString(TEXT("User42")));
+		TestEqualSensitive(TEXT("and so does the second"), Request.ExternalIds[1], FString(TEXT("user42")));
+	}
+
+	const FString Overlong = FString::ChrN(257, TEXT('q'));
+	TestTrue(TEXT("an ids file with an overlong line was written"), FFileHelper::SaveStringToFile(FString::Printf(TEXT("alpha\n\n%s\n"), *Overlong), *Path));
+	TestFalse(TEXT("a line over 256 characters is refused"), UCrowdyStudioCommandlet::ParseRequest(Params, Request, Error));
+	TestTrue(TEXT("the refusal names its line"), Error.Contains(TEXT("line 3")));
+	TestFalse(TEXT("and not the id"), Error.Contains(TEXT("qqqq")));
+
+	TestTrue(TEXT("the empty ids file was written"), FFileHelper::SaveStringToFile(TEXT("\n\n"), *Path));
+	TestFalse(TEXT("no ids in the file is refused"), UCrowdyStudioCommandlet::ParseRequest(Params, Request, Error));
+	TestTrue(TEXT("the refusal says one to 100"), Error.Contains(TEXT("1 to 100")));
+
+	IFileManager::Get().Delete(*Path);
+	TestTrue(TEXT("a missing ids file is refused"), RefusesWith(Params, TEXT("-idsfile"), TEXT("could not be read")));
 	return true;
 }
 

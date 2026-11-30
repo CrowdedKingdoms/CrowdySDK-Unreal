@@ -24,6 +24,8 @@ struct FCrowdyAppTokenFields
 {
 	FString AppToken;
 	int64   AppGameTokenID = 0;
+	/** The user the answer names, 0 when it named none. Only cross-checked against the signed-in user. */
+	int64   UserID = 0;
 	FString ExpiresAt;
 	FString GameApiUrl;
 	FString GameApiWsUrl;
@@ -386,10 +388,13 @@ public:
 	void RefreshAppToken();
 
 	/**
-	 * Re-mint the app token from the stored SESSION token and re-assign. Called by
-	 * the SDK when the server reports UDP TOKEN_EXPIRED (error 32).
+	 * Answer a realtime server's TOKEN_EXPIRED (error 32), which arrives unsigned: at most once every 30 seconds, a
+	 * refresh naming the current server, and a re-mint from the stored SESSION token only if that refresh fails.
 	 */
 	void RecoverExpiredAppToken();
+
+	/** Re-mint at once from the stored SESSION token, for the Game API's own refusal of the app token. */
+	void RecoverRejectedAppToken();
 
 	/**
 	 * Checks for a previously saved session. If one exists, restores the SESSION
@@ -441,6 +446,12 @@ public:
 
 	/** Stands in for Initialize on a subsystem built outside a subsystem collection, sending every call to Client. */
 	void InitializeForTest(const TSharedPtr<FCrowdyCppClient>& Client, UCrowdyGameSession* InGameSession);
+
+	/** Forgets when a TOKEN_EXPIRED was last answered, so a test can send the next one at once. */
+	void ResetExpiryPacingForTest() { LastExpiryRecoverySeconds = 0.0; }
+
+	/** Whether refreshes have stopped naming the current server, as for an API that refuses the argument. */
+	bool IsServerNamingDisabledForTest() const { return bRefreshRejectedCurrentServer; }
 
 	/** Mints for a password sign-in that has already stored its session token. */
 	void MintForTest(FOnAuthSuccess OnSuccess, FOnAuthError OnError) { DispatchMint(EAuthFlow::Login, OnSuccess, OnError); }
@@ -726,6 +737,10 @@ private:
 	 * cost it exists to avoid.
 	 */
 	bool bRefreshRejectedCurrentServer = false;
+
+	/** When a TOKEN_EXPIRED was last answered; a later one inside ExpiryRecoveryIntervalSeconds is ignored. */
+	double LastExpiryRecoverySeconds = 0.0;
+	static constexpr double ExpiryRecoveryIntervalSeconds = 30.0;
 
 	/** True while a mint or refresh response is still pending, used to debounce
 	 *  overlapping rotations (e.g. an err-32 storm or a proactive/reactive overlap). */
