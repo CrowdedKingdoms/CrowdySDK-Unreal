@@ -27,6 +27,45 @@ Every release has the same subsections, in this order:
 A subsection with nothing to say is written as "None." so you never have to guess whether
 something was left out.
 
+## 2.32.0
+
+**Verdict.** Nothing breaks and nothing is deprecated. New: whether the server places the player where they stand, why a realtime connection was refused, and two Crowdy Studio admin calls. One event moves: a refused keepalive no longer fires **On Send Refused**.
+
+**Requires.** Unreal Engine 5.8. Nothing to deploy or regenerate. **On Presence Changed** needs realtime servers v0.51.0 or later, which refuse a keepalive where the player has no `access`; an older server never refuses one, so the event never fires.
+
+**What changed**
+
+| Old | New | Kind |
+|---|---|---|
+| CrowdyCPP 0.93.0. | CrowdyCPP 0.95.0, vendored in the plugin. | Dependency. |
+| A player standing where they had no access was not told; the server refused their keepalives and the plugin fired **On Send Refused** for each. | For the local player's character, the game session fires **On Presence Changed** (present, chunk X, Y, Z, reason) when the server stops or starts placing the player in a chunk, and answers **Is Present Here** and **Get Not Present Chunk**. Reasons: **No Access**, **Access Granted**, **Moved Away**, **Stopped**. The refusal arrives unsigned, so show it; never kick a player on it. A refused keepalive for another actor this client sends is no longer reported. | Addition, and a behaviour change. |
+| A refused realtime connection reported only **On UDP Timed Out** or a failed **On UDP Address Notify**. | **On Connect Failed** (Crowdy SDK subsystem) fires once per failed attempt with **Code**, **Message**, **Retry After Ms** and **Platform Busy**, and **Get Last Connect Failure** keeps the last one until a connection succeeds. | Addition. |
+| The plugin reconnected at once after a refusal that named a wait. | It waits the named time, at most 30 seconds. | Behaviour. |
+| Reading the organization's compute ceiling or removing managed players needed the web portal. | Crowdy Studio's Project page shows a read-only **Compute ceiling** card, and the commandlet adds `-op=computeceiling` and `-op=deleteplayers` (1 to 100 managed players by external id per run, permanent, needs `-yes`; a player under a legal hold is kept). | Addition. |
+
+**Do this, in order**
+
+1. Nothing is required.
+2. If you showed a message on **On Send Refused** for a player standing where they may not be, bind **On Presence Changed** on the game session instead and show it while **Is Present Here** is false.
+3. To tell the player why they cannot connect, bind **On Connect Failed**, or read **Get Last Connect Failure** in your existing **On UDP Timed Out** handler. Show **Message**; when **Platform Busy** is true, say the platform is busy rather than that the game is down.
+
+**CoreRedirects.** None.
+
+**Blueprint assets**
+
+None to re-save. A Blueprint bound to **On Send Refused** keeps working, but no longer hears refused keepalives. Find each one with a recursive `grep -a`, and check the search with a control string that every Blueprint graph holds, so an empty answer means none and not a broken search:
+
+```
+grep -r -a -l --include=*.uasset --include=*.umap "OnSendRefused" Content Plugins
+grep -r -a -l --include=*.uasset "K2Node_" Content | head -1
+```
+
+**Behaviour changes.** A keepalive refused for lack of access no longer fires **On Send Refused**: for the local player's character it fires **On Presence Changed**, and for other actors it is not reported. Other refused sends fire **On Send Refused** as before. A reconnect after a refusal that names a wait starts after that wait. A realtime token expiry notice is answered at most once every 30 seconds, with a token refresh first and a fresh token only if the refresh fails. A rotated app token keeps the connection on its server only while it is connected to the server that token is authorized on; otherwise the connection re-assigns. Actor and event notifications that are unsigned or name another app are dropped; channel messages and refusals still arrive unsigned, as before.
+
+**Verify.** Once connected, **Is Present Here** reads true and **Get Last Connect Failure** returns an empty **Message** and **Retry After Ms** -1. The Project page in Crowdy Studio shows the **Compute ceiling** card.
+
+**Removed in the next release.** None.
+
 ## 2.31.0
 
 **Verdict.** Nothing breaks and nothing is deprecated. New: whether a player ever made each voice and video choice.

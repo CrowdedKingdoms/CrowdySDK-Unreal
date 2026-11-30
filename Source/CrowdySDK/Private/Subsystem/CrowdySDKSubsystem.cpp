@@ -26,6 +26,7 @@
 #include "Network/UDP/CrowdyUDPSubsystem.h"
 #include "Network/UDP/FCrowdyUDPEndpoint.h"
 #include "CrowdyCppClient.h"
+#include "CrowdyCppReplication.h"
 #include "Network/CrowdyCpp/CrowdyCppClientSubsystem.h"
 #include "Network/CrowdyCpp/CrowdyCppReplicationSubsystem.h"
 #include "Subsystem/CrowdyAutoRegistry.h"
@@ -173,6 +174,7 @@ void UCrowdySDKSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	if (IsValid(ReplicationRouting))
 	{
 		ReplicationRouting->SetReceiveTarget(Parser, ServiceRegistry, UdpSubsystem);
+		ReplicationRouting->OnConnectFailed.AddUObject(this, &UCrowdySDKSubsystem::HandleConnectFailed);
 	}
 
 	// Subscribed up front rather than when the connection comes up, so the first ping response is measured too.
@@ -231,6 +233,8 @@ void UCrowdySDKSubsystem::BindAuthentication(UCrowdyAuthentication* Auth)
 void UCrowdySDKSubsystem::Deinitialize()
 {
 	FTSTicker::GetCoreTicker().RemoveTicker(IdleWatchHandle);
+	FTSTicker::GetCoreTicker().RemoveTicker(ReconnectHandle);
+	ReconnectHandle.Reset();
 
 	FWorldDelegates::OnPostWorldInitialization.Remove(PostWorldInitHandle);
 	BindVoiceChat(nullptr);
@@ -255,6 +259,7 @@ void UCrowdySDKSubsystem::Deinitialize()
 			Instance->GetSubsystem<UCrowdyCppReplicationSubsystem>())
 		{
 			ReplicationRouting->SetReceiveTarget(nullptr, nullptr, nullptr);
+			ReplicationRouting->OnConnectFailed.RemoveAll(this);
 		}
 	}
 
@@ -573,9 +578,11 @@ void UCrowdySDKSubsystem::OpenRoutedConnection()
 
 	Request.ReportTokenRejected = [WeakThis]()
 	{
-		if (UCrowdySDKSubsystem* Self = WeakThis.Get())
+		UCrowdySDKSubsystem* Self = WeakThis.Get();
+		const UGameInstance* Instance = Self ? Self->GetGameInstance() : nullptr;
+		if (UCrowdyAuthentication* Auth = Instance ? Instance->GetSubsystem<UCrowdyAuthentication>() : nullptr)
 		{
-			Self->HandleTokenExpired();
+			Auth->RecoverRejectedAppToken();
 		}
 	};
 
@@ -1608,10 +1615,30 @@ void UCrowdySDKSubsystem::FailUDPAccess(const FString& Reason) const
 		UdpSubsystem->SetConnectionState(EUDPConnectionState::Disconnected);
 	}
 
+	FCrowdyConnectFailure Failure;
+	Failure.Message = Reason;
+	const_cast<UCrowdySDKSubsystem*>(this)->NoteConnectFailed(Failure);
+
 	// Announced on this stack, like every other outcome of a connection attempt. Every path that reaches here runs
 	// on the game thread, and deferring one of these while the others are immediate would let the game hear them in
 	// an order the connection never reported them in.
 	OnUDPAddressNotify.Broadcast(false, false);
+}
+
+void UCrowdySDKSubsystem::HandleConnectFailed(const FCrowdyCppAssignmentFailure& Why)
+{
+	FCrowdyConnectFailure Failure;
+	Failure.Code = Why.Code;
+	Failure.Message = Why.Message.IsEmpty() ? FString(TEXT("the realtime connection did not come up")) : Why.Message;
+	Failure.RetryAfterMs = Why.RetryAfterMs > 0 ? static_cast<int32>(FMath::Min<int64>(Why.RetryAfterMs, MAX_int32)) : -1;
+	Failure.bPlatformBusy = Why.bPlatformBusy;
+	NoteConnectFailed(Failure);
+}
+
+void UCrowdySDKSubsystem::NoteConnectFailed(const FCrowdyConnectFailure& Failure)
+{
+	LastConnectFailure = Failure;
+	OnConnectFailed.Broadcast(Failure);
 }
 
 void UCrowdySDKSubsystem::FailVersionInfo(const FString& Reason) const
@@ -1777,8 +1804,37 @@ void UCrowdySDKSubsystem::OnUDPTimeout()
 	OnUDPTimedOut.Broadcast();
 
 	// Open the connection again. Success arrives as a connection state change, which restarts the session timers
-	// and re-announces the connection.
-	RequestUDPAccess();
+	// and re-announces the connection. A refusal that named a wait, such as a busy platform, is answered after it.
+	// A wait armed by an earlier failure would open a second attempt on top of this one.
+	FTSTicker::GetCoreTicker().RemoveTicker(ReconnectHandle);
+	ReconnectHandle.Reset();
+	const float WaitSeconds = ReconnectDelaySeconds(LastConnectFailure);
+	if (WaitSeconds <= 0.f)
+	{
+		RequestUDPAccess();
+		return;
+	}
+	UE_CLOG(CrowdySDKTrace::Sdk(), LogCrowdySDK, Log, TEXT("Reconnecting in %.1f s, the wait the server named."), WaitSeconds);
+	ReconnectHandle = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateUObject(this, &UCrowdySDKSubsystem::ReconnectWhenDue), WaitSeconds);
+}
+
+bool UCrowdySDKSubsystem::ReconnectWhenDue(float DeltaTime)
+{
+	ReconnectHandle.Reset();
+	// A connection opened meanwhile, by a sign-in or a token, is left alone.
+	if (UdpSubsystem && UdpSubsystem->GetConnectionState() == EUDPConnectionState::Reconnecting)
+	{
+		RequestUDPAccess();
+	}
+	return false;
+}
+
+float UCrowdySDKSubsystem::ReconnectDelaySeconds(const FCrowdyConnectFailure& Failure)
+{
+	// Held to 30 s, as the realtime library holds every server-named wait.
+	constexpr int32 MaxWaitMs = 30000;
+	return Failure.RetryAfterMs > 0 ? FMath::Min(Failure.RetryAfterMs, MaxWaitMs) / 1000.f : 0.f;
 }
 
 void UCrowdySDKSubsystem::OnUDPInactive()
@@ -1796,6 +1852,9 @@ void UCrowdySDKSubsystem::OnUDPInactive()
 void UCrowdySDKSubsystem::OnUDPConnectionSuccessful()
 {
 	LastConnectedSeconds = FPlatformTime::Seconds();
+	LastConnectFailure = FCrowdyConnectFailure();
+	FTSTicker::GetCoreTicker().RemoveTicker(ReconnectHandle);
+	ReconnectHandle.Reset();
 	OnUDPConnectionSuccess.Broadcast();
 
 	if (UCrowdySafety* Safety = GetGameInstance()->GetSubsystem<UCrowdySafety>())

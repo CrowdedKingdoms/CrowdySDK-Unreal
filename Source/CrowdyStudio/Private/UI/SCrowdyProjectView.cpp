@@ -152,6 +152,7 @@ void SCrowdyProjectView::Construct(const FArguments& InArgs)
 
 	HandleOrganizationsChanged();
 	RefreshVisibleApps();
+	RefreshComputeCeiling(false);
 }
 
 SCrowdyProjectView::~SCrowdyProjectView()
@@ -301,6 +302,7 @@ TSharedRef<SWidget> SCrowdyProjectView::BuildDetail()
 			[
 				SNew(SVerticalBox)
 				+ SVerticalBox::Slot().AutoHeight()[ BuildHeaderCard() ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 12.0f, 0.0f, 0.0f)[ BuildComputeCeilingCard() ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 12.0f, 0.0f, 8.0f)
 				[
 					SNew(SHorizontalBox)
@@ -602,6 +604,52 @@ TSharedRef<SWidget> SCrowdyProjectView::BuildHeaderCard()
 		FMargin(14.0f, 12.0f));
 }
 
+TSharedRef<SWidget> SCrowdyProjectView::BuildComputeCeilingCard()
+{
+	const ISlateStyle& Style = FCrowdyStudioStyle::Get();
+	auto Shown = [this]() { return Controller.IsValid() && Controller->GetComputeCeiling().bOk; };
+	auto Field = [this](TFunction<FString(const FCrowdyCppComputeCeiling&)> Get) -> TFunction<FString()>
+	{
+		return [this, Get]() { return Controller.IsValid() ? Get(Controller->GetComputeCeiling()) : FString(); };
+	};
+	auto OperatorFact = [this, Shown](const FText& Label, TFunction<FString()> Value) -> TSharedRef<SWidget>
+	{
+		return SNew(SBox)
+			.Visibility_Lambda([this, Shown]() { return Shown() && Controller->GetComputeCeiling().bOperatorSet ? EVisibility::Visible : EVisibility::Collapsed; })
+			[ Fact(Label, Value) ];
+	};
+
+	return CrowdyStudioWidgets::Card(
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()
+		[ SNew(STextBlock).TextStyle(&Style, "Crowdy.Text.Heading").Text(LOCTEXT("ComputeCeilingTitle", "Compute ceiling")) ]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f, 0.0f, 0.0f)
+		[
+			SNew(STextBlock).TextStyle(&Style, "Crowdy.Text.Subtle").AutoWrapText(true)
+			.Text_Lambda([this]()
+			{
+				if (!Controller.IsValid()) { return FText::GetEmpty(); }
+				if (Controller->IsFetchingComputeCeiling()) { return LOCTEXT("ComputeCeilingLoading", "Loading..."); }
+				if (!Controller->GetComputeCeilingNote().IsEmpty()) { return FText::FromString(Controller->GetComputeCeilingNote()); }
+				if (!Controller->GetComputeCeiling().bOk) { return FText::GetEmpty(); }
+				return Controller->GetComputeCeiling().bOperatorSet
+					? LOCTEXT("ComputeCeilingOperator", "What each app of this organization may run in one datacenter once it is funded, as set for this organization.")
+					: LOCTEXT("ComputeCeilingDefaults", "What each app of this organization may run in one datacenter once it is funded: the platform's defaults.");
+			})
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 12.0f, 0.0f, 0.0f)
+		[
+			SNew(SUniformGridPanel).SlotPadding(FMargin(0.0f, 0.0f, 14.0f, 8.0f))
+			.Visibility_Lambda([Shown]() { return Shown() ? EVisibility::Visible : EVisibility::Collapsed; })
+			+ SUniformGridPanel::Slot(0, 0)[ Fact(LOCTEXT("CeilingInstances", "Instances per app"), Field([](const FCrowdyCppComputeCeiling& C) { return FString::Printf(TEXT("%lld"), C.MaxInstances); })) ]
+			+ SUniformGridPanel::Slot(1, 0)[ Fact(LOCTEXT("CeilingMemory", "Reserved memory per app"), Field([](const FCrowdyCppComputeCeiling& C) { return FString::Printf(TEXT("%lld MB"), C.MaxReservedMb); })) ]
+			+ SUniformGridPanel::Slot(2, 0)[ Fact(LOCTEXT("CeilingFunded", "Funded"), Field([](const FCrowdyCppComputeCeiling& C) { return C.bFunded ? FString(TEXT("Yes")) : FString(TEXT("No, the free tier limits apply")); })) ]
+			+ SUniformGridPanel::Slot(0, 1)[ OperatorFact(LOCTEXT("CeilingReason", "Reason"), Field([](const FCrowdyCppComputeCeiling& C) { return C.Reason; })) ]
+			+ SUniformGridPanel::Slot(1, 1)[ OperatorFact(LOCTEXT("CeilingUpdated", "Set on"), Field([](const FCrowdyCppComputeCeiling& C) { return ShortDate(C.UpdatedAt); })) ]
+		],
+		FMargin(14.0f, 12.0f));
+}
+
 TSharedRef<SWidget> SCrowdyProjectView::BuildConfigurationTab()
 {
 	const ISlateStyle& Style = FCrowdyStudioStyle::Get();
@@ -837,6 +885,21 @@ void SCrowdyProjectView::HandleOrganizationsChanged()
 void SCrowdyProjectView::HandleAppsChanged()
 {
 	RefreshVisibleApps();
+	RefreshComputeCeiling(false);
+}
+
+void SCrowdyProjectView::RefreshComputeCeiling(bool bForce)
+{
+	if (!Controller.IsValid() || !SelectedApp().IsValid())
+	{
+		return;
+	}
+	const int64 OrgId = Controller->GetSelectedOrgId();
+	if (OrgId <= 0 || (!bForce && OrgId == Controller->GetComputeCeilingOrgId()))
+	{
+		return;
+	}
+	Controller->FetchComputeCeiling(OrgId);
 }
 
 TSharedRef<SWidget> SCrowdyProjectView::MakeOrgComboEntry(TSharedPtr<FStudioOrg> Org)
@@ -983,6 +1046,7 @@ FReply SCrowdyProjectView::OnRefreshClicked()
 		{
 			Controller->FetchApp(A->AppId);
 		}
+		RefreshComputeCeiling(true);
 	}
 	return FReply::Handled();
 }

@@ -150,6 +150,8 @@ struct FCrowdyCppAppTokenResult
 	FString AppToken;
 	int64 AppGameTokenID = 0;
 	FString AppID;
+	// The user the token signs in; 0 when the answer carried none.
+	int64 UserID = 0;
 	FString ExpiresAt;
 	FString GameApiUrl;
 	FString GameApiWsUrl;
@@ -219,6 +221,54 @@ struct FCrowdyCppModClientArtifact
 	int32 TickIntervalMs = 0;
 	FString CapabilityHash;
 	TArray<FString> HostFunctions;
+};
+
+/** What each of an organization's apps may run in one datacenter once the organization is funded, and whether an operator set it. */
+struct FCrowdyCppComputeCeiling
+{
+	bool bOk = false;
+	FString ErrorMessage;
+	FString ErrorCode;      // the server's extensions.code, as on FCrowdyCppJsonResult
+
+	FString OrgID;
+	int64 MaxInstances = 0;
+	int64 MaxReservedMb = 0;
+	// True when an operator set the two limits for this organization; otherwise they are the platform defaults.
+	bool bOperatorSet = false;
+	bool bFunded = false;
+	int64 DefaultMaxInstances = 0;
+	int64 DefaultMaxReservedMb = 0;
+	// Why and when the operator set the limits; empty unless bOperatorSet.
+	FString Reason;
+	FString UpdatedAt;
+};
+
+enum class ECrowdyCppManagedPlayerOutcome : uint8
+{
+	Deleted,
+	NotFound,
+	LegalHold,
+	Unknown
+};
+
+struct FCrowdyCppManagedPlayerRemoval
+{
+	FString ExternalId;
+	ECrowdyCppManagedPlayerOutcome Outcome = ECrowdyCppManagedPlayerOutcome::Unknown;
+};
+
+/** The outcome of removing managed players in one call. bOk is the transport flag; a held player does not fail the call. */
+struct FCrowdyCppManagedPlayersRemoved
+{
+	bool bOk = false;
+	FString ErrorMessage;
+	FString ErrorCode;      // the server's extensions.code, as on FCrowdyCppJsonResult
+
+	int32 Deleted = 0;
+	int32 NotFound = 0;
+	int32 Held = 0;
+	// Every external id sent, once, in the order it first appeared.
+	TArray<FCrowdyCppManagedPlayerRemoval> Players;
 };
 
 /** The outcome of an operation that answers with a list of strings. */
@@ -729,6 +779,16 @@ public:
 	// token is NOT installed on this client: an owner decides which plane it belongs to. The result also carries
 	// the app's own datacenter endpoint and the shared DiscoveryUrl, which together are what let a client relocate.
 	FCrowdyCppRequestHandle MintAppToken(int64 AppId, TFunction<void(FCrowdyCppAppTokenResult)> OnDone);
+
+	// The organization's compute ceiling (orgComputeCeiling) under the session bearer. Needs view_compute_diagnostics
+	// on the organization; a role without it is answered FORBIDDEN.
+	FCrowdyCppRequestHandle FetchComputeCeiling(int64 OrgId, TFunction<void(FCrowdyCppComputeCeiling)> OnDone);
+
+	// Delete up to MaxRemoveManagedPlayers managed players of an organization in one call, by external id, under the
+	// session bearer. No ids, or more, is refused through OnDone before any request.
+	static constexpr int32 MaxRemoveManagedPlayers = 100;
+	FCrowdyCppRequestHandle RemoveManagedPlayers(int64 OrgId, const TArray<FString>& ExternalIds,
+		TFunction<void(FCrowdyCppManagedPlayersRemoved)> OnDone);
 
 	// Fetch a Mod Script's module (execModClientArtifact) under the game bearer. Every platform refusal is NOT_FOUND;
 	// too many fetches are RATE_LIMITED.

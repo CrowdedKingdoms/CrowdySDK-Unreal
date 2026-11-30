@@ -10,6 +10,7 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Gql/CrowdyStudioQueries.h"
+#include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/FileHelper.h"
@@ -27,6 +28,8 @@ namespace CrowdyStudioCommandletDetail
 {
 	const TCHAR* const Usage = TEXT("-run=CrowdyStudio -op=apps (the account's organizations and their apps, the datacenters an app can be placed in, and the project's Network settings)")
 		TEXT(" | createapp -org=<id> -name=<text> -slug=<text> -datacenter=<code from apps> [-description=<text>] -yes (the datacenter is permanent)")
+		TEXT(" | computeceiling -org=<id> (what each of the organization's apps may run in one datacenter once funded, whether it is funded, and when an operator set it; needs the view_compute_diagnostics permission)")
+		TEXT(" | deleteplayers -org=<id> -ids=a,b,c or -idsfile=<path, one external id per line> -yes (deletes 1 to 100 managed players by external id; a player under a legal hold is kept; permanent)")
 		TEXT(" | sync -app=<id> -yes [-editoropen] (writes the app's id, organization and game endpoints into Config/DefaultGame.ini; refused while an Unreal Editor is running unless -editoropen)")
 		TEXT(" | features [-app=<id>] (the app's feature keys and each access tier with the features it grants)")
 		TEXT(" | definefeature [-app=<id>] -key=<key> [-description=<text>] -yes")
@@ -206,8 +209,14 @@ namespace CrowdyStudioCommandletDetail
 		return true;
 	}
 
-	/** A comma list, trimmed and without repeats; empty when the switch is absent. */
-	bool ReadList(const FString& Params, const TCHAR* Name, TArray<FString>& OutItems, FString& OutError)
+	bool HoldsItem(const TArray<FString>& Items, const FString& Item, const ESearchCase::Type Case)
+	{
+		return Items.ContainsByPredicate([&Item, Case](const FString& Held) { return Held.Equals(Item, Case); });
+	}
+
+	/** A comma list, trimmed and without repeats (compared with RepeatCase); empty when the switch is absent. */
+	bool ReadList(const FString& Params, const TCHAR* Name, TArray<FString>& OutItems, FString& OutError,
+		const int32 MaxChars = 64, const ESearchCase::Type RepeatCase = ESearchCase::IgnoreCase)
 	{
 		FString Text;
 		OutItems.Reset();
@@ -232,14 +241,14 @@ namespace CrowdyStudioCommandletDetail
 		for (FString& Part : Parts)
 		{
 			Part.TrimStartAndEndInline();
-			if (Part.Len() > 64)
+			if (Part.Len() > MaxChars)
 			{
-				OutError = FString::Printf(TEXT("-%s entries are at most 64 characters"), Name);
+				OutError = FString::Printf(TEXT("-%s entries are at most %d characters"), Name, MaxChars);
 				return false;
 			}
-			if (!Part.IsEmpty())
+			if (!Part.IsEmpty() && !HoldsItem(OutItems, Part, RepeatCase))
 			{
-				OutItems.AddUnique(Part);
+				OutItems.Add(Part);
 			}
 		}
 		return true;
@@ -667,6 +676,66 @@ namespace CrowdyStudioCommandletDetail
 		}
 		ReadSwitch(Params, TEXT("description"), Out.Description);
 		return true;
+	}
+
+	constexpr int64 MaxIdsFileBytes = 1024 * 1024;
+
+	constexpr int32 MaxExternalIdChars = 256;
+
+	/** One id per line, trimmed, blank lines and exact repeats dropped; the API matches external ids case-sensitively. */
+	bool ReadIdsFile(const FString& Path, TArray<FString>& OutIds, FString& OutError)
+	{
+		const FString Full = FPaths::ConvertRelativePathToFull(FPaths::LaunchDir(), Path);
+		TArray<FString> Lines;
+		if (IFileManager::Get().FileSize(*Full) > MaxIdsFileBytes || !FFileHelper::LoadFileToStringArray(Lines, *Full))
+		{
+			OutError = FString::Printf(TEXT("-idsfile=%s could not be read; it must be a text file under 1 MB with one external id per line"), *Path);
+			return false;
+		}
+		OutIds.Reset();
+		for (int32 Index = 0; Index < Lines.Num(); ++Index)
+		{
+			const FString Line = Lines[Index].TrimStartAndEnd();
+			if (Line.Len() > MaxExternalIdChars)
+			{
+				OutError = FString::Printf(TEXT("line %d of the ids file is longer than an external id, which is at most %d characters"), Index + 1, MaxExternalIdChars);
+				return false;
+			}
+			if (Line.IsEmpty() || HoldsItem(OutIds, Line, ESearchCase::CaseSensitive))
+			{
+				continue;
+			}
+			OutIds.Add(Line);
+			if (OutIds.Num() > FCrowdyCppClient::MaxRemoveManagedPlayers)
+			{
+				OutError = FString::Printf(TEXT("the ids file holds more than %d external ids, more than one call deletes; give at most %d and run the rest separately"),
+					FCrowdyCppClient::MaxRemoveManagedPlayers, FCrowdyCppClient::MaxRemoveManagedPlayers);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool ParseDeletePlayers(const FString& Params, FCrowdyStudioCommandRequest& Out, FString& OutError)
+	{
+		if (!ReadId(Params, TEXT("org"), Out.OrgId, OutError))
+		{
+			return false;
+		}
+		FString Path;
+		const bool bHasFile = ReadSwitch(Params, TEXT("idsfile"), Path);
+		if (bHasFile && HasValueSwitch(Params, TEXT("ids")))
+		{
+			OutError = TEXT("give -ids=a,b,c or -idsfile=<path>, not both");
+			return false;
+		}
+		if (bHasFile ? !ReadIdsFile(Path, Out.ExternalIds, OutError)
+			: !ReadList(Params, TEXT("ids"), Out.ExternalIds, OutError, MaxExternalIdChars, ESearchCase::CaseSensitive))
+		{
+			return false;
+		}
+		OutError = UCrowdyStudioCommandlet::FindDeleteIdsProblem(Out.ExternalIds);
+		return OutError.IsEmpty();
 	}
 
 	/** A commandlet has no engine loop, so the ticker (which also ticks the HTTP module) is driven here until the condition holds or the time runs out. */
@@ -2325,9 +2394,115 @@ namespace CrowdyStudioCommandletDetail
 		return true;
 	}
 
+	bool RunComputeCeiling(FRun& Run)
+	{
+		const int64 OrgId = Run.Request.OrgId;
+		if (!SignIn(Run))
+		{
+			return false;
+		}
+		Run.StatusError.Reset();
+		Run.Controller->FetchComputeCeiling(OrgId);
+		if (!Settle(Run))
+		{
+			return false;
+		}
+		const FCrowdyCppComputeCeiling& Ceiling = Run.Controller->GetComputeCeiling();
+		if (!Ceiling.bOk)
+		{
+			Run.Error = Run.Controller->GetComputeCeilingNote();
+			return false;
+		}
+		Run.Result->SetStringField(TEXT("orgId"), IdText(OrgId));
+		Run.Result->SetNumberField(TEXT("maxInstances"), static_cast<double>(Ceiling.MaxInstances));
+		Run.Result->SetNumberField(TEXT("maxReservedMb"), static_cast<double>(Ceiling.MaxReservedMb));
+		Run.Result->SetBoolField(TEXT("operatorSet"), Ceiling.bOperatorSet);
+		Run.Result->SetBoolField(TEXT("funded"), Ceiling.bFunded);
+		Run.Result->SetNumberField(TEXT("defaultMaxInstances"), static_cast<double>(Ceiling.DefaultMaxInstances));
+		Run.Result->SetNumberField(TEXT("defaultMaxReservedMb"), static_cast<double>(Ceiling.DefaultMaxReservedMb));
+		Run.Result->SetStringField(TEXT("reason"), Ceiling.Reason);
+		Run.Result->SetStringField(TEXT("updatedAt"), Ceiling.UpdatedAt);
+		Step(FString::Printf(TEXT("organization %lld: each app may run %lld instance(s) and reserve %lld MB per datacenter once funded; the organization is %s"),
+			OrgId, Ceiling.MaxInstances, Ceiling.MaxReservedMb, Ceiling.bFunded ? TEXT("funded") : TEXT("not funded, so the free tier limits apply")));
+		Step(FString::Printf(TEXT("platform defaults: %lld instance(s), %lld MB"), Ceiling.DefaultMaxInstances, Ceiling.DefaultMaxReservedMb));
+		Step(Ceiling.bOperatorSet ? FString::Printf(TEXT("set by an operator on %s: %s"), *Ceiling.UpdatedAt, *Ceiling.Reason) : FString(TEXT("no operator set these; they are the platform defaults")));
+		return true;
+	}
+
+	const TCHAR* OutcomeText(ECrowdyCppManagedPlayerOutcome Outcome)
+	{
+		switch (Outcome)
+		{
+		case ECrowdyCppManagedPlayerOutcome::Deleted:   return TEXT("DELETED");
+		case ECrowdyCppManagedPlayerOutcome::NotFound:  return TEXT("NOT_FOUND");
+		case ECrowdyCppManagedPlayerOutcome::LegalHold: return TEXT("LEGAL_HOLD");
+		default:                                        return TEXT("UNKNOWN");
+		}
+	}
+
+	bool RunDeletePlayers(FRun& Run)
+	{
+		const FCrowdyStudioCommandRequest& Request = Run.Request;
+		if (!SignIn(Run))
+		{
+			return false;
+		}
+		Run.Result->SetStringField(TEXT("orgId"), IdText(Request.OrgId));
+		Run.Result->SetNumberField(TEXT("requested"), Request.ExternalIds.Num());
+		Run.Result->SetBoolField(TEXT("changed"), false);
+		const FString Count = FString::Printf(TEXT("%d managed player(s) of organization %lld"), Request.ExternalIds.Num(), Request.OrgId);
+		if (!Confirm(Run, TEXT("would delete ") + Count, TEXT("deleting ") + Count, TEXT("Deleting a managed player is permanent")))
+		{
+			return false;
+		}
+
+		const TSharedRef<TOptional<FCrowdyCppManagedPlayersRemoved>> Answer = MakeShared<TOptional<FCrowdyCppManagedPlayersRemoved>>();
+		Run.Controller->RemoveManagedPlayers(Request.OrgId, Request.ExternalIds,
+			[Answer](const FCrowdyCppManagedPlayersRemoved& Result) { Answer->Emplace(Result); });
+		if (!Pump([Answer]() { return Answer->IsSet(); }, ReadTimeoutSeconds))
+		{
+			Run.Error = TEXT("Crowdy did not answer in time");
+			return false;
+		}
+		const FCrowdyCppManagedPlayersRemoved& Removed = Answer->GetValue();
+		if (!Removed.bOk)
+		{
+			Run.Error = Removed.ErrorMessage;
+			return false;
+		}
+		Run.Result->SetBoolField(TEXT("changed"), Removed.Deleted > 0);
+		Run.Result->SetNumberField(TEXT("deleted"), Removed.Deleted);
+		Run.Result->SetNumberField(TEXT("notFound"), Removed.NotFound);
+		Run.Result->SetNumberField(TEXT("held"), Removed.Held);
+		TArray<TSharedPtr<FJsonValue>> Rows;
+		for (const FCrowdyCppManagedPlayerRemoval& Player : Removed.Players)
+		{
+			if (!HoldsItem(Request.ExternalIds, Player.ExternalId, ESearchCase::CaseSensitive))
+			{
+				continue;
+			}
+			const TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
+			Row->SetStringField(TEXT("externalId"), Player.ExternalId);
+			Row->SetStringField(TEXT("outcome"), OutcomeText(Player.Outcome));
+			Rows.Add(MakeShared<FJsonValueObject>(Row));
+			Step(FString::Printf(TEXT("player %s: %s"), *Player.ExternalId, OutcomeText(Player.Outcome)));
+		}
+		Run.Result->SetArrayField(TEXT("players"), Rows);
+		Step(FString::Printf(TEXT("deleted %d, not found %d, kept under a legal hold %d"), Removed.Deleted, Removed.NotFound, Removed.Held));
+		return true;
+	}
+
 	bool Execute(FRun& Run)
 	{
 		const FString& Op = Run.Request.Op;
+		if (Op == TEXT("computeceiling"))
+		{
+			return RunComputeCeiling(Run);
+		}
+		if (Op == TEXT("deleteplayers"))
+		{
+			return RunDeletePlayers(Run);
+		}
 		if (Op == TEXT("registry"))
 		{
 			return RunRegistry(Run);
@@ -2506,6 +2681,14 @@ bool UCrowdyStudioCommandlet::ParseRequest(const FString& Params, FCrowdyStudioC
 	{
 		return ParseCreateApp(Params, OutRequest, OutError);
 	}
+	if (OutRequest.Op == TEXT("computeceiling"))
+	{
+		return ReadId(Params, TEXT("org"), OutRequest.OrgId, OutError);
+	}
+	if (OutRequest.Op == TEXT("deleteplayers"))
+	{
+		return ParseDeletePlayers(Params, OutRequest, OutError);
+	}
 	if (IsAppScopedOp(OutRequest.Op))
 	{
 		return ParseAppScoped(Params, OutRequest, OutError);
@@ -2518,7 +2701,7 @@ bool UCrowdyStudioCommandlet::NeedsConfirmation(const FCrowdyStudioCommandReques
 {
 	static const TCHAR* const ChangingOps[] = { TEXT("createapp"), TEXT("sync"), TEXT("definefeature"), TEXT("grantfeature"), TEXT("revokefeature"),
 		TEXT("createteam"), TEXT("createchannel"), TEXT("creategrid"), TEXT("grantgrid"), TEXT("revokegrid"), TEXT("addmember"), TEXT("removemember"), TEXT("setroles"),
-		TEXT("createrole"), TEXT("updaterole"), TEXT("deleterole"), TEXT("updategroup"), TEXT("deletegroup"), TEXT("setteampolicy"), TEXT("setchannelpolicy"), TEXT("gridlimits") };
+		TEXT("createrole"), TEXT("updaterole"), TEXT("deleterole"), TEXT("updategroup"), TEXT("deletegroup"), TEXT("setteampolicy"), TEXT("setchannelpolicy"), TEXT("gridlimits"), TEXT("deleteplayers") };
 	return !Request.bYes && Algo::AnyOf(ChangingOps, [&Request](const TCHAR* Name) { return Request.Op == Name; });
 }
 
@@ -2709,6 +2892,19 @@ FString UCrowdyStudioCommandlet::FindCreateProblem(const FCrowdyStudioCommandReq
 	if (!Placeable.ContainsByPredicate([&Request](const FString& Code) { return Code.Equals(Request.Datacenter, ESearchCase::CaseSensitive); }))
 	{
 		return FString::Printf(TEXT("-datacenter=%s is not a datacenter an app can be placed in; choose one of: %s"), *Request.Datacenter, *FString::Join(Placeable, TEXT(", ")));
+	}
+	return FString();
+}
+
+FString UCrowdyStudioCommandlet::FindDeleteIdsProblem(const TArray<FString>& Ids)
+{
+	if (Ids.IsEmpty())
+	{
+		return FString::Printf(TEXT("-ids=a,b,c or -idsfile=<path> is required: 1 to %d external ids"), FCrowdyCppClient::MaxRemoveManagedPlayers);
+	}
+	if (Ids.Num() > FCrowdyCppClient::MaxRemoveManagedPlayers)
+	{
+		return FString::Printf(TEXT("%d external ids is more than one call deletes; give at most %d and run the rest separately"), Ids.Num(), FCrowdyCppClient::MaxRemoveManagedPlayers);
 	}
 	return FString();
 }

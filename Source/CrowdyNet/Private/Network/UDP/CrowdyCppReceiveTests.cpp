@@ -6,6 +6,7 @@
 #include "Core/UDP/Enums/ECrowdyMessageType.h"
 #include "Core/UDP/Enums/ECrowdyTarget.h"
 #include "Core/UDP/Interfaces/ICrowdyMessage.h"
+#include "CrowdyNetTestRecorder.h"
 #include "Engine/GameInstance.h"
 #include "Internal/FCrowdyServiceRegistry.h"
 #include "Messages/Actor/FActorLeftNotification.h"
@@ -1278,6 +1279,175 @@ bool FCrowdyRoutedDeliveryHonoursDiscardTest::RunTest(const FString& Parameters)
 
 	Routing->SetConnection(nullptr);
 	Layer.Subscription.Release();
+	Fixture.Shut();
+	return true;
+}
+
+// Where the player has no access the server refuses every keepalive, every few seconds. The player is told once that
+// they are not present there and once when that ends, and no refusal of a keepalive reaches On Send Refused, while
+// the refusal of any other send still does.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRefusedKeepaliveReportsPresenceOnceTest,
+	"CrowdySDK.Transport.RefusedKeepaliveReportsPresenceOnce",
+	CrowdyReplicationTestSupport::CrowdyReplicationTestFlags)
+
+bool FCrowdyRefusedKeepaliveReportsPresenceOnceTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyReplicationTestSupport;
+	using namespace CrowdyReceiveTestSupport;
+
+	AddExpectedMessagePlain(TEXT("The player has no access in chunk"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 2);
+	AddExpectedMessagePlain(TEXT("The server rejected a send"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 1);
+
+	FParserFixture Parsing;
+	if (!TestTrue(TEXT("a parser and the session it reads were created"), Parsing.Open()))
+	{
+		return false;
+	}
+
+	// The session holds its id in another case than the wire carries, and that is still the local player.
+	Parsing.Session->SetUUID(FString(ANSI_TO_TCHAR(CrowdyWireParity::GoldenUuid())).ToUpper());
+
+	FConnectedFixture Fixture;
+	if (!TestTrue(TEXT("a connection to a local stand-in server came up"), Fixture.Open()))
+	{
+		Fixture.Shut();
+		return false;
+	}
+	if (!TestTrue(TEXT("the stand-in server learned where to answer"), Fixture.Prime()))
+	{
+		Fixture.Shut();
+		return false;
+	}
+
+	const TStrongObjectPtr<UCrowdyCppReplicationSubsystem> Routing(
+		NewObject<UCrowdyCppReplicationSubsystem>(Parsing.Instance.Get()));
+	const TStrongObjectPtr<UCrowdyNetTestRecorder> Recorder(NewObject<UCrowdyNetTestRecorder>());
+	Routing->SetGameSessionForTest(Parsing.Session.Get());
+	Routing->SetReceiveTarget(Parsing.Parser.Get(), &Parsing.Registry, Parsing.Stats.Get());
+	Routing->SetConnection(Fixture.Connection);
+	Routing->OnSendRefused.AddDynamic(Recorder.Get(), &UCrowdyNetTestRecorder::HandleSendRefused);
+	Parsing.Session->OnPresenceChanged.AddDynamic(Recorder.Get(), &UCrowdyNetTestRecorder::HandlePresenceChanged);
+
+	constexpr uint8 Unauthorized = 7;
+	constexpr uint8 Keepalive = static_cast<uint8>(ECrowdyMessageType::CLIENT_ACTOR_HEARTBEAT);
+
+	// Sends one message under the session's actor id and returns the sequence the stand-in server saw it under, or -1.
+	const auto Send = [this, &Fixture](const uint8 Opcode, const int64 ChunkX, const int64 ChunkY, const int64 ChunkZ,
+		const TArray<uint8>& Payload)
+	{
+		FString SendError;
+		if (!Fixture.Connection->SendSpatial(Opcode, ChunkX, ChunkY, ChunkZ, GoldenUuidView(), Payload, 8, 0, SendError))
+		{
+			AddError(FString::Printf(TEXT("a send of opcode %u was refused locally: %s"), Opcode, *SendError));
+			return -1;
+		}
+		const TArray<uint8> OnTheWire = Fixture.Server.Receive();
+		return OnTheWire.Num() > 0 ? static_cast<int32>(OnTheWire.Last()) : -1;
+	};
+
+	const auto Refuse = [&Fixture](const int32 Sequence)
+	{
+		const TArray<uint8> Refusal = {static_cast<uint8>(ECrowdyMessageType::GENERIC_ERROR_MESSAGE),
+			static_cast<uint8>(Sequence), Unauthorized};
+		return Sequence >= 0 && Fixture.Server.SendToClient(Refusal);
+	};
+
+	const auto SendAndRefuse = [&Send, &Refuse](const uint8 Opcode, const int64 ChunkX, const int64 ChunkY,
+		const int64 ChunkZ, const TArray<uint8>& Payload)
+	{
+		return Refuse(Send(Opcode, ChunkX, ChunkY, ChunkZ, Payload));
+	};
+
+	const auto PollUntilParsed = [&Fixture, &Parsing](const int64 CountedBefore)
+	{
+		return WaitUntil([&Fixture, &Parsing, CountedBefore]()
+		{
+			Fixture.Connection->Poll();
+			return Parsing.MessagesReceived() > CountedBefore;
+		});
+	};
+
+	TestTrue(TEXT("a keepalive was sent and refused"), SendAndRefuse(Keepalive, 1, 2, 3, TArray<uint8>()));
+	const bool bReported = WaitUntil([&Fixture, &Recorder]()
+	{
+		Fixture.Connection->Poll();
+		return Recorder->Presence.Num() > 0;
+	});
+	if (!TestTrue(TEXT("the refused keepalive is reported to the session"), bReported))
+	{
+		Routing->SetConnection(nullptr);
+		Fixture.Shut();
+		return false;
+	}
+	int64 X = 0;
+	int64 Y = 0;
+	int64 Z = 0;
+	TestFalse(TEXT("the player is not present"), Parsing.Session->IsPresentHere());
+	TestTrue(TEXT("in the chunk the keepalive named"), Parsing.Session->GetNotPresentChunk(X, Y, Z) && X == 1 && Y == 2 && Z == 3);
+	const FCrowdyRecordedPresence First = Recorder->Presence[0];
+	TestTrue(TEXT("told as not present, in that chunk, for no access"),
+		!First.bPresent && First.Chunk == FInt64Vector(1, 2, 3) && First.Reason == ECrowdyPresenceChange::NoAccess);
+
+	const int64 CountedBeforeRepeat = Parsing.MessagesReceived();
+	TestTrue(TEXT("the next keepalive there was sent and refused"), SendAndRefuse(Keepalive, 1, 2, 3, TArray<uint8>()));
+	TestTrue(TEXT("its refusal was delivered"), PollUntilParsed(CountedBeforeRepeat));
+	TestEqual(TEXT("a repeated refusal tells the session nothing more"), Recorder->Presence.Num(), 1);
+	TestEqual(TEXT("and no refused keepalive reaches On Send Refused"), Recorder->Refusals.Num(), 0);
+
+	const TArray<uint8> Text = {0x41};
+	TestTrue(TEXT("a text packet was sent and refused"),
+		SendAndRefuse(static_cast<uint8>(ECrowdyMessageType::CLIENT_TEXT_PACKET), 1, 2, 3, Text));
+	const bool bRefusalTold = WaitUntil([&Fixture, &Recorder]()
+	{
+		Fixture.Connection->Poll();
+		return Recorder->Refusals.Num() > 0;
+	});
+	TestTrue(TEXT("any other refused send still reaches On Send Refused"), bRefusalTold);
+	TestEqual(TEXT("and leaves the presence report as it was"), Recorder->Presence.Num(), 1);
+
+	// The connection ends a report after the messages of the poll that saw it end, so the end is awaited before the
+	// new chunk's refusal is pushed, or one poll could make the new report ahead of ending the old one.
+	const int32 MovedSequence = Send(Keepalive, 4, 5, 6, TArray<uint8>());
+	const bool bMoved = WaitUntil([&Fixture, &Recorder]()
+	{
+		Fixture.Connection->Poll();
+		return Recorder->Presence.Num() >= 2;
+	});
+	if (TestTrue(TEXT("a keepalive naming another chunk ends the report"), bMoved))
+	{
+		const FCrowdyRecordedPresence& Ended = Recorder->Presence[1];
+		TestTrue(TEXT("as moved, in its own chunk"),
+			Ended.bPresent && Ended.Chunk == FInt64Vector(1, 2, 3) && Ended.Reason == ECrowdyPresenceChange::Moved);
+		TestTrue(TEXT("and the player is present"), Parsing.Session->IsPresentHere());
+	}
+
+	TestTrue(TEXT("that keepalive was refused"), Refuse(MovedSequence));
+	const bool bNewPlace = WaitUntil([&Fixture, &Recorder]()
+	{
+		Fixture.Connection->Poll();
+		return Recorder->Presence.Num() >= 3;
+	});
+	if (TestTrue(TEXT("the new chunk makes its own report"), bNewPlace))
+	{
+		const FCrowdyRecordedPresence& Made = Recorder->Presence[2];
+		TestTrue(TEXT("naming the new chunk"),
+			!Made.bPresent && Made.Chunk == FInt64Vector(4, 5, 6) && Made.Reason == ECrowdyPresenceChange::NoAccess);
+	}
+
+	Parsing.Session->EndSignIn();
+	TestTrue(TEXT("a sign-out makes the player present"), Parsing.Session->IsPresentHere());
+	if (TestEqual(TEXT("and tells it once"), Recorder->Presence.Num(), 4))
+	{
+		const FCrowdyRecordedPresence& Cleared = Recorder->Presence[3];
+		TestTrue(TEXT("as stopped, in the chunk that refused"),
+			Cleared.bPresent && Cleared.Chunk == FInt64Vector(4, 5, 6) && Cleared.Reason == ECrowdyPresenceChange::Stopped);
+	}
+
+	Routing->OnSendRefused.RemoveAll(Recorder.Get());
+	Parsing.Session->OnPresenceChanged.RemoveAll(Recorder.Get());
+	Routing->SetConnection(nullptr);
 	Fixture.Shut();
 	return true;
 }

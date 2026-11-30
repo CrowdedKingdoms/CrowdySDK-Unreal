@@ -12,8 +12,12 @@
 class FCrowdyCppReplication;
 class FCrowdyMessageParser;
 enum class ECrowdyCppConnState : uint8;
+enum class ECrowdyCppNotPresentEnd : uint8;
+struct FCrowdyCppAssignmentFailure;
+struct FCrowdyCppNotPresent;
 class FCrowdyServiceRegistry;
 class ICrowdyMessage;
+class UCrowdyGameSession;
 class UCrowdyUDPSubsystem;
 
 /** What happened to a message offered to the replication connection. */
@@ -154,6 +158,8 @@ struct FCrowdyTrackedSend
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnCrowdyTrackedSend, const FCrowdyTrackedSend&);
 
+DECLARE_MULTICAST_DELEGATE_OneParam(FOnCrowdyCppConnectFailed, const FCrowdyCppAssignmentFailure&);
+
 /**
  * Owns the replication connection the running game sends its UDP traffic through, in both directions.
  *
@@ -186,7 +192,8 @@ public:
 	/**
 	 * Fires on the game thread when the realtime server refuses a send this client made, such as a channel message from a player
 	 * whose access tier lacks use_text_chat. The send had already left, so this is the only sign it went nowhere. The same code,
-	 * message type and channel is told at most once a second.
+	 * message type and channel is told at most once a second. A keepalive refused for lack of access is not told here: the local
+	 * player's goes to the game session's presence (On Presence Changed), and other actors' are not reported.
 	 */
 	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Realtime")
 	FOnCrowdySendRefused OnSendRefused;
@@ -194,8 +201,20 @@ public:
 	/** A refused send as On Send Refused reports it, or false when the server's frame names no send on record. */
 	static bool DescribeSendRefusal(const struct FCrowdyCppSendError& Error, FCrowdySendRefusal& OutRefusal);
 
+	/** Fires on the game thread each time the connection ends Failed, with why its server assignment failed, before the connection state and timeout signal change. */
+	FOnCrowdyCppConnectFailed OnConnectFailed;
+
 #if WITH_DEV_AUTOMATION_TESTS
 	bool AdmitRefusalForTest(const FCrowdySendRefusal& Refusal, double Now) { return AdmitRefusal(Refusal, Now); }
+
+	/** Stands in for the game instance's session on a subsystem built outside a collection. */
+	void SetGameSessionForTest(UCrowdyGameSession* Session);
+
+	/** Whether a token install keeps the connection's server, for a connection in State. */
+	static bool KeepsServerAfterInstallForTest(ECrowdyCppConnState State, bool bAssignedWhereAuthorized)
+	{
+		return KeepsServerAfterInstall(State, bAssignedWhereAuthorized);
+	}
 #endif
 
 	/**
@@ -245,7 +264,8 @@ public:
 
 	/**
 	 * Install rotated token material on the installed connection, so it signs with the current token rather than the
-	 * one it opened with.
+	 * one it opened with. The connection keeps its server only while it is connected to the server this token is
+	 * authorized on, and re-assigns otherwise, including during a connect still under way.
 	 *
 	 * Returns false when there was no connection to install it on, which is the caller's cue that a rotation
 	 * arriving before the first connection still leaves it to open one.
@@ -395,6 +415,22 @@ private:
 	void ClearAppPausedByServer();
 	int64 CountMessagesSent();
 	bool TickAppPausedExpiry(float DeltaTime);
+
+	/** A refused keepalive is reported once per actor and place; only the local player's report reaches the session. */
+	void NoteNotPresent(const FCrowdyCppNotPresent& Report);
+	void NoteNotPresentEnded(const FCrowdyCppNotPresent& Report, ECrowdyCppNotPresentEnd Why);
+
+	/** Tells OnConnectFailed why the installed connection's last assignment failed. */
+	void ReportConnectFailed();
+
+	UCrowdyGameSession* ResolveGameSession() const;
+
+	/** A token install keeps the server only while connected to the one the token is authorized on. */
+	static bool KeepsServerAfterInstall(ECrowdyCppConnState State, bool bAssignedWhereAuthorized);
+
+#if WITH_DEV_AUTOMATION_TESTS
+	TWeakObjectPtr<UCrowdyGameSession> GameSessionForTest;
+#endif
 
 	/**
 	 * Say something, occasionally, about inbound traffic the drain could not keep up with: drains the frame budget

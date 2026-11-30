@@ -2,8 +2,8 @@
 // Regenerate with: node scripts/codegen.mjs
 // Inputs: operations/**/*.graphql and schema.gql (synced from the published
 // SDL at https://docs.crowdedkingdoms.com/schema/application-api.graphql).
-// schema.gql sha256: f20601bed52d58acd1331708b824fcd1b61669f220b173a16e3952e09f84ee02
-// operations sha256: 2b4233c7ee65ea2ab6b163cb036808d8b516bb2a2e33c3f4df2b337c4ff13549
+// schema.gql sha256: 22595915cfc02c8ccfaa01bcf3c330b42ceeeb729e939eab6881795738945cf8
+// operations sha256: eb30824b4030a900259f587fafbccbd74c092f37262db30454301712ae9bef76
 
 #pragma once
 
@@ -1137,6 +1137,28 @@ inline std::optional<LegalAcceptanceMethod> legalAcceptanceMethodFromString(std:
   return std::nullopt;
 }
 
+enum class ManagedPlayerDeletion {
+  DELETED,
+  NOT_FOUND,
+  LEGAL_HOLD,
+};
+
+inline constexpr std::string_view toString(ManagedPlayerDeletion v) {
+  switch (v) {
+    case ManagedPlayerDeletion::DELETED: return "DELETED";
+    case ManagedPlayerDeletion::NOT_FOUND: return "NOT_FOUND";
+    case ManagedPlayerDeletion::LEGAL_HOLD: return "LEGAL_HOLD";
+  }
+  return "";
+}
+
+inline std::optional<ManagedPlayerDeletion> managedPlayerDeletionFromString(std::string_view s) {
+  if (s == "DELETED") return ManagedPlayerDeletion::DELETED;
+  if (s == "NOT_FOUND") return ManagedPlayerDeletion::NOT_FOUND;
+  if (s == "LEGAL_HOLD") return ManagedPlayerDeletion::LEGAL_HOLD;
+  return std::nullopt;
+}
+
 enum class ParentalConsentFeature {
   VOICE,
   VIDEO,
@@ -1345,6 +1367,31 @@ inline std::optional<ProjectLogicLocation> projectLogicLocationFromString(std::s
   if (s == "CLIENTS") return ProjectLogicLocation::CLIENTS;
   if (s == "LIGHT_SERVER_CODE") return ProjectLogicLocation::LIGHT_SERVER_CODE;
   if (s == "FULL_SERVER_SIMULATION") return ProjectLogicLocation::FULL_SERVER_SIMULATION;
+  return std::nullopt;
+}
+
+enum class ProjectProfileStatus {
+  INCOMPLETE,
+  WAITING_FOR_REVIEW,
+  APPROVED,
+  DECLINED,
+};
+
+inline constexpr std::string_view toString(ProjectProfileStatus v) {
+  switch (v) {
+    case ProjectProfileStatus::INCOMPLETE: return "INCOMPLETE";
+    case ProjectProfileStatus::WAITING_FOR_REVIEW: return "WAITING_FOR_REVIEW";
+    case ProjectProfileStatus::APPROVED: return "APPROVED";
+    case ProjectProfileStatus::DECLINED: return "DECLINED";
+  }
+  return "";
+}
+
+inline std::optional<ProjectProfileStatus> projectProfileStatusFromString(std::string_view s) {
+  if (s == "INCOMPLETE") return ProjectProfileStatus::INCOMPLETE;
+  if (s == "WAITING_FOR_REVIEW") return ProjectProfileStatus::WAITING_FOR_REVIEW;
+  if (s == "APPROVED") return ProjectProfileStatus::APPROVED;
+  if (s == "DECLINED") return ProjectProfileStatus::DECLINED;
   return std::nullopt;
 }
 

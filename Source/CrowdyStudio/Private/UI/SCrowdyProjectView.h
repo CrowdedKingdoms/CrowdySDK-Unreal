@@ -34,6 +34,7 @@ private:
 	TSharedRef<SWidget> BuildRail();
 	TSharedRef<SWidget> BuildDetail();
 	TSharedRef<SWidget> BuildHeaderCard();
+	TSharedRef<SWidget> BuildComputeCeilingCard();
 	TSharedRef<SWidget> BuildConfigurationTab();
 	TSharedRef<SWidget> BuildConnectionTab();
 
@@ -46,6 +47,8 @@ private:
 	void RefreshVisibleApps();
 	void HandleOrganizationsChanged();
 	void HandleAppsChanged();
+	// Reads the compute ceiling of the selected app's organization, once per organization unless bForce.
+	void RefreshComputeCeiling(bool bForce);
 
 	TSharedRef<SWidget> MakeOrgComboEntry(TSharedPtr<FStudioOrg> Org);
 	void OnOrgComboChanged(TSharedPtr<FStudioOrg> Org, ESelectInfo::Type SelectInfo);

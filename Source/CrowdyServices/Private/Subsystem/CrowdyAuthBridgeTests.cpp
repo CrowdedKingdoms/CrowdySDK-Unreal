@@ -3,10 +3,15 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Dom/JsonValue.h"
+#include "Engine/GameInstance.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/OutputDevice.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Subsystem/CrowdyAuthPayloads.h"
+#include "Subsystem/CrowdyGameSession.h"
+#include "UObject/Package.h"
+#include "UObject/StrongObjectPtr.h"
 
 // Covers the thing about the migrated authentication surface that only a live server would otherwise reveal: which
 // bearer each call carries. This is where the answers are least obvious, because these calls are how a caller
@@ -721,6 +726,69 @@ bool FCrowdyAuthLegalAcceptanceRefusalCarriesItsCodeTest::RunTest(const FString&
 			Captured.ErrorCode.Equals(CrowdyCppLegalAcceptanceRequiredCode, ESearchCase::CaseSensitive));
 	}
 
+	return true;
+}
+
+namespace CrowdyAuthBridgeTestSupport
+{
+	// Collects the warnings the authentication pipeline logs while it is registered.
+	class FWarningCapture : public FOutputDevice
+	{
+	public:
+		TArray<FString> Warnings;
+
+		virtual void Serialize(const TCHAR* Message, ELogVerbosity::Type Verbosity, const FName& Category) override
+		{
+			if (Verbosity == ELogVerbosity::Warning && Category == TEXT("LogCrowdyServices"))
+			{
+				Warnings.Add(Message);
+			}
+		}
+	};
+
+	int32 CountUserMismatchWarnings(int64 SignedInUser, int64 AnswerUser)
+	{
+		TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GetTransientPackage(), NAME_None, RF_Transient));
+		TStrongObjectPtr<UCrowdyGameSession> Session(NewObject<UCrowdyGameSession>(Instance.Get()));
+		TStrongObjectPtr<UCrowdyAuthentication> Auth(NewObject<UCrowdyAuthentication>(Instance.Get()));
+		const TSharedPtr<FCrowdyCppClient> Client = MakeAuthTestClient(AppTokenBody);
+		Session->SetUserID(SignedInUser);
+		Auth->InitializeForTest(Client, Session.Get());
+
+		FCrowdyAppTokenFields Fields;
+		Fields.AppToken = TEXT("app-xyz");
+		Fields.UserID = AnswerUser;
+		FWarningCapture Capture;
+		GLog->AddOutputDevice(&Capture);
+		Auth->ApplyAppTokenForTest(Fields, true, nullptr);
+		GLog->RemoveOutputDevice(&Capture);
+		return Capture.Warnings.FilterByPredicate([](const FString& Line) { return Line.Contains(TEXT("not the signed-in user")); }).Num();
+	}
+}
+
+// An app token that answers for another user than the one signed in is reported once; the signed-in user stays.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAuthAppTokenUserMismatchWarnsTest,
+	"CrowdySDK.Auth.AppTokenUserMismatchWarns", CrowdyAuthBridgeTestSupport::AuthTestFlags)
+
+bool FCrowdyAuthAppTokenUserMismatchWarnsTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyAuthBridgeTestSupport;
+
+	TestEqual(TEXT("another user logs one warning"), CountUserMismatchWarnings(7781, 9000), 1);
+	TestEqual(TEXT("the same user logs nothing"), CountUserMismatchWarnings(7781, 7781), 0);
+	TestEqual(TEXT("an answer with no user logs nothing"), CountUserMismatchWarnings(7781, 0), 0);
+	TestEqual(TEXT("no signed-in user logs nothing"), CountUserMismatchWarnings(0, 9000), 0);
+
+	TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GetTransientPackage(), NAME_None, RF_Transient));
+	TStrongObjectPtr<UCrowdyGameSession> Session(NewObject<UCrowdyGameSession>(Instance.Get()));
+	TStrongObjectPtr<UCrowdyAuthentication> Auth(NewObject<UCrowdyAuthentication>(Instance.Get()));
+	Session->SetUserID(7781);
+	Auth->InitializeForTest(MakeAuthTestClient(AppTokenBody), Session.Get());
+	FCrowdyAppTokenFields Fields;
+	Fields.AppToken = TEXT("app-xyz");
+	Fields.UserID = 9000;
+	Auth->ApplyAppTokenForTest(Fields, true, nullptr);
+	TestEqual(TEXT("the signed-in user is kept"), Session->GetUserID(), static_cast<int64>(7781));
 	return true;
 }
 
