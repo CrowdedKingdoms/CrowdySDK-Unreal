@@ -40,9 +40,9 @@ namespace
 /** The engine-free voice machinery of one world, plus the audio components behind it. */
 struct FCrowdyVoiceRuntime final : ICrowdyVoiceSpeakerOutput, ICrowdyVoiceFrameSink
 {
-	FCrowdyVoiceRuntime(UVoiceChatSubsystem& InOwner, const UCrowdyVoiceDeveloperSettings& Settings)
+	FCrowdyVoiceRuntime(UVoiceChatSubsystem& InOwner, const UCrowdyVoiceDeveloperSettings& Settings, TUniquePtr<ICrowdyVoiceMicDevice> MicDevice = nullptr)
 		: Owner(InOwner)
-		, Mic(MakeCrowdyVoiceEngineMicDevice(), *this)
+		, Mic(MicDevice ? MoveTemp(MicDevice) : MakeCrowdyVoiceEngineMicDevice(), *this)
 		, Feed(*this)
 		, Playback(*this, FMath::Clamp<int64>(Settings.PlayoutDelayMs, 40, 400), Settings.MaxSpeakers)
 		, Encoder(FMath::Clamp(Settings.BitrateBps, 6000, 64000))
@@ -100,6 +100,13 @@ struct FCrowdyVoiceRuntime final : ICrowdyVoiceSpeakerOutput, ICrowdyVoiceFrameS
 		bool bTalking = false;
 	};
 	TArray<FTalkingChange> TalkingChanges;
+
+	// Sent frames waiting for the local voice tap, FrameSamples each; read from the Broadcast pair so a listener that sends more moves nothing being read.
+	TArray<int16> LocalFrames;
+	TArray<bool> LocalFramesLast;
+	TArray<int16> BroadcastFrames;
+	TArray<bool> BroadcastFramesLast;
+	bool bBroadcastingFrames = false;
 };
 
 bool UVoiceChatSubsystem::ShouldCreateSubsystem(UObject* Outer) const
@@ -199,6 +206,7 @@ void UVoiceChatSubsystem::Deinitialize()
 	OnMicStateChanged.Clear();
 	OnSpeakerTalking.Clear();
 	OnChannelSpeakerTalking.Clear();
+	OnLocalVoiceFrame.Clear();
 	LocateSpeaker = nullptr;
 	ResolveSpeakerUser = nullptr;
 
@@ -342,6 +350,35 @@ void UVoiceChatSubsystem::StartPlaybackForTest()
 {
 	Runtime = MakePimpl<FCrowdyVoiceRuntime>(*this, *GetDefault<UCrowdyVoiceDeveloperSettings>());
 	Runtime->Playback.SetPlaying(true);
+}
+
+void UVoiceChatSubsystem::StartSendingForTest(TUniquePtr<ICrowdyVoiceMicDevice> MicDevice, UCrowdyGameSession* InSession, UCrowdySDKBridgeSubsystem* InBridge, const FString& SenderUuid)
+{
+	Runtime = MakePimpl<FCrowdyVoiceRuntime>(*this, *GetDefault<UCrowdyVoiceDeveloperSettings>(), MoveTemp(MicDevice));
+	Session = InSession;
+	Bridge = InBridge;
+	HandleOwnerUUIDUpdated(SenderUuid);
+}
+
+bool UVoiceChatSubsystem::WriteMicForTest(const TConstArrayView<float> Samples)
+{
+	FCrowdyVoiceCaptureSink* Sink = Runtime ? Runtime->Mic.GetSink() : nullptr;
+	if (!Sink)
+	{
+		return false;
+	}
+	Sink->Write(Samples.GetData(), Samples.Num(), 1, FCrowdyVoiceCaptureSink::OutputSampleRate);
+	return true;
+}
+
+void UVoiceChatSubsystem::PumpMicForTest(const int64 NowMs)
+{
+	if (!Runtime)
+	{
+		return;
+	}
+	Runtime->Mic.Pump(NowMs);
+	BroadcastChanges();
 }
 
 void UVoiceChatSubsystem::EndPlaybackForTest()
@@ -546,6 +583,7 @@ void UVoiceChatSubsystem::SetInputDevice(const FString& DeviceId)
 	{
 		RestartAtMs = 0;
 	}
+	BroadcastChanges();
 }
 
 FString UVoiceChatSubsystem::GetInputDevice() const
@@ -1128,6 +1166,12 @@ void UVoiceChatSubsystem::SendFrame(const TConstArrayView<int16> Frame, const bo
 		return;
 	}
 
+	if (OnLocalVoiceFrame.IsBound())
+	{
+		Voice.LocalFrames.Append(Frame.GetData(), Frame.Num());
+		Voice.LocalFramesLast.Add(bLast);
+	}
+
 	// Each channel gets the same packet, so a listener on two of them hears two streams with one sequence.
 	FChannelAudioRequest& ChannelPacket = Voice.OutChannelPacket;
 	if (bTalksOnChannel)
@@ -1199,6 +1243,26 @@ void UVoiceChatSubsystem::BroadcastChanges()
 		int32 Colon = INDEX_NONE;
 		Change.SpeakerKey.FindChar(TEXT(':'), Colon);
 		OnChannelSpeakerTalking.Broadcast(Change.ChannelId, Change.SpeakerKey.RightChop(Colon + 1), Change.bTalking);
+	}
+
+	// A listener may send more: the outer loop picks those frames up, so a nested broadcast leaves them to it.
+	FCrowdyVoiceRuntime& Voice = *Runtime;
+	if (Voice.bBroadcastingFrames)
+	{
+		return;
+	}
+	TGuardValue<bool> Broadcasting(Voice.bBroadcastingFrames, true);
+	while (!Voice.LocalFramesLast.IsEmpty())
+	{
+		Swap(Voice.LocalFrames, Voice.BroadcastFrames);
+		Swap(Voice.LocalFramesLast, Voice.BroadcastFramesLast);
+		for (int32 Index = 0; Index < Voice.BroadcastFramesLast.Num(); ++Index)
+		{
+			const TConstArrayView<int16> Frame(Voice.BroadcastFrames.GetData() + Index * FCrowdyVoiceMic::FrameSamples, FCrowdyVoiceMic::FrameSamples);
+			OnLocalVoiceFrame.Broadcast(Frame, Voice.BroadcastFramesLast[Index]);
+		}
+		Voice.BroadcastFrames.Reset();
+		Voice.BroadcastFramesLast.Reset();
 	}
 }
 

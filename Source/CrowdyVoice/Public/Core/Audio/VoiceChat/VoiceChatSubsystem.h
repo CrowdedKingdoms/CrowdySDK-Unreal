@@ -15,6 +15,7 @@
 #include "Templates/PimplPtr.h"
 #include "VoiceChatSubsystem.generated.h"
 
+class ICrowdyVoiceMicDevice;
 class UAudioBus;
 class UAudioComponent;
 class UCrowdyGameSession;
@@ -28,6 +29,7 @@ struct FCrowdyVoiceRuntime;
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnCrowdyVoiceMicStateChanged, ECrowdyVoiceMicState /*State*/);
 DECLARE_MULTICAST_DELEGATE_TwoParams(FOnCrowdyVoiceSpeakerTalking, const FString& /*SpeakerUuid*/, bool /*bTalking*/);
 DECLARE_MULTICAST_DELEGATE_ThreeParams(FOnCrowdyChannelVoiceTalking, int64 /*ChannelId*/, const FString& /*SpeakerUuid*/, bool /*bTalking*/);
+DECLARE_MULTICAST_DELEGATE_TwoParams(FOnCrowdyLocalVoiceFrame, TConstArrayView<int16> /*Frame*/, bool /*bLast*/);
 
 /** One remote speaker's playback: a procedural wave fed with decoded voice, played by an audio component that is 2D or follows the speaker. */
 USTRUCT()
@@ -132,6 +134,9 @@ public:
 
 	/** Game thread. A speaker talking on a channel whose voice you joined; the same player can talk spatially at the same time. */
 	FOnCrowdyChannelVoiceTalking OnChannelSpeakerTalking;
+
+	/** Game thread, after the call or tick that sent it. Each frame of your voice that went out, from the microphone or Feed Voice Pcm: 48 kHz mono, 960 samples; bLast ends the talk spurt. Never feed a frame back from it. */
+	FOnCrowdyLocalVoiceFrame OnLocalVoiceFrame;
 
 	/** Joins ChannelId's voice in Mode while bOn, or changes the mode of one already joined. A channel whose voice you have not joined is never played. */
 	void SetChannelVoice(int64 ChannelId, bool bOn, ECrowdyChannelVoiceMode Mode = ECrowdyChannelVoiceMode::Talk);
@@ -247,6 +252,12 @@ public:
 	/** Whether a stream is open and plays through its usual output. */
 	bool PlaysOutputForTest(const FString& SpeakerKey) const;
 	static void RouteBusOnlyForTest(UAudioComponent& Component) { RouteBusOnly(Component); }
+	/** Gives a test with no world the voice machinery with MicDevice as its microphone, sending through InBridge as SenderUuid; End Playback For Test releases it. */
+	void StartSendingForTest(TUniquePtr<ICrowdyVoiceMicDevice> MicDevice, UCrowdyGameSession* InSession, UCrowdySDKBridgeSubsystem* InBridge, const FString& SenderUuid);
+	/** Writes Samples into the open microphone as its device would; false while it is closed. */
+	bool WriteMicForTest(TConstArrayView<float> Samples);
+	/** Sends what the microphone captured and broadcasts, as a tick does. */
+	void PumpMicForTest(int64 NowMs);
 private:
 #endif
 
