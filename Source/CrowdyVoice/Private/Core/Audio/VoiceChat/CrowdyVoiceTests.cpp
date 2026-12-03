@@ -15,6 +15,7 @@
 #include "CrowdyCppVoice.h"
 #include "Engine/GameInstance.h"
 #include "HAL/PlatformTime.h"
+#include "Messages/Communication/FClientAudioNotification.h"
 #include "Subsystem/CrowdyGameSession.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
@@ -1275,6 +1276,128 @@ bool FCrowdyVoiceChannelBusSendTest::RunTest(const FString& Parameters)
 	FCrowdyVoiceTestVoiceChat NextMap;
 	Settings.ApplyTo(NextMap, 1);
 	TestTrue(TEXT("a bus send carries to the next map"), NextMap.Calls.Contains(FString::Printf(TEXT("bus send 812 %s 0.50 1"), *Bus->GetName())));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceRaisedAttenuationTest,
+	"CrowdySDK.CrowdyVoice.RaisedVoiceSwitchesAttenuation", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceRaisedAttenuationTest::RunTest(const FString& Parameters)
+{
+	UCrowdyVoiceDeveloperSettings* Settings = GetMutableDefault<UCrowdyVoiceDeveloperSettings>();
+	const ECrowdyVoicePlaybackMode PreviousMode = Settings->PlaybackMode;
+	const TSoftObjectPtr<USoundAttenuation> PreviousUsual = Settings->Attenuation;
+	const TSoftObjectPtr<USoundAttenuation> PreviousRaised = Settings->RaisedVoiceAttenuation;
+	ON_SCOPE_EXIT
+	{
+		Settings->PlaybackMode = PreviousMode;
+		Settings->Attenuation = PreviousUsual;
+		Settings->RaisedVoiceAttenuation = PreviousRaised;
+	};
+	USoundAttenuation* Usual = NewObject<USoundAttenuation>(GetTransientPackage());
+	Usual->Attenuation.bAttenuate = true;
+	Usual->Attenuation.FalloffDistance = 2000.0f;
+	USoundAttenuation* Raised = NewObject<USoundAttenuation>(GetTransientPackage());
+	Raised->Attenuation.bAttenuate = true;
+	Raised->Attenuation.FalloffDistance = 4500.0f;
+	Settings->PlaybackMode = ECrowdyVoicePlaybackMode::Spatial;
+	Settings->Attenuation = Usual;
+	Settings->RaisedVoiceAttenuation = Raised;
+
+	const FString Uuid = FString::Printf(TEXT("%032X"), 45);
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	VoiceChat->ReadSettingsForTest();
+	VoiceChat->SetMapDistance(1);
+	VoiceChat->StartPlaybackForTest();
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+	};
+	// Sent from the chunk Offset away from the listener's at NowMs, as the server delivers it; a voice frame is 20 ms.
+	FClientAudioNotification Notification;
+	Notification.UUID = FCrowdyActorId::FromStringOrUnset(Uuid);
+	const FString Key = Notification.UUID.ToString();
+	int32 Frame = 0;
+	int64 NowMs = static_cast<int64>(FPlatformTime::Seconds() * 1000.0);
+	const auto Receive = [&](const FInt64Vector& Offset)
+	{
+		Notification.ChunkX = 10 + Offset.X;
+		Notification.ChunkY = 20 + Offset.Y;
+		Notification.ChunkZ = Offset.Z;
+		Notification.Payload = Talker.PacketAt(*this, Frame);
+		Frame += 50;
+		NowMs += 20;
+		VoiceChat->HandleAudioForTest(Notification, NowMs);
+	};
+	constexpr int64 HoldMs = UVoiceChatSubsystem::RaisedHoldMs;
+
+	Receive(FInt64Vector(2, 0, 0));
+	VoiceChat->UpdatePlaybackForTest(NowMs + DueMs);
+	TestTrue(TEXT("CONTROL: the speaker's stream is open"), VoiceChat->PlaysOutputForTest(Key));
+	TestTrue(TEXT("a speaker heard from past the map's distance opens raised"), VoiceChat->IsStreamRaisedForTest(Key));
+
+	// With no world a stream has no component, so the test gives it one to watch.
+	UAudioComponent* Component = NewObject<UAudioComponent>(GetTransientPackage());
+	VoiceChat->SetStreamComponentForTest(Key, Component);
+	const auto Falloff = [Component] { return Component->bOverrideAttenuation ? Component->AttenuationOverrides.FalloffDistance : -1.0f; };
+
+	Receive(FInt64Vector(1, -1, 0));
+	TestTrue(TEXT("heard from within the map's distance just after a raised packet the speaker stays raised"), VoiceChat->IsStreamRaisedForTest(Key));
+	NowMs += HoldMs - 60;
+	Receive(FInt64Vector(1, -1, 0));
+	TestTrue(TEXT("and still does a frame before the hold ends"), VoiceChat->IsStreamRaisedForTest(Key));
+	Receive(FInt64Vector(1, -1, 0));
+	TestFalse(TEXT("once the hold ends the speaker is not raised"), VoiceChat->IsStreamRaisedForTest(Key));
+	TestEqual(TEXT("and plays with the usual attenuation"), Falloff(), 2000.0f);
+	Receive(FInt64Vector(0, 0, -3));
+	TestEqual(TEXT("heard from farther on any axis switches the playing stream to the Raised Voice Attenuation at once"), Falloff(), 4500.0f);
+	NowMs += HoldMs;
+	Receive(FInt64Vector::ZeroValue);
+	TestEqual(TEXT("a speaker in the listener's own chunk is not raised"), Falloff(), 2000.0f);
+
+	// A speaker walking along the chunk border the map's distance ends at.
+	bool bStayedRaised = true;
+	for (int32 Packet = 0; Packet < 20; ++Packet)
+	{
+		Receive(Packet % 2 == 0 ? FInt64Vector(-2, 1, 0) : FInt64Vector(-1, 1, 0));
+		bStayedRaised &= Falloff() == 4500.0f;
+	}
+	TestTrue(TEXT("a speaker heard from both sides of the border stays raised"), bStayedRaised);
+
+	Receive(FInt64Vector(-2, 1, 0));
+	VoiceChat->SetMapDistance(2);
+	TestEqual(TEXT("a map whose own distance reaches as far is not raised"), Falloff(), 2000.0f);
+	VoiceChat->SetMapDistance(1);
+	TestEqual(TEXT("CONTROL: and is raised again on a nearer map"), Falloff(), 4500.0f);
+
+	VoiceChat->SetMapDistance(8);
+	Receive(FInt64Vector(100, 0, 0));
+	TestEqual(TEXT("a chunk past the farthest the server relays reads as that farthest, so not past a map's distance of 8"), Falloff(), 2000.0f);
+	Receive(FInt64Vector(TNumericLimits<int64>::Min(), 0, 0));
+	TestEqual(TEXT("and so does the farthest chunk there is"), Falloff(), 2000.0f);
+	VoiceChat->SetMapDistance(1);
+	TestEqual(TEXT("CONTROL: which is raised on a nearer map"), Falloff(), 4500.0f);
+
+	TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GetTransientPackage()));
+	TStrongObjectPtr<UCrowdyGameSession> PawnlessSession(NewObject<UCrowdyGameSession>(Instance.Get()));
+	VoiceChat->ReadListenerChunkForTest(PawnlessSession.Get());
+	Receive(FInt64Vector(5, 0, 0));
+	TestEqual(TEXT("a listener with no pawn has no chunk to measure from, so no speaker reads as raised"), Falloff(), 2000.0f);
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	Receive(FInt64Vector(5, 0, 0));
+	TestEqual(TEXT("CONTROL: the same packet is raised for a listener standing in a chunk"), Falloff(), 4500.0f);
+
+	Settings->RaisedVoiceAttenuation.Reset();
+	VoiceChat->ReadSettingsForTest();
+	UAudioComponent* Unset = NewObject<UAudioComponent>(GetTransientPackage());
+	VoiceChat->SetStreamComponentForTest(Key, Unset);
+	Receive(FInt64Vector(1, 0, 0));
+	Receive(FInt64Vector(5, 0, 0));
+	TestFalse(TEXT("with no Raised Voice Attenuation a raised voice changes nothing"), Unset->bOverrideAttenuation);
 	return true;
 }
 
