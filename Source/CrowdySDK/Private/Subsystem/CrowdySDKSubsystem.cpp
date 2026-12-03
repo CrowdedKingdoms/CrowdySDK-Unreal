@@ -1787,7 +1787,9 @@ void UCrowdySDKSubsystem::BindVoiceChat(UVoiceChatSubsystem* VoiceChat)
 		});
 	};
 	LeaveChannelVoiceOfAnotherUser();
-	VoiceSettings.ApplyTo(*VoiceChat, MapVoiceDistance(VoiceChat->GetWorld()));
+	const int32 MapDistance = MapVoiceDistance(VoiceChat->GetWorld());
+	VoiceChat->SetMapDistance(MapDistance);
+	VoiceSettings.ApplyTo(*VoiceChat, MapDistance);
 	HandleVoiceMicStateChanged(VoiceChat->GetMicState());
 }
 

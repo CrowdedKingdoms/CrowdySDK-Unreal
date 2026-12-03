@@ -53,6 +53,9 @@ struct FCrowdyVoiceSpeakerStream
 
 	/** Heard only through its channel's bus send, so never placed and never restarted to switch panning. */
 	bool bBusOnly = false;
+
+	/** Spatial voice with a Raised Voice Attenuation only: whether it plays with that attenuation, as the speaker's voice reaches past the map's voice distance. */
+	bool bRaised = false;
 };
 
 /**
@@ -97,6 +100,10 @@ public:
 	/** How far your voice reaches, in chunks around the chunk your pawn stands in: 0 is that chunk only, 8 the farthest the server relays. */
 	void SetDistance(int32 Chunks);
 	int32 GetDistance() const { return DistanceChunks; }
+
+	/** This map's own voice distance, in chunks: a speaker whose voice reaches farther plays with the Raised Voice Attenuation. Set by the Crowdy SDK subsystem. */
+	void SetMapDistance(int32 Chunks);
+	int32 GetMapDistance() const { return MapDistanceChunks; }
 
 	/**
 	 * Sends Samples, 48 kHz mono, as your voice, through the same silence gate, encoder and send path as the microphone.
@@ -183,6 +190,8 @@ public:
 
 	static constexpr int64 UserLookupHoldMs = 1500;
 	static constexpr float MaxUserVolume = 4.0f;
+	/** How long a speaker stays raised after their last packet sent past the map's distance, so a voice heard across a chunk border does not keep switching. */
+	static constexpr int64 RaisedHoldMs = 1000;
 
 	/** Whether a speaker's packets play: never a muted user's, and with anyone muted, not an unknown speaker's until the lookup answers or UserLookupHoldMs passes from when they were first heard. */
 	static bool AdmitsSpeaker(int64 UserId, const TSet<int64>& Muted, bool bAnswered, int64 SinceFirstSeenMs);
@@ -204,8 +213,14 @@ private:
 		int64 FirstSeenMs = 0;
 		int64 LastSeenMs = 0;
 		int64 RetryAtMs = 0;
+		/** Spatial voice only: the speaker stays raised until then. */
+		int64 RaisedUntilMs = 0;
+		/** Spatial voice only: at least how far, in chunks, the speaker's last packet was sent. */
+		uint8 Distance = 0;
 		bool bAsking = false;
 		bool bAnswered = false;
+		/** Spatial voice only: whether the speaker plays with the Raised Voice Attenuation. */
+		bool bRaised = false;
 	};
 
 	// A peer can send under any number of fresh actor ids, so lookups and tracked speakers are both bounded.
@@ -245,6 +260,18 @@ public:
 	void ReceiveChannelAudioForTest(const int64 ChannelId, const FString& SpeakerUuid, const TConstArrayView<uint8> Payload, const int64 NowMs) { ReceiveChannelAudio(ChannelId, SpeakerUuid, Payload, NowMs); }
 	/** Hears a spatial packet from a tracked speaker, past the checks a received one goes through. */
 	void PushSpatialAudioForTest(const FString& SpeakerUuid, TConstArrayView<uint8> Payload, int64 NowMs);
+	/** Receives a spatial voice notification as one off the network is received. */
+	void HandleAudioForTest(const FClientAudioNotification& Notification, int64 NowMs) { ReceiveSpatialAudio(Notification, NowMs); }
+	/** Reads where InSession's player stands, as a tick does. */
+	void ReadListenerChunkForTest(UCrowdyGameSession* InSession);
+	/** Stands this client's player in Chunk, as a tick finds it. */
+	void SetListenerChunkForTest(const FInt64Vector& Chunk) { ListenerChunk = Chunk; bHasListenerChunk = true; }
+	/** Reads the Crowdy Voice settings as a map's voice chat does when it starts. */
+	void ReadSettingsForTest() { ReadSettings(); }
+	/** Whether an open stream plays with the Raised Voice Attenuation. */
+	bool IsStreamRaisedForTest(const FString& SpeakerKey) const { const FCrowdyVoiceSpeakerStream* Stream = SpeakerStreams.Find(SpeakerKey); return Stream && Stream->bRaised; }
+	/** Gives an open stream Component, as a world with an audio device would have made it. */
+	void SetStreamComponentForTest(const FString& SpeakerKey, UAudioComponent* Component) { if (FCrowdyVoiceSpeakerStream* Stream = SpeakerStreams.Find(SpeakerKey)) { Stream->Component = Component; } }
 	/** Plays what is due at NowMs, as a tick does. */
 	void UpdatePlaybackForTest(int64 NowMs);
 	/** What an open stream feeds Bus: its send level times its volume, which the engine applies before a post-effect bus send; 0 when none. */
@@ -266,6 +293,11 @@ private:
 	bool LocateSpeakerNow(const FSpeakerInfo& Info, FVector& OutLocation) const;
 	bool LocateChannelSpeaker(const FSpeakerInfo& Info, FVector& OutLocation) const;
 	void PlaceChannelStream(FCrowdyVoiceSpeakerStream& Stream, const FSpeakerInfo& Info, int64 NowMs, bool bForce);
+	uint8 SentDistance(const FClientAudioNotification& Notification) const;
+	void HearSpeakerDistance(const FString& SpeakerKey, FSpeakerInfo& Info, uint8 RawDistance, int64 NowMs);
+	bool IsRaised(const FSpeakerInfo& Info) const { return RaisedAttenuationAsset && Info.ChannelId == 0 && Info.bRaised; }
+	void ReadListenerChunk();
+	void RaiseStream(FCrowdyVoiceSpeakerStream& Stream, const FString& SpeakerKey, bool bRaised);
 	float SpeakerVolume(const FSpeakerInfo& Info) const;
 	void ApplySpeakerVolume(const FString& SpeakerKey);
 	void UpdateListenerAndStreams(int64 NowMs);
@@ -273,6 +305,7 @@ private:
 
 	void ConnectToSession();
 	void HandleAudio(const FClientAudioNotification& Notification);
+	void ReceiveSpatialAudio(const FClientAudioNotification& Notification, int64 NowMs);
 	void HandleChannelAudio(const FChannelAudioNotification& Notification);
 	void ReceiveChannelAudio(int64 ChannelId, const FString& SpeakerUuid, TConstArrayView<uint8> Payload, int64 NowMs);
 	void HandleActorLeft(const FActorLeftNotification& Notification);
@@ -297,6 +330,10 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<USoundAttenuation> ChannelAttenuationAsset;
 
+	/** Held so the objects its settings name stay loaded while RaisedAttenuation copies them; null when no Raised Voice Attenuation is set. */
+	UPROPERTY(Transient)
+	TObjectPtr<USoundAttenuation> RaisedAttenuationAsset;
+
 	UPROPERTY(Transient)
 	TMap<int64, FCrowdyVoiceBusSend> ChannelBusSends;
 
@@ -308,6 +345,7 @@ private:
 	TMap<int64, float> ChannelVolumes;
 	float PlaybackVolume = 1.0f;
 	FSoundAttenuationSettings SpatialAttenuation;
+	FSoundAttenuationSettings RaisedAttenuation;
 	FSoundAttenuationSettings ChannelAttenuation;
 	FSoundAttenuationSettings ChannelFlatAttenuation;
 	FVector ListenerLocation = FVector::ZeroVector;
@@ -319,6 +357,7 @@ private:
 	ECrowdyVoicePlaybackMode PlaybackMode = ECrowdyVoicePlaybackMode::Flat;
 	bool bDirectionalChannelVoice = false;
 	bool bHasListener = false;
+	bool bHasListenerChunk = false;
 
 	TWeakObjectPtr<UCrowdySDKBridgeSubsystem> Bridge;
 	TWeakObjectPtr<UCrowdyGameSession> Session;
@@ -333,10 +372,12 @@ private:
 	FCrowdyActorId LocalSenderId;
 	FCrowdyVoiceStats Stats;
 	FInt64Vector LastPawnChunk = FInt64Vector::ZeroValue;
+	FInt64Vector ListenerChunk = FInt64Vector::ZeroValue;
 	int64 StreamTimeoutMs = 2000;
 	int64 RestartAtMs = 0;
 	int64 ArrivalRetryUntilMs = 0;
 	int32 DistanceChunks = FCrowdyVoiceSettings::DefaultDistanceChunks;
+	int32 MapDistanceChunks = FCrowdyVoiceSettings::DefaultDistanceChunks;
 	ECrowdyVoiceMicState BroadcastMicState = ECrowdyVoiceMicState::Off;
 	bool bOwnerEcho = false;
 	bool bSpatialVoice = true;
