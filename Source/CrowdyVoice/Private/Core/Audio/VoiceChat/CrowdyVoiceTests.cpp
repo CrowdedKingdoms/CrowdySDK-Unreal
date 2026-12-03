@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Components/AudioComponent.h"
+#include "Core/CrowdySDKBridgeSubsystem.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceDeveloperSettings.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceMic.h"
 #include "Misc/ScopeExit.h"
@@ -12,7 +13,11 @@
 #include "Core/Audio/VoiceChat/CrowdyVoiceSettings.h"
 #include "Core/Audio/VoiceChat/VoiceChatSubsystem.h"
 #include "CrowdyCppVoice.h"
+#include "Engine/GameInstance.h"
+#include "HAL/PlatformTime.h"
+#include "Subsystem/CrowdyGameSession.h"
 #include "UObject/Package.h"
+#include "UObject/StrongObjectPtr.h"
 
 #include <limits>
 
@@ -1270,6 +1275,256 @@ bool FCrowdyVoiceChannelBusSendTest::RunTest(const FString& Parameters)
 	FCrowdyVoiceTestVoiceChat NextMap;
 	Settings.ApplyTo(NextMap, 1);
 	TestTrue(TEXT("a bus send carries to the next map"), NextMap.Calls.Contains(FString::Printf(TEXT("bus send 812 %s 0.50 1"), *Bus->GetName())));
+	return true;
+}
+
+namespace
+{
+	/** A voice chat sending on one channel through a stand-in session, with a test microphone and the local voice tap recorded. */
+	struct FCrowdyVoiceTapFixture
+	{
+		static constexpr int64 ChannelId = 119;
+
+		TStrongObjectPtr<UGameInstance> Instance;
+		TStrongObjectPtr<UCrowdyGameSession> Session;
+		TStrongObjectPtr<UCrowdySDKBridgeSubsystem> Bridge;
+		TStrongObjectPtr<UVoiceChatSubsystem> VoiceChat;
+		FCrowdyVoiceTestDeviceCounts Counts;
+		TArray<FCrowdyVoiceTestFrame> Tapped;
+		int32 Sent = 0;
+		int32 NextRamp = 0;
+
+		bool Open()
+		{
+			Instance.Reset(NewObject<UGameInstance>(GetTransientPackage()));
+			Session.Reset(NewObject<UCrowdyGameSession>(Instance.Get()));
+			Bridge.Reset(NewObject<UCrowdySDKBridgeSubsystem>(Instance.Get()));
+			VoiceChat.Reset(NewObject<UVoiceChatSubsystem>(GetTransientPackage()));
+			if (!Session.IsValid() || !Bridge.IsValid() || !VoiceChat.IsValid())
+			{
+				return false;
+			}
+			Bridge->SendMessageFn = [this](const ICrowdyMessage&) { ++Sent; };
+			VoiceChat->StartSendingForTest(MakeUnique<FCrowdyVoiceTestMicDevice>(Counts), Session.Get(), Bridge.Get(), FString::Printf(TEXT("%032X"), 42));
+			VoiceChat->SetSpatialVoiceEnabled(false);
+			VoiceChat->SetChannelVoice(ChannelId, true, ECrowdyChannelVoiceMode::Talk);
+			VoiceChat->OnLocalVoiceFrame.AddLambda([this](const TConstArrayView<int16> Frame, const bool bLast)
+			{
+				Tapped.Add({ TArray<int16>(Frame.GetData(), Frame.Num()), bLast });
+			});
+			return true;
+		}
+
+		~FCrowdyVoiceTapFixture()
+		{
+			if (VoiceChat.IsValid())
+			{
+				VoiceChat->EndPlaybackForTest();
+			}
+		}
+
+		static int64 NowMs() { return static_cast<int64>(FPlatformTime::Seconds() * 1000.0); }
+
+		/** Captures and pumps NumFrames frames of voice; false while the microphone is closed. */
+		bool Talk(const int32 NumFrames)
+		{
+			TArray<float> Samples;
+			Samples.SetNumUninitialized(NumFrames * FCrowdyVoiceMic::FrameSamples);
+			for (float& Sample : Samples)
+			{
+				Sample = CrowdyVoiceTestRampValue(NextRamp++) / 32767.0f;
+			}
+			const bool bWritten = VoiceChat->WriteMicForTest(Samples);
+			VoiceChat->PumpMicForTest(NowMs());
+			return bWritten;
+		}
+
+		void Silence(const int32 NumFrames)
+		{
+			TArray<float> Samples;
+			Samples.SetNumZeroed(NumFrames * FCrowdyVoiceMic::FrameSamples);
+			VoiceChat->WriteMicForTest(Samples);
+			VoiceChat->PumpMicForTest(NowMs());
+		}
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapGatesTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapGates", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapGatesTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	TestFalse(TEXT("with push-to-talk up the microphone takes nothing"), Fixture.Talk(2));
+	TestEqual(TEXT("and nothing is tapped"), Fixture.Tapped.Num(), 0);
+
+	Fixture.VoiceChat->StartVoiceChat();
+	Fixture.Silence(3);
+	TestEqual(TEXT("silence before any voice is not tapped"), Fixture.Tapped.Num(), 0);
+	TestEqual(TEXT("nor sent"), Fixture.Sent, 0);
+
+	Fixture.NextRamp = 0;
+	TestTrue(TEXT("with push-to-talk down the microphone captures"), Fixture.Talk(2));
+	if (!TestEqual(TEXT("each frame sent is tapped"), Fixture.Tapped.Num(), 2))
+	{
+		return false;
+	}
+	TestEqual(TEXT("one tapped frame for each packet sent"), Fixture.Sent, 2);
+	TestEqual(TEXT("a tapped frame is a whole frame"), Fixture.Tapped[0].Samples.Num(), FCrowdyVoiceMic::FrameSamples);
+	TestEqual(TEXT("holding the voice as captured"), Fixture.Tapped[1].Samples[5], CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples + 5));
+	TestFalse(TEXT("and mid-spurt"), Fixture.Tapped[1].bLast);
+
+	// The silence gate holds a spurt open through a short pause, then ends it.
+	int32 SilentFrames = 0;
+	while (SilentFrames < 100 && !Fixture.Tapped.Last().bLast)
+	{
+		Fixture.Silence(1);
+		++SilentFrames;
+	}
+	TestTrue(TEXT("the silence gate ends the spurt, and the tap sees it end"), Fixture.Tapped.Last().bLast);
+	TestEqual(TEXT("every frame the gate let through was tapped"), Fixture.Tapped.Num(), Fixture.Sent);
+	const int32 AtSpurtEnd = Fixture.Tapped.Num();
+	Fixture.Silence(5);
+	TestEqual(TEXT("silence after the spurt ends is not tapped"), Fixture.Tapped.Num(), AtSpurtEnd);
+
+	Fixture.Talk(1);
+	Fixture.VoiceChat->StopVoiceChat();
+	if (!TestEqual(TEXT("releasing push-to-talk mid-spurt taps the frame and the end"), Fixture.Tapped.Num(), AtSpurtEnd + 2))
+	{
+		return false;
+	}
+	TestTrue(TEXT("the spurt ends on the tap"), Fixture.Tapped.Last().bLast);
+	TestFalse(TEXT("once released the microphone takes nothing"), Fixture.Talk(1));
+	TestEqual(TEXT("and nothing more is tapped"), Fixture.Tapped.Num(), AtSpurtEnd + 2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapUnsentTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapOnlySentFrames", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapUnsentTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+	Fixture.VoiceChat->StartVoiceChat();
+
+	Fixture.VoiceChat->SetChannelVoice(FCrowdyVoiceTapFixture::ChannelId, true, ECrowdyChannelVoiceMode::Listen);
+	Fixture.Talk(2);
+	TestEqual(TEXT("with spatial voice off and only listening on a channel, nothing is sent"), Fixture.Sent, 0);
+	TestEqual(TEXT("and nothing is tapped"), Fixture.Tapped.Num(), 0);
+
+	Fixture.VoiceChat->SetChannelVoice(FCrowdyVoiceTapFixture::ChannelId, true, ECrowdyChannelVoiceMode::Talk);
+	TFunction<void(const ICrowdyMessage&)> Send = MoveTemp(Fixture.Bridge->SendMessageFn);
+	Fixture.Bridge->SendMessageFn = nullptr;
+	Fixture.Talk(2);
+	TestEqual(TEXT("with no connection nothing is tapped"), Fixture.Tapped.Num(), 0);
+
+	Fixture.Bridge->SendMessageFn = MoveTemp(Send);
+	Fixture.Talk(1);
+	TestEqual(TEXT("once connected the frames sent are tapped"), Fixture.Tapped.Num(), 1);
+	TestEqual(TEXT("as they are sent"), Fixture.Sent, 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapFeedTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapFeed", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapFeedTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	TArray<int16> Pcm;
+	Pcm.SetNumUninitialized(FCrowdyVoiceMic::FrameSamples + 100);
+	for (int32 Index = 0; Index < Pcm.Num(); ++Index)
+	{
+		Pcm[Index] = CrowdyVoiceTestRampValue(Index);
+	}
+	TestTrue(TEXT("voice is fed while the microphone is closed"), Fixture.VoiceChat->FeedVoicePcm(Pcm));
+	if (!TestEqual(TEXT("a fed whole frame is tapped"), Fixture.Tapped.Num(), 1))
+	{
+		return false;
+	}
+	TestEqual(TEXT("as fed"), Fixture.Tapped[0].Samples[7], CrowdyVoiceTestRampValue(7));
+
+	Fixture.VoiceChat->EndVoiceFeed();
+	if (!TestEqual(TEXT("ending the feed taps the end"), Fixture.Tapped.Num(), 2))
+	{
+		return false;
+	}
+	TestTrue(TEXT("flagged last"), Fixture.Tapped[1].bLast);
+	TestEqual(TEXT("starting with the partial frame fed"), Fixture.Tapped[1].Samples[0], CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapReentryTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapListenerStopsVoice", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapReentryTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	// A listener that releases push-to-talk on the first frame runs after the pump, so the frames it ends follow in order.
+	UVoiceChatSubsystem* VoiceChat = Fixture.VoiceChat.Get();
+	VoiceChat->OnLocalVoiceFrame.AddLambda([VoiceChat](TConstArrayView<int16>, bool)
+	{
+		VoiceChat->StopVoiceChat();
+	});
+	VoiceChat->StartVoiceChat();
+	Fixture.Talk(3);
+	if (!TestEqual(TEXT("the frames pumped and the end the listener caused are all tapped"), Fixture.Tapped.Num(), 4))
+	{
+		return false;
+	}
+	TestFalse(TEXT("the pumped frames come first"), Fixture.Tapped[2].bLast);
+	TestTrue(TEXT("then the end"), Fixture.Tapped[3].bLast);
+	TestEqual(TEXT("in capture order"), Fixture.Tapped[2].Samples[0], CrowdyVoiceTestRampValue(2 * FCrowdyVoiceMic::FrameSamples));
+	TestEqual(TEXT("and the microphone is closed"), VoiceChat->GetMicState(), ECrowdyVoiceMicState::Off);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapDeviceChangeTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapDeviceChange", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapDeviceChangeTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	Fixture.VoiceChat->StartVoiceChat();
+	Fixture.Talk(1);
+	TestEqual(TEXT("a frame is tapped while talking"), Fixture.Tapped.Num(), 1);
+
+	// Half a frame captured, then the microphone moves: what was captured goes out and the spurt ends.
+	TArray<float> Half;
+	Half.SetNumUninitialized(FCrowdyVoiceMic::FrameSamples / 2);
+	for (int32 Index = 0; Index < Half.Num(); ++Index)
+	{
+		Half[Index] = CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples + Index) / 32767.0f;
+	}
+	Fixture.VoiceChat->WriteMicForTest(Half);
+	Fixture.Counts.Present.Add(TEXT("usb"));
+	Fixture.VoiceChat->SetInputDevice(TEXT("usb"));
+	if (!TestEqual(TEXT("choosing another microphone taps the end before it returns"), Fixture.Tapped.Num(), 2))
+	{
+		return false;
+	}
+	TestTrue(TEXT("flagged last"), Fixture.Tapped[1].bLast);
+	TestEqual(TEXT("holding what was captured"), Fixture.Tapped[1].Samples[0], CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples));
+	TestEqual(TEXT("padded with silence"), Fixture.Tapped[1].Samples[FCrowdyVoiceMic::FrameSamples - 1], static_cast<int16>(0));
 	return true;
 }
 
