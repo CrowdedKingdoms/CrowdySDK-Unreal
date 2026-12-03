@@ -184,6 +184,17 @@ void FCrowdyVoicePlayback::ForgetAll()
 	Speakers.Empty();
 }
 
+void FCrowdyVoicePlayback::Reopen(const FString& SpeakerKey)
+{
+	FSpeaker* Speaker = Speakers.Find(SpeakerKey);
+	if (!Speaker || Speaker->OpenRate == 0)
+	{
+		return;
+	}
+	Output.CloseSpeaker(SpeakerKey);
+	Speaker->OpenRate = 0;
+}
+
 void FCrowdyVoicePlayback::SetPlaying(const bool bInPlaying)
 {
 	bPlaying = bInPlaying;

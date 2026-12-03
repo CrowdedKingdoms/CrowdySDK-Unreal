@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Core/Audio/VoiceChat/CrowdyChannelVoiceMode.h"
+#include "Core/Audio/VoiceChat/CrowdyVoiceBusSend.h"
 
 /** Voice chat requests that outlive one map, applied to the voice chat of each map that loads. */
 struct FCrowdyVoiceSettings
@@ -43,6 +44,8 @@ struct FCrowdyVoiceSettings
 	int64 ChannelsUserId = 0;
 	TSet<int64> MutedChannels;
 	TMap<int64, float> ChannelVolumes;
+	// Its holder reports each Bus to the garbage collector.
+	TMap<int64, FCrowdyVoiceBusSend> ChannelBusSends;
 	// Empty follows the OS default microphone.
 	FString InputDeviceId;
 	float PlaybackVolume = 1.0f;
@@ -75,6 +78,10 @@ struct FCrowdyVoiceSettings
 		for (const TPair<int64, float>& Volume : ChannelVolumes)
 		{
 			VoiceChat.SetChannelVolume(Volume.Key, Volume.Value);
+		}
+		for (const TPair<int64, FCrowdyVoiceBusSend>& Send : ChannelBusSends)
+		{
+			VoiceChat.SetChannelBusSend(Send.Key, Send.Value.Bus, Send.Value.SendLevel, Send.Value.bOutputToBusOnly);
 		}
 		if (PlaybackVolume != 1.0f)
 		{

@@ -6,6 +6,7 @@
 #include "Core/Audio/VoiceChat/CrowdyVoiceDeveloperSettings.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceMic.h"
 #include "Misc/ScopeExit.h"
+#include "Sound/AudioBus.h"
 #include "Sound/SoundAttenuation.h"
 #include "Core/Audio/VoiceChat/CrowdyVoicePlayback.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceSettings.h"
@@ -182,6 +183,10 @@ namespace
 		}
 		void SetChannelMuted(const int64 ChannelId, const bool bMuted) { Calls.Add(FString::Printf(TEXT("mute channel %lld %d"), ChannelId, bMuted ? 1 : 0)); }
 		void SetChannelVolume(const int64 ChannelId, const float Volume) { Calls.Add(FString::Printf(TEXT("volume channel %lld %.2f"), ChannelId, Volume)); }
+		void SetChannelBusSend(const int64 ChannelId, UAudioBus* Bus, const float SendLevel, const bool bOutputToBusOnly)
+		{
+			Calls.Add(FString::Printf(TEXT("bus send %lld %s %.2f %d"), ChannelId, Bus ? *Bus->GetName() : TEXT("none"), SendLevel, bOutputToBusOnly ? 1 : 0));
+		}
 		void SetSpatialVoiceEnabled(const bool bEnabled) { Calls.Add(FString::Printf(TEXT("spatial %d"), bEnabled ? 1 : 0)); }
 		void SetPlaybackVolume(const float Volume) { Calls.Add(FString::Printf(TEXT("playback volume %.2f"), Volume)); }
 		void SetInputDevice(const FString& DeviceId) { Calls.Add(FString::Printf(TEXT("input device %s"), *DeviceId)); }
@@ -1112,6 +1117,159 @@ bool FCrowdyVoicePlaybackVolumeTest::RunTest(const FString& Parameters)
 
 	VoiceChat->SetPlaybackVolume(2.0f);
 	TestEqual(TEXT("a volume above 1 plays as received"), VoiceChat->GetPlaybackVolume(), 1.0f);
+	return true;
+}
+
+namespace
+{
+	/** Encodes one talker's frames, each received at its own frame's moment, so the receiver never finds one late. */
+	struct FCrowdyVoiceTestTalker
+	{
+		TArray<uint8> PacketAt(FAutomationTestBase& Test, const int32 Frame)
+		{
+			if (Frame > NextFrame)
+			{
+				Encoder.Skip(Frame - NextFrame);
+			}
+			NextFrame = Frame + 1;
+			TArray<int16> Silence;
+			Silence.SetNumZeroed(FCrowdyCppVoiceEncoder::FrameSamples);
+			TArray<uint8> Packet;
+			Test.TestTrue(TEXT("a frame encodes"), Encoder.IsValid() && Encoder.Encode(Silence, false, Packet));
+			return Packet;
+		}
+
+		FCrowdyCppVoiceEncoder Encoder;
+		int32 NextFrame = 0;
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceChannelBusSendTest,
+	"CrowdySDK.CrowdyVoice.ChannelBusSendFollowsItsChannel", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceChannelBusSendTest::RunTest(const FString& Parameters)
+{
+	const FString Uuid = FString::Printf(TEXT("%032X"), 42);
+	const FString Pa = UVoiceChatSubsystem::ChannelStreamKey(812, Uuid);
+	const FString Other = UVoiceChatSubsystem::ChannelStreamKey(813, Uuid);
+	UAudioBus* Bus = NewObject<UAudioBus>(GetTransientPackage());
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	VoiceChat->ResolveSpeakerUser = [](const FGuid&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
+	VoiceChat->StartPlaybackForTest();
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+		VoiceChat->ResolveSpeakerUser = nullptr;
+	};
+	VoiceChat->SetChannelVoice(812, true, ECrowdyChannelVoiceMode::Listen);
+	VoiceChat->SetChannelVoice(813, true, ECrowdyChannelVoiceMode::Listen);
+	VoiceChat->SetChannelBusSend(812, Bus, 0.5f, true);
+
+	// Frames 50 apart, so each arrives after the last was played and none is late.
+	const auto Receive = [&](const int32 Frame, const bool bSpatialToo = false)
+	{
+		const TArray<uint8> Packet = Talker.PacketAt(*this, Frame);
+		const int64 SentMs = Frame * 20;
+		VoiceChat->ReceiveChannelAudioForTest(812, Uuid, Packet, SentMs);
+		VoiceChat->ReceiveChannelAudioForTest(813, Uuid, Packet, SentMs);
+		if (bSpatialToo)
+		{
+			VoiceChat->PushSpatialAudioForTest(Uuid, Packet, SentMs);
+		}
+		return SentMs;
+	};
+	const auto Level = [&](const FString& Key) { return VoiceChat->BusLevelForTest(Key, Bus); };
+
+	VoiceChat->UpdatePlaybackForTest(Receive(0, true) + DueMs);
+	TestEqual(TEXT("a channel with a send feeds its bus at the send level"), Level(Pa), 0.5f);
+	TestTrue(TEXT("CONTROL: another channel's stream is open"), VoiceChat->PlaysOutputForTest(Other));
+	TestEqual(TEXT("and does not feed the bus"), Level(Other), 0.0f);
+	TestTrue(TEXT("CONTROL: the same talker's spatial voice is open"), VoiceChat->PlaysOutputForTest(Uuid));
+	TestEqual(TEXT("and does not feed it either"), Level(Uuid), 0.0f);
+	TestFalse(TEXT("output to bus only keeps the channel off its usual output"), VoiceChat->PlaysOutputForTest(Pa));
+
+	VoiceChat->SetChannelVolume(812, 0.5f);
+	// The mixer applies the stream's volume before the bus send, so these read the volume the stream is given.
+	TestEqual(TEXT("the channel volume scales the stream feeding the bus"), Level(Pa), 0.25f);
+	VoiceChat->SetUserVolume(77, 2.0f);
+	TestEqual(TEXT("and so does the talker's own volume"), Level(Pa), 0.5f);
+	VoiceChat->SetPlaybackVolume(0.5f);
+	TestEqual(TEXT("and the playback volume"), Level(Pa), 0.25f);
+	VoiceChat->SetChannelVolume(812, 0.0f);
+	TestEqual(TEXT("a channel at volume 0 sends silence"), Level(Pa), 0.0f);
+	VoiceChat->SetChannelVolume(812, 1.0f);
+	VoiceChat->SetUserVolume(77, 1.0f);
+	VoiceChat->SetPlaybackVolume(1.0f);
+
+	VoiceChat->MuteVoiceChat();
+	TestEqual(TEXT("stopping playback silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->PlayVoiceChat();
+	VoiceChat->UpdatePlaybackForTest(Receive(50) + DueMs);
+	TestEqual(TEXT("and playing again feeds it again"), Level(Pa), 0.5f);
+
+	Receive(100);
+	VoiceChat->SetChannelMuted(812, true);
+	TestEqual(TEXT("muting the channel silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->SetChannelMuted(812, false);
+	VoiceChat->UpdatePlaybackForTest(100 * 20 + DueMs);
+	TestEqual(TEXT("and audio queued before the mute never reaches it"), Level(Pa), 0.0f);
+
+	VoiceChat->UpdatePlaybackForTest(Receive(150) + DueMs);
+	TestEqual(TEXT("CONTROL: an unmuted channel feeds the bus again"), Level(Pa), 0.5f);
+	Receive(200);
+	VoiceChat->SetUserMuted(77, true);
+	TestEqual(TEXT("blocking the talker silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->UpdatePlaybackForTest(Receive(250) + DueMs);
+	TestEqual(TEXT("with their queued and later audio"), Level(Pa), 0.0f);
+	VoiceChat->SetUserMuted(77, false);
+
+	VoiceChat->UpdatePlaybackForTest(Receive(300) + DueMs);
+	VoiceChat->SetChannelVoice(812, false);
+	TestEqual(TEXT("leaving the channel's voice silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->SetChannelVoice(812, true, ECrowdyChannelVoiceMode::Listen);
+
+	VoiceChat->UpdatePlaybackForTest(Receive(350) + DueMs);
+	TestEqual(TEXT("CONTROL: the rejoined channel feeds the bus"), Level(Pa), 0.5f);
+	VoiceChat->SetChannelBusSend(812, nullptr);
+	TestEqual(TEXT("clearing the send stops the bus at once"), Level(Pa), 0.0f);
+	VoiceChat->UpdatePlaybackForTest(Receive(400) + DueMs);
+	TestEqual(TEXT("and it stays stopped"), Level(Pa), 0.0f);
+	TestTrue(TEXT("while the channel plays through its usual output again"), VoiceChat->PlaysOutputForTest(Pa));
+
+	VoiceChat->SetChannelBusSend(812, Bus, 1.0f, false);
+	VoiceChat->UpdatePlaybackForTest(Receive(450) + DueMs);
+	TestEqual(TEXT("a send set while the channel plays feeds the bus from its next frame"), Level(Pa), 1.0f);
+	TestTrue(TEXT("alongside its usual output"), VoiceChat->PlaysOutputForTest(Pa));
+	VoiceChat->SetChannelBusSend(812, Bus, 1.0f, false);
+	TestEqual(TEXT("setting the same send again keeps the channel playing"), Level(Pa), 1.0f);
+	VoiceChat->SetChannelBusSend(813, nullptr);
+	TestTrue(TEXT("and clearing a channel with no send leaves its voice playing"), VoiceChat->PlaysOutputForTest(Other));
+
+	VoiceChat->SetChannelBusSend(9, Bus, 9.0f);
+	const FCrowdyVoiceBusSend* Loud = VoiceChat->FindChannelBusSend(9);
+	TestTrue(TEXT("a send level is held to 1, as the mixer holds it"), Loud && Loud->SendLevel == 1.0f);
+	VoiceChat->SetChannelBusSend(0, Bus);
+	TestNull(TEXT("and no channel takes no send"), VoiceChat->FindChannelBusSend(0));
+
+	// With no world a stream has no component, so the routing a bus-only stream's component gets is checked on its own.
+	UAudioComponent* Speaker = NewObject<UAudioComponent>(GetTransientPackage());
+	TestNull(TEXT("CONTROL: a plain component leaves reverb to its sound class"), Speaker->GetAttenuationSettingsToApply());
+	UVoiceChatSubsystem::RouteBusOnlyForTest(*Speaker);
+	const FSoundAttenuationSettings* Routed = Speaker->bAllowSpatialization ? Speaker->GetAttenuationSettingsToApply() : nullptr;
+	TestTrue(TEXT("a bus-only stream sends nothing to reverb"), Routed && !Routed->bEnableReverbSend);
+	TestTrue(TEXT("and plays unplaced at full volume"), Routed && !Routed->bSpatialize && !Routed->bAttenuate);
+
+	FCrowdyVoiceSettings Settings;
+	FCrowdyVoiceBusSend& Kept = Settings.ChannelBusSends.Add(812);
+	Kept.Bus = Bus;
+	Kept.SendLevel = 0.5f;
+	Kept.bOutputToBusOnly = true;
+	FCrowdyVoiceTestVoiceChat NextMap;
+	Settings.ApplyTo(NextMap, 1);
+	TestTrue(TEXT("a bus send carries to the next map"), NextMap.Calls.Contains(FString::Printf(TEXT("bus send 812 %s 0.50 1"), *Bus->GetName())));
 	return true;
 }
 

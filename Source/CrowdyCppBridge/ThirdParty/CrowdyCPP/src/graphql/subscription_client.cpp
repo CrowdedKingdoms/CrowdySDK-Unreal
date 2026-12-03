@@ -532,6 +532,20 @@ class GraphQLSubscriptionClient::Impl final
     onRepeatedFailure_ = std::move(handler);
   }
 
+  /// Where the next connection dials, leaving a live one where it is (0.96.0). A refresh
+  /// answer that names another address moves the client's requests at once; a socket that
+  /// works is not torn down for it. The instance it is on says when it is draining, and
+  /// whatever opens next (a first subscribe, a reconnect after a failure) dials here.
+  bool setNextEndpoint(std::string_view next) {
+    Result<std::string> normalized =
+        normalizeGraphQLWebSocketUrl(next, config_.endpointKind);
+    if (!normalized.ok() || normalized.value().empty()) return false;
+    std::lock_guard lock(mutex_);
+    if (shutdown_ || normalized.value() == endpoint_) return false;
+    endpoint_ = normalized.value();
+    return true;
+  }
+
   bool setEndpoint(std::string_view next) {
     Result<std::string> normalized =
         normalizeGraphQLWebSocketUrl(next, config_.endpointKind);
@@ -541,7 +555,13 @@ class GraphQLSubscriptionClient::Impl final
     bool reconnect = false;
     {
       std::lock_guard lock(mutex_);
-      if (shutdown_ || normalized.value() == endpoint_) return false;
+      // Already current is no move, unless a live socket was left on the address before it
+      // (setNextEndpoint): a move asked for now brings that socket along.
+      const bool leftBehind =
+          !operations_.empty() && state_ != ConnectionState::Idle &&
+          state_ != ConnectionState::Backoff && !dialedEndpoint_.empty() &&
+          dialedEndpoint_ != normalized.value();
+      if (shutdown_ || (normalized.value() == endpoint_ && !leftBehind)) return false;
       endpoint_ = normalized.value();
       // With nothing subscribed there is no socket to move: the new endpoint is
       // simply where the next subscribe() will connect.
@@ -648,6 +668,7 @@ class GraphQLSubscriptionClient::Impl final
       generation = ++generation_;
       connectingAttempt_ = attempt;
       request.url = endpoint_;
+      dialedEndpoint_ = endpoint_;
       request.connectTimeoutMs = config_.options.connectTimeoutMs;
       request.maxFrameBytes = config_.options.maxFrameBytes;
     }
@@ -1301,6 +1322,9 @@ class GraphQLSubscriptionClient::Impl final
   std::shared_ptr<AuthState> auth_;
   std::shared_ptr<Dispatcher> dispatcher_;
   std::string endpoint_;
+  /// The endpoint the current connection (or the last one) was dialed at. It differs from
+  /// endpoint_ only after setNextEndpoint() left a live socket where it was.
+  std::string dialedEndpoint_;
 
   mutable std::mutex mutex_;
   std::mutex shutdownMutex_;
@@ -1381,6 +1405,10 @@ std::string GraphQLSubscriptionClient::endpoint() const {
 
 bool GraphQLSubscriptionClient::setEndpoint(std::string_view endpoint) {
   return impl_ ? impl_->setEndpoint(endpoint) : false;
+}
+
+bool GraphQLSubscriptionClient::setNextEndpoint(std::string_view endpoint) {
+  return impl_ ? impl_->setNextEndpoint(endpoint) : false;
 }
 
 void GraphQLSubscriptionClient::setRepeatedFailureHandler(

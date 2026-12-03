@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -290,10 +293,41 @@ class ChunksAPI : public DomainBase {
   }
 };
 
+/// The most `deleteVoxelUpdates` calls VoxelsAPI::removeUntilComplete makes unless it is
+/// given its own maxCalls. CrowdyJS's VOXEL_UPDATES_DELETE_MAX_CALLS.
+inline constexpr int kVoxelUpdatesDeleteMaxCalls = 40;
+
+/// What VoxelsAPI::removeUntilComplete did, over all the calls it made (0.96.0).
+struct VoxelUpdatesDeletion {
+  /// As the calls answered it: true when nothing was removed and the numbers are what a
+  /// removal would remove.
+  bool dryRun = true;
+  /// Edits removed over all the calls (decimal string). In a dry run, the edits that match.
+  std::string edits = "0";
+  /// The sum of each call's `chunks`. A chunk that two calls removed edits from is counted
+  /// in both, so this can be more than the chunks that held a matching edit. A dry run makes
+  /// one call and its number is exact.
+  int chunks = 0;
+  /// How many `deleteVoxelUpdates` calls were made.
+  int calls = 0;
+  /// True when the last call answered `complete`: no matching edit is left. False when
+  /// maxCalls was reached first, or a call failed: call again with the same input.
+  bool complete = false;
+};
+
 /// client.voxels() — voxel reads, durable updates, history + moderation.
 class VoxelsAPI : public DomainBase {
  public:
   using DomainBase::DomainBase;
+
+  /// The VoxelUpdateCount and DeleteVoxelUpdates documents, under the names 0.96.0 gave
+  /// them. They are generated from operations/voxels/ since 0.96.1 (0.96.0 wrote them out
+  /// here while the published schema did not carry `voxelUpdateCount` and
+  /// `deleteVoxelUpdates`).
+  static constexpr std::string_view kVoxelUpdateCountDocument =
+      gen::voxels::kVoxelUpdateCountDocument;
+  static constexpr std::string_view kDeleteVoxelUpdatesDocument =
+      gen::voxels::kDeleteVoxelUpdatesDocument;
 
   graphql::Json list(const graphql::JVal& input) const {
     graphql::JVal vars;
@@ -414,6 +448,102 @@ class VoxelsAPI : public DomainBase {
     graphql::JVal vars;
     vars["input"] = input;
     execUnwrapAsync(gen::voxels::kRollbackVoxelUpdatesDocument, vars, {}, std::move(cb));
+  }
+
+  /// Count an app's recorded voxel edits and the chunks that hold them (`voxelUpdateCount`;
+  /// 0.96.0, Application API v2.95.0): every edit of the app, or those in a box of chunks,
+  /// those made in a time window, or both. One edit is counted for each voxel position that
+  /// holds one. Read-only. Requires `manage_apps` on the app: call it with an app token of
+  /// an account that holds it, as rollback().
+  ///
+  /// `selection` is the VoxelUpdateSelectionInput: `appId`, an optional box (`lowChunk` and
+  /// `highChunk`, both inclusive, of any size) and an optional time window (`from`, `to`,
+  /// both inclusive, on each edit's createdAt). The answer has `edits` (a decimal string)
+  /// and `chunks`.
+  graphql::Json count(const graphql::JVal& selection) const {
+    graphql::JVal vars;
+    vars["input"] = selection;
+    return execUnwrap(kVoxelUpdateCountDocument, vars);
+  }
+
+  void countAsync(const graphql::JVal& selection, graphql::GraphQLCallback cb) const {
+    graphql::JVal vars;
+    vars["input"] = selection;
+    execUnwrapAsync(kVoxelUpdateCountDocument, vars, {}, std::move(cb));
+  }
+
+  /// Remove an app's recorded voxel edits, whoever made them (`deleteVoxelUpdates`; CrowdyJS
+  /// `voxels.delete`; 0.96.0, Application API v2.95.0): those in a box of chunks, those made
+  /// in a time window, a box and a window together, or every edit of the app
+  /// (`everything: true`). Requires `manage_apps` on the app, as rollback().
+  ///
+  /// - A DRY RUN UNLESS THE INPUT SAYS `dryRun: false`. The Application API's default is a
+  ///   dry run, and this sends `dryRun` only when the input carries it. A dry run removes
+  ///   nothing and answers what the same call with `dryRun: false` would remove.
+  /// - `dryRun: false` IS DESTRUCTIVE. Removed edits cannot be brought back, and a later
+  ///   rollback() does not restore them.
+  /// - No selection removes nothing: with neither a box nor a time window the call is
+  ///   refused unless it says `everything: true`, and `everything: true` together with a box
+  ///   or a window is refused too.
+  /// - One call removes for a bounded time. When `complete` is false, matching edits are
+  ///   left: call again with the same input until it is true (removeUntilComplete does).
+  ///
+  /// Where an edit is removed the chunk reads as it did before the edit: its stored grid if
+  /// it has one, otherwise whatever the game generates there. Stored chunk grids are not
+  /// touched, and the edit history keeps every edit and records each removal. A
+  /// listByDistance read with `since` does not report a removal, so a reader that keeps a
+  /// region current reads the region again afterwards.
+  ///
+  /// The answer has `dryRun`, `edits` (a decimal string: removed by this call, or in a dry
+  /// run the edits that match), `chunks` and `complete` (always true in a dry run).
+  graphql::Json remove(const graphql::JVal& input) const {
+    graphql::JVal vars;
+    vars["input"] = input;
+    return execUnwrap(kDeleteVoxelUpdatesDocument, vars);
+  }
+
+  void removeAsync(const graphql::JVal& input, graphql::GraphQLCallback cb) const {
+    graphql::JVal vars;
+    vars["input"] = input;
+    execUnwrapAsync(kDeleteVoxelUpdatesDocument, vars, {}, std::move(cb));
+  }
+
+  /// remove(), called again with the same input until the answer is `complete` or
+  /// `maxCalls` calls were made, with the totals (CrowdyJS `voxels.deleteUntilComplete`).
+  /// For a removal too large for one call. `dryRun` is passed as the input gives it, so this
+  /// is a dry run too unless the input says `dryRun: false`; a dry run completes in one
+  /// call. The input is copied before the first call.
+  ///
+  /// A call that fails stops the loop: with exceptions its error is thrown, and without
+  /// them the totals so far come back with `complete` false. What the earlier calls removed
+  /// stays removed, and calling again with the same input removes the rest. A selection
+  /// that other clients keep adding edits to may never complete: `maxCalls` bounds it.
+  /// A `maxCalls` below 1 makes no call (std::invalid_argument with exceptions). Blocking;
+  /// an event loop calls removeAsync until `complete`.
+  VoxelUpdatesDeletion removeUntilComplete(const graphql::JVal& input,
+                                           int maxCalls = kVoxelUpdatesDeleteMaxCalls) const {
+    VoxelUpdatesDeletion total;
+    if (maxCalls < 1) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      throw std::invalid_argument(
+          "voxels().removeUntilComplete takes a maxCalls of 1 or more");
+#else
+      return total;
+#endif
+    }
+    const graphql::JVal sent = input;
+    std::int64_t edits = 0;
+    while (!total.complete && total.calls < maxCalls) {
+      const graphql::Json answer = remove(sent);
+      if (!answer.ok() || !answer.isObject()) break;  // a failed call without exceptions
+      ++total.calls;
+      edits += graphql::parseBigInt(answer["edits"].asBigIntString()).value_or(0);
+      total.chunks += static_cast<int>(answer["chunks"].asInt64());
+      total.dryRun = answer["dryRun"].asBool();
+      total.complete = answer["complete"].asBool();
+    }
+    total.edits = std::to_string(edits);
+    return total;
   }
 };
 

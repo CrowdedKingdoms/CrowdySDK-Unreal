@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Core/Audio/VoiceChat/CrowdyChannelVoiceMode.h"
+#include "Core/Audio/VoiceChat/CrowdyVoiceBusSend.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceDeveloperSettings.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceInputDevice.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceMicState.h"
@@ -14,6 +15,7 @@
 #include "Templates/PimplPtr.h"
 #include "VoiceChatSubsystem.generated.h"
 
+class UAudioBus;
 class UAudioComponent;
 class UCrowdyGameSession;
 class UCrowdySDKBridgeSubsystem;
@@ -46,6 +48,9 @@ struct FCrowdyVoiceSpeakerStream
 
 	/** Directional channel voice only: switching between panned and centred restarts the sound, so it happens at most once a second. */
 	int64 NextSwitchMs = 0;
+
+	/** Heard only through its channel's bus send, so never placed and never restarted to switch panning. */
+	bool bBusOnly = false;
 };
 
 /**
@@ -147,6 +152,10 @@ public:
 	void SetChannelVolume(int64 ChannelId, float Volume);
 	float GetChannelVolume(int64 ChannelId) const;
 
+	/** Copies ChannelId's received voice to Bus at SendLevel, 0 to 1, after its mutes and volumes; with bOutputToBusOnly it plays only there. A null Bus clears it. A change reopens playing streams on their next frame. */
+	void SetChannelBusSend(int64 ChannelId, UAudioBus* Bus, float SendLevel = 1.0f, bool bOutputToBusOnly = false);
+	const FCrowdyVoiceBusSend* FindChannelBusSend(int64 ChannelId) const { return ChannelBusSends.Find(ChannelId); }
+
 	/** The key a channel speaker's stream plays under, the form CrowdyJS uses: "<ChannelId>:<SpeakerUuid>". */
 	static FString ChannelStreamKey(int64 ChannelId, const FString& SpeakerUuid);
 
@@ -225,6 +234,19 @@ public:
 	bool PlaceChannelStreamForTest(const FString& SpeakerKey, FCrowdyVoiceSpeakerStream& Stream, int64 NowMs, bool bForce);
 	/** Reads the Crowdy Voice settings as a map's voice chat does, and returns the attenuation a drawn channel speaker plays with. */
 	const FSoundAttenuationSettings& ReadChannelAttenuationForTest() { ReadSettings(); return ChannelAttenuation; }
+	/** Gives a test with no world the voice machinery a map's voice chat has, playing; End releases it. */
+	void StartPlaybackForTest();
+	void EndPlaybackForTest();
+	void ReceiveChannelAudioForTest(const int64 ChannelId, const FString& SpeakerUuid, const TConstArrayView<uint8> Payload, const int64 NowMs) { ReceiveChannelAudio(ChannelId, SpeakerUuid, Payload, NowMs); }
+	/** Hears a spatial packet from a tracked speaker, past the checks a received one goes through. */
+	void PushSpatialAudioForTest(const FString& SpeakerUuid, TConstArrayView<uint8> Payload, int64 NowMs);
+	/** Plays what is due at NowMs, as a tick does. */
+	void UpdatePlaybackForTest(int64 NowMs);
+	/** What an open stream feeds Bus: its send level times its volume, which the engine applies before a post-effect bus send; 0 when none. */
+	float BusLevelForTest(const FString& SpeakerKey, const UAudioBus* Bus) const;
+	/** Whether a stream is open and plays through its usual output. */
+	bool PlaysOutputForTest(const FString& SpeakerKey) const;
+	static void RouteBusOnlyForTest(UAudioComponent& Component) { RouteBusOnly(Component); }
 private:
 #endif
 
@@ -241,6 +263,7 @@ private:
 	void ConnectToSession();
 	void HandleAudio(const FClientAudioNotification& Notification);
 	void HandleChannelAudio(const FChannelAudioNotification& Notification);
+	void ReceiveChannelAudio(int64 ChannelId, const FString& SpeakerUuid, TConstArrayView<uint8> Payload, int64 NowMs);
 	void HandleActorLeft(const FActorLeftNotification& Notification);
 	void SendFrame(TConstArrayView<int16> Frame, bool bLast);
 	void BroadcastChanges();
@@ -249,6 +272,7 @@ private:
 	void HandleOwnerUUIDUpdated(FString NewUUID);
 
 	void OpenSpeakerStream(const FString& SpeakerKey, int32 SampleRate);
+	static void RouteBusOnly(UAudioComponent& Component);
 	void QueueSpeakerAudio(const FString& SpeakerKey, TConstArrayView<int16> Pcm);
 	void CloseSpeakerStream(const FString& SpeakerKey);
 
@@ -261,6 +285,9 @@ private:
 	/** Held so the objects its settings name stay loaded while ChannelAttenuation copies them. */
 	UPROPERTY(Transient)
 	TObjectPtr<USoundAttenuation> ChannelAttenuationAsset;
+
+	UPROPERTY(Transient)
+	TMap<int64, FCrowdyVoiceBusSend> ChannelBusSends;
 
 	TMap<FString, FSpeakerInfo> SpeakerInfos;
 	TSet<int64> MutedUsers;

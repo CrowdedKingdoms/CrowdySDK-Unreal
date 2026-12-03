@@ -10,6 +10,7 @@
 
 #include "crowdy/core/result.hpp"
 #include "crowdy/domains/domain_base.hpp"
+#include "crowdy/domains/types.hpp"
 #include "crowdy/graphql/dispatcher.hpp"
 #include "crowdy/generated/enums.hpp"
 #include "crowdy/generated/operations.hpp"
@@ -71,14 +72,19 @@ struct ClientFrame {
   /// CallAs (0x05, ck-exec 0.25.0): a call an organization's server makes for one of its
   /// players. `rid:u32 player:u64 type:str8 key:str16 method:str8 payload:rest`; a gateway
   /// takes it only on a server connection.
-  enum class Kind { Call, Subscribe, Unsubscribe, Ping, CallAs };
+  ///
+  /// Vouch (0x06, ck-exec 0.27.0): a server shows a player's pass. `rid:u32 player:u64
+  /// pass:str16`, nothing after the pass; a gateway takes it only on a server connection.
+  /// The pass travels in `payload` and the names stay empty. A host before ck-exec 0.27.0
+  /// does not know the frame and ends the session that sends it.
+  enum class Kind { Call, Subscribe, Unsubscribe, Ping, CallAs, Vouch };
   Kind kind = Kind::Call;
   std::uint32_t rid = 0;  // the ping nonce for Ping
   std::string nodeType;
   std::string key;
   std::string method;  // the topic for Subscribe / Unsubscribe
-  std::string payload;
-  /// CallAs only: the player the server acts for (the player's user id).
+  std::string payload;  // the pass for Vouch
+  /// CallAs and Vouch: the player the server acts for (the player's user id).
   std::uint64_t player = 0;
 };
 
@@ -93,12 +99,27 @@ struct ServerFrame {
   std::string payload;
 };
 
-/// InvalidArgument when a name does not fit its length prefix.
+/// InvalidArgument when a name does not fit its length prefix, or a Vouch's pass is longer
+/// than kExecPlayerPassMaxBytes.
 Result<std::string> encode(const ClientFrame& frame);
 /// Malformed for a truncated frame or an unknown type.
 Result<ServerFrame> decode(std::string_view bytes);
 
 }  // namespace exec_wire
+
+/// The code a gateway refuses a call-as with when the app requires the player's pass and
+/// the server has shown none that is still good on this connection (ck-exec 0.27.0): the
+/// reply is `Denied` and its message starts with this code and a colon. The sentence after
+/// the colon may change; match the code (ExecReply::passRequired()).
+inline constexpr std::string_view kExecPassRequiredCode = "PASS_REQUIRED";
+/// The code a gateway refuses a vouch with when it does not take the pass (expired, for
+/// another player, app or organization, or not a pass): `Denied`, the message starting
+/// with this code and a colon (ExecReply::passInvalid()).
+inline constexpr std::string_view kExecPassInvalidCode = "PASS_INVALID";
+/// The longest pass a gateway decodes, in bytes. A host ends the session of a vouch whose
+/// pass is longer, so ExecConnection::vouch refuses one without sending it.
+inline constexpr std::size_t kExecPlayerPassMaxBytes = 2048;
+static_assert(kExecPlayerPassMaxBytes == detail::kPassMaxBytes, "one bound for a pass, where it is read and where it is shown");
 
 /// Where a player connects, and the connect token for it (about a minute).
 struct ExecEndpoint {
@@ -124,6 +145,21 @@ struct ExecReply {
   /// (0.95.0): its connect call was refused PLATFORM_BUSY, and the message names the code.
   /// Wait `retryAfterMs()`, then call again (the next call connects again).
   bool platformBusy() const;
+  /// A call-as was refused because the app requires the player's pass (`setCallAsPolicy`)
+  /// and this connection holds none for the player that is still good (0.97.0, ck-exec
+  /// 0.27.0): `Denied`, the message starting `PASS_REQUIRED:`. No handler ran. Take the
+  /// player's pass (AppTokenResponse::playerPass on the answer the player's token came in,
+  /// or PortalAPI::playerPass for a token in hand), show it with ExecConnection::vouch,
+  /// then call again. Passes belong to a connection and expire with
+  /// the app token they came with, so this is also what a call-as answers after a
+  /// reconnect or once the pass has run out.
+  bool passRequired() const;
+  /// A vouch was refused because the gateway does not take the pass (0.97.0, ck-exec
+  /// 0.27.0): `Denied`, the message starting `PASS_INVALID:`. The pass has expired, is for
+  /// another player, app or organization, or is not a pass. ExecConnection::vouch answers
+  /// the same way, without sending anything, for a pass that is empty or longer than
+  /// kExecPlayerPassMaxBytes. Showing the same pass again does not help: get a new one.
+  bool passInvalid() const;
   /// How long to wait before calling again, when a rate-limit refusal or a PLATFORM_BUSY
   /// refusal of the connect call says (`retry in N ms`). A gateway's or the API's word, so
   /// it is never more than kMaxRetryAfterWaitMs (30 s), whatever the message says (0.95.0).
@@ -262,6 +298,47 @@ class ExecConnection {
   /// `callAsRaw` with `args` as MessagePack.
   void callAs(std::uint64_t player, std::string nodeType, std::string key, std::string method,
               const graphql::JVal& args, ExecReplyCallback done, long timeoutMs = 0);
+  /// Show a player's pass on a server connection (client frame 0x06; 0.97.0, ck-exec
+  /// 0.27.0, cks-minecraft-mod MC-35). A pass is the Application API's signed statement
+  /// that this player is signed in to this app (AppTokenResponse::playerPass on every
+  /// answer that carries an app token, or PortalAPI::playerPass for a token in hand;
+  /// Application API v2.96.0). An app that requires a pass (ExecAPI::setCallAsPolicy) refuses a `callAs`
+  /// for a player whose pass this connection has not been shown: holding the org token is
+  /// then not enough to act in the app's hubs as a player with an account of their own.
+  /// `player` is the player's user id, as for `callAs`, and `pass` is sent as it was
+  /// received.
+  ///
+  /// `done` fires once with the gateway's answer: `ok()`, or a refusal to read.
+  /// `passInvalid()` says the gateway does not take the pass. `rateLimited()` says to wait
+  /// `retryAfterMs()`: a vouch counts as several calls toward the connection's call limit.
+  /// On any other connection than a server's nothing is sent and `done` fires `Denied`.
+  /// A pass that is empty or longer than kExecPlayerPassMaxBytes is not sent either, and
+  /// answers as `passInvalid()`.
+  ///
+  /// IT IS EXPLICIT: THE SDK NEVER VOUCHES BY ITSELF. A host before ck-exec 0.27.0 does not
+  /// know the frame and ends the session that sends it, so nothing in this SDK sends one
+  /// unless the game server calls this. Call it only where the hubs run ck-exec 0.27.0.
+  /// When a host does end the session, `done` fires `Unavailable`; a connection made by
+  /// `connectAsServer` then connects again.
+  ///
+  /// A PASS BELONGS TO THE CONNECTION IT WAS SHOWN ON, AND LASTS AS LONG AS ITS TOKEN.
+  /// - After a reconnect the new connection has been shown nothing: vouch again for every
+  ///   player the server acts for (`onReconnect` says when).
+  /// - After each refresh of the player's app token the earlier pass runs out with the
+  ///   earlier token: vouch again with the pass the refresh answered. A later vouch for the same
+  ///   player replaces the earlier one.
+  /// - A vouch caught by a lost connection is NOT sent again, unlike a call: `done` fires
+  ///   `Unavailable`. The connection that follows needs every pass anyway, and a second
+  ///   send to a host that does not know the frame would end the next session as well.
+  ///
+  /// - A connection holds a bounded number of passes. When it is full the pass that expires
+  ///   soonest gives its place, and a call for that player answers `passRequired()` until
+  ///   the server vouches again. So treat `passRequired()` as "vouch, then call again",
+  ///   whenever it comes.
+  ///
+  /// What a pass does not do yet: a player who signs out, or whose access ends, stays
+  /// vouched for on this connection until the pass expires, 30 minutes at most.
+  void vouch(std::uint64_t player, std::string pass, ExecReplyCallback done, long timeoutMs = 0);
   /// Receive what a node publishes on `topic`. Returns a handle for
   /// unsubscribe(); `done` fires with the gateway's answer to the first one.
   std::uint64_t subscribe(std::string nodeType, std::string key, std::string topic,
@@ -774,6 +851,37 @@ class ExecAPI : public DomainBase {
   /// deploy or a rollback that drops the type drops its switch. Requires `manage_compute`.
   graphql::Json setEnabled(std::string appId, bool enabled, std::string nodeType = {}) const;
   void setEnabledAsync(std::string appId, bool enabled, std::string nodeType, graphql::GraphQLCallback done) const;
+
+  /// The ExecCallAsPolicy and SetExecCallAsPolicy documents, under the names 0.97.0 gave
+  /// them. They are generated from operations/exec/Exec.graphql since 0.97.1 (0.97.0 wrote
+  /// them out here while the published schema did not carry Application API v2.96.0).
+  static constexpr std::string_view kExecCallAsPolicyDocument =
+      gen::exec::kExecCallAsPolicyIsolatedDocument;
+  static constexpr std::string_view kSetExecCallAsPolicyDocument =
+      gen::exec::kSetExecCallAsPolicyIsolatedDocument;
+  /// Whether a hub call the app's game server makes for a player needs that player's pass
+  /// (`execCallAsPolicy`; 0.97.0, Application API v2.96.0): `{ appId, requiresPass }`.
+  /// `requiresPass` is false for an app that has not chosen and for one with no hubs
+  /// deployed. Requires `manage_apps` on the app, with a person's session: an org token and
+  /// an app token are refused.
+  graphql::Json callAsPolicy(std::string appId) const;
+  void callAsPolicyAsync(std::string appId, graphql::GraphQLCallback done) const;
+  /// Choose whether a hub call the app's game server makes for a player needs that
+  /// player's pass (`setExecCallAsPolicy`; 0.97.0, Application API v2.96.0 and ck-exec
+  /// 0.27.0). By default the hubs take the server's word for the player it names. With
+  /// `requiresPass` true a `callAs` is refused (ExecReply::passRequired()) unless the
+  /// server has shown that player's pass on its connection (ExecConnection::vouch). For an
+  /// app people play with their own Crowded Kingdoms accounts, so that holding the org
+  /// token is not enough to act for them in its hubs.
+  ///
+  /// TURN IT ON LAST, after the app's servers vouch: from then on a call for a player
+  /// without a pass is refused. The change needs no deploy. Requires `manage_apps` on the
+  /// app, with a person's session (an org token and an app token are refused). `NOT_FOUND`
+  /// for an app with no hubs deployed. `FEATURE_DISABLED` when `requiresPass` is true where
+  /// the hub servers do not check passes yet: nothing changed. False is always accepted.
+  /// On another error, read callAsPolicy() and call again. Answers `{ appId, requiresPass }`.
+  graphql::Json setCallAsPolicy(std::string appId, bool requiresPass) const;
+  void setCallAsPolicyAsync(std::string appId, bool requiresPass, graphql::GraphQLCallback done) const;
   /// Move one node type's running instances to the app's active version
   /// (`execRestartType`): each is persisted and stopped, and starts again on the
   /// active version at its next call. A deploy changes what NEW instances run, and stops
@@ -814,6 +922,12 @@ std::string execModType(std::string_view name);
 /// loopback (ck-exec's local cluster) may also name a loopback gateway. Mirrors CrowdyJS
 /// `execGatewayRefusal`; `tools/parity/fixtures/exec-gateway-cases.json` holds both to the same
 /// answers. Apply it before dialing an `endpoint()` yourself.
+///
+/// A gateway whose host or port has a percent sign or a byte outside ASCII is refused, on
+/// any estate (0.96.1, `graphql::whyHostNotPlain`, the check `graphql::whyNotFollow` makes):
+/// the host is compared as it is written and never decoded, and a WebSocket stack may decode
+/// or convert such a host before it dials. CrowdyJS needs no such case: its URL parser
+/// normalizes the host it compares.
 std::optional<std::string> execGatewayRefusal(std::string_view gameApiUrl, std::string_view gatewayUrl);
 
 /// Parse a CLIENT half's capability summary: `capabilitySummaryJson`, `authorCapabilitySummaryJson`
