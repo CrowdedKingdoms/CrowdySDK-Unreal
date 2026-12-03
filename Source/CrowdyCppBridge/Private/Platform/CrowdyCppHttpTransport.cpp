@@ -60,6 +60,50 @@ namespace
 
 	thread_local double* MarkedHandOff = nullptr;
 
+	HttpOutcome ReadOutcome(const FHttpRequestPtr& Sent, const FHttpResponsePtr& Response, const bool bConnectedSuccessfully,
+		CrowdyCppTransport::FTransportCounters* Counters)
+	{
+		HttpOutcome Outcome;
+		if (!bConnectedSuccessfully || !Response.IsValid())
+		{
+			// The GraphQL client turns SocketError into a Network-kind outcome, which counts as no answer.
+			Outcome.status = crowdy::Errc::SocketError;
+			Outcome.errorMessage = "HTTP request failed";
+			UE_LOG(LogCrowdyCpp, Warning, TEXT("HTTP request to %s failed: %s."),
+				*Sent->GetURL(), LexToString(Sent->GetFailureReason()));
+			return Outcome;
+		}
+
+		const TArray<uint8>& Payload = Response->GetContent();
+		if (Counters)
+		{
+			Counters->ResponseBytes.fetch_add(Payload.Num(), std::memory_order_relaxed);
+			Counters->Responses.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (CrowdyCppTransport::WasRedirected(Sent->GetURL(), Sent->GetEffectiveURL()))
+		{
+			// The engine follows redirects with no switch to stop it, so the answer it fetched is refused instead.
+			Outcome.status = crowdy::Errc::SocketError;
+			Outcome.errorMessage = "refused an answer from a redirect";
+			UE_LOG(LogCrowdyCpp, Warning, TEXT("HTTP request to %s was redirected to %s; its answer is refused."),
+				*Sent->GetURL(), *Sent->GetEffectiveURL());
+			return Outcome;
+		}
+		if (Payload.Num() > MaxResponseBytes)
+		{
+			Outcome.status = crowdy::Errc::SocketError;
+			Outcome.errorMessage = "HTTP response exceeds the size limit";
+			return Outcome;
+		}
+		Outcome.status = crowdy::Errc::Ok;
+		Outcome.response.status = Response->GetResponseCode();
+		if (Payload.Num() > 0)
+		{
+			Outcome.response.body.assign(reinterpret_cast<const char*>(Payload.GetData()), static_cast<size_t>(Payload.Num()));
+		}
+		return Outcome;
+	}
+
 	// FHttpModule-backed async transport. Requests are issued on the calling
 	// thread (the game thread, where requestAsync runs) and FHttpModule delivers
 	// OnProcessRequestComplete on the game thread too, so no cross-thread hop is
@@ -113,43 +157,7 @@ namespace
 				[Callback, SharedCounters = Counters, Land](FHttpRequestPtr Sent, FHttpResponsePtr Response, bool bConnectedSuccessfully)
 				{
 					Land();
-					HttpOutcome Outcome;
-					if (bConnectedSuccessfully && Response.IsValid())
-					{
-						const TArray<uint8>& Payload = Response->GetContent();
-						if (SharedCounters)
-						{
-							SharedCounters->ResponseBytes.fetch_add(Payload.Num(), std::memory_order_relaxed);
-							SharedCounters->Responses.fetch_add(1, std::memory_order_relaxed);
-						}
-						if (Payload.Num() > MaxResponseBytes)
-						{
-							Outcome.status = crowdy::Errc::SocketError;
-							Outcome.errorMessage = "HTTP response exceeds the size limit";
-						}
-						else
-						{
-							Outcome.status = crowdy::Errc::Ok;
-							Outcome.response.status = Response->GetResponseCode();
-							if (Payload.Num() > 0)
-							{
-								Outcome.response.body.assign(
-									reinterpret_cast<const char*>(Payload.GetData()),
-									static_cast<size_t>(Payload.Num()));
-							}
-						}
-					}
-					else
-					{
-						// FHttpModule does not surface a distinct timeout status here,
-						// so every connection-level failure maps to SocketError; the
-						// GraphQL client turns that into a Network-kind outcome.
-						Outcome.status = crowdy::Errc::SocketError;
-						Outcome.errorMessage = "HTTP request failed";
-						UE_LOG(LogCrowdyCpp, Warning, TEXT("HTTP request to %s failed: %s."),
-							*Sent->GetURL(), LexToString(Sent->GetFailureReason()));
-					}
-					(*Callback)(std::move(Outcome));
+					(*Callback)(ReadOutcome(Sent, Response, bConnectedSuccessfully, SharedCounters.get()));
 				});
 
 			if (Counters)
@@ -298,6 +306,13 @@ namespace CrowdyCppTransport
 			LogHttp.SetVerbosity(HttpVerbosityBeforeQuiet);
 		}
 #endif
+	}
+
+	bool WasRedirected(const FString& RequestedUrl, const FString& EffectiveUrl)
+	{
+		// Compared loosely, as curl reports the URL it used in its own spelling.
+		return !EffectiveUrl.IsEmpty()
+			&& !EffectiveUrl.TrimChar(TEXT('/')).Equals(RequestedUrl.TrimChar(TEXT('/')), ESearchCase::IgnoreCase);
 	}
 
 	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> BuildRequest(const crowdy::graphql::HttpRequest& Request)

@@ -34,6 +34,8 @@ class ICrowdyMessage;
 class FCrowdyServiceRegistry;
 class FCrowdyMessageParser;
 
+class UAudioBus;
+
 // Unreal Subsystems
 class UCrowdyWorkerThreadsSubsystem;
 class UCrowdyActorOwners;
@@ -96,7 +98,8 @@ public:
 	
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
-	
+	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
+
 	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Authentication")
 	FOnLogin OnLogin;
 	
@@ -352,6 +355,18 @@ public:
 	/** The volume Set Voice Channel Volume gave this channel; 1 when none was set. */
 	UFUNCTION(BlueprintPure, Category = "Crowdy SDK|Voice|Channels")
 	float GetVoiceChannelVolume(int64 ChannelId) const;
+
+	/** Copies a channel's voice to an Audio Bus at Send Level, 0 to 1, for world speakers: Audio Components playing a Source Bus that reads it. The copy follows the channel's mutes, blocks and volumes, and stops with its voice. With Output To Bus Only the channel plays only there. A change restarts voice already playing after a short gap; kept across map changes. */
+	UFUNCTION(BlueprintCallable, Category = "Crowdy SDK|Voice|Channels")
+	void SetVoiceChannelBusSend(int64 ChannelId, UAudioBus* Bus, float SendLevel = 1.0f, bool bOutputToBusOnly = false);
+
+	/** Stops copying a channel's voice to its bus; it plays through its usual output again. */
+	UFUNCTION(BlueprintCallable, Category = "Crowdy SDK|Voice|Channels")
+	void ClearVoiceChannelBusSend(int64 ChannelId);
+
+	/** The bus Set Voice Channel Bus Send gave this channel, with its send level and whether it plays only there; none when it has no send. */
+	UFUNCTION(BlueprintPure, Category = "Crowdy SDK|Voice|Channels")
+	UAudioBus* GetVoiceChannelBusSend(int64 ChannelId, float& SendLevel, bool& bOutputToBusOnly) const;
 
 	/** A speaker started or stopped talking on a channel whose voice you joined. Channel voice plays flat, and someone near you on a shared channel is heard on both. */
 	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Voice|Channels")

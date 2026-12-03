@@ -2,8 +2,8 @@
 // Regenerate with: node scripts/codegen.mjs
 // Inputs: operations/**/*.graphql and schema.gql (synced from the published
 // SDL at https://docs.crowdedkingdoms.com/schema/application-api.graphql).
-// schema.gql sha256: 22595915cfc02c8ccfaa01bcf3c330b42ceeeb729e939eab6881795738945cf8
-// operations sha256: eb30824b4030a900259f587fafbccbd74c092f37262db30454301712ae9bef76
+// schema.gql sha256: dff279bb041e435d1888f107f02e5ce5e6d99e722d0393a99a072981433edf81
+// operations sha256: d2aeea50b9dd7d9cd6e375ff5f8dc37423c325d6fd3779ab5a9b9bf299e77c15
 
 #pragma once
 
@@ -5110,6 +5110,20 @@ mutation ExecActivateVersion($appId: BigInt!, $version: Int!) {
   }
 }
 
+query ExecCallAsPolicy($appId: BigInt!) {
+  execCallAsPolicy(appId: $appId) {
+    appId
+    requiresPass
+  }
+}
+
+mutation SetExecCallAsPolicy($input: SetExecCallAsPolicyInput!) {
+  setExecCallAsPolicy(input: $input) {
+    appId
+    requiresPass
+  }
+}
+
 mutation ExecSetEnabled($appId: BigInt!, $enabled: Boolean!, $nodeType: String) {
   execSetEnabled(appId: $appId, enabled: $enabled, nodeType: $nodeType) {
     ...ExecAppStatusFields
@@ -5633,6 +5647,20 @@ fragment ExecAppStatusFields on ExecAppStatus {
   reservedMb
 })gql";
 inline constexpr std::string_view kExecActivateVersionOperationName = "ExecActivateVersion";
+inline constexpr std::string_view kExecCallAsPolicyIsolatedDocument = R"gql(query ExecCallAsPolicy($appId: BigInt!) {
+  execCallAsPolicy(appId: $appId) {
+    appId
+    requiresPass
+  }
+})gql";
+inline constexpr std::string_view kExecCallAsPolicyOperationName = "ExecCallAsPolicy";
+inline constexpr std::string_view kSetExecCallAsPolicyIsolatedDocument = R"gql(mutation SetExecCallAsPolicy($input: SetExecCallAsPolicyInput!) {
+  setExecCallAsPolicy(input: $input) {
+    appId
+    requiresPass
+  }
+})gql";
+inline constexpr std::string_view kSetExecCallAsPolicyOperationName = "SetExecCallAsPolicy";
 inline constexpr std::string_view kExecSetEnabledIsolatedDocument = R"gql(mutation ExecSetEnabled($appId: BigInt!, $enabled: Boolean!, $nodeType: String) {
   execSetEnabled(appId: $appId, enabled: $enabled, nodeType: $nodeType) {
     ...ExecAppStatusFields
@@ -6199,6 +6227,8 @@ inline constexpr std::string_view documentFor(std::string_view operationName) {
   if (operationName == "ExecAppStatus") return kExecAppStatusIsolatedDocument;
   if (operationName == "OrgComputeCeiling") return kOrgComputeCeilingIsolatedDocument;
   if (operationName == "ExecActivateVersion") return kExecActivateVersionIsolatedDocument;
+  if (operationName == "ExecCallAsPolicy") return kExecCallAsPolicyIsolatedDocument;
+  if (operationName == "SetExecCallAsPolicy") return kSetExecCallAsPolicyIsolatedDocument;
   if (operationName == "ExecSetEnabled") return kExecSetEnabledIsolatedDocument;
   if (operationName == "ExecRestartType") return kExecRestartTypeIsolatedDocument;
   if (operationName == "ExecStarters") return kExecStartersIsolatedDocument;
@@ -6276,6 +6306,18 @@ mutation RefreshFleetSession($input: RefreshFleetSessionInput!) {
 
 mutation CloseFleetSession($input: CloseFleetSessionInput!) {
   closeFleetSession(input: $input)
+}
+
+query FleetSessions($orgId: BigInt!, $appId: BigInt) {
+  fleetSessions(orgId: $orgId, appId: $appId) {
+    gameTokenId
+    appId
+    orgTokenId
+    maxPlayers
+    openedAt
+    refreshedAt
+    expiresAt
+  }
 })gql";
 inline constexpr std::string_view kOpenFleetSessionIsolatedDocument = R"gql(mutation OpenFleetSession($input: OpenFleetSessionInput!) {
   openFleetSession(input: $input) {
@@ -6317,11 +6359,24 @@ inline constexpr std::string_view kCloseFleetSessionIsolatedDocument = R"gql(mut
   closeFleetSession(input: $input)
 })gql";
 inline constexpr std::string_view kCloseFleetSessionOperationName = "CloseFleetSession";
+inline constexpr std::string_view kFleetSessionsIsolatedDocument = R"gql(query FleetSessions($orgId: BigInt!, $appId: BigInt) {
+  fleetSessions(orgId: $orgId, appId: $appId) {
+    gameTokenId
+    appId
+    orgTokenId
+    maxPlayers
+    openedAt
+    refreshedAt
+    expiresAt
+  }
+})gql";
+inline constexpr std::string_view kFleetSessionsOperationName = "FleetSessions";
 
 inline constexpr std::string_view documentFor(std::string_view operationName) {
   if (operationName == "OpenFleetSession") return kOpenFleetSessionIsolatedDocument;
   if (operationName == "RefreshFleetSession") return kRefreshFleetSessionIsolatedDocument;
   if (operationName == "CloseFleetSession") return kCloseFleetSessionIsolatedDocument;
+  if (operationName == "FleetSessions") return kFleetSessionsIsolatedDocument;
   return {};
 }
 
@@ -7165,6 +7220,7 @@ query OrgManagedPlayerSettings($orgId: BigInt!) {
     maxSessionTtlSeconds
     fleetSessionsEnabled
     maxFleetSessions
+    fleetSessionsOpen
     maxFleetPlayers
     termsVersion
     termsUrl
@@ -7304,6 +7360,7 @@ inline constexpr std::string_view kOrgManagedPlayerSettingsIsolatedDocument = R"
     maxSessionTtlSeconds
     fleetSessionsEnabled
     maxFleetSessions
+    fleetSessionsOpen
     maxFleetPlayers
     termsVersion
     termsUrl
@@ -9149,6 +9206,7 @@ mutation SignInWithMinecraft($input: SignInWithMinecraftInput!) {
     gameApiWsUrl: applicationApiWsUrl
     discoveryUrl
     launchUrl
+    playerPass
     runtimeGate {
       status
       reason
@@ -9175,6 +9233,7 @@ inline constexpr std::string_view kSignInWithMinecraftIsolatedDocument = R"gql(m
     gameApiWsUrl: applicationApiWsUrl
     discoveryUrl
     launchUrl
+    playerPass
     runtimeGate {
       status
       reason
@@ -9183,9 +9242,25 @@ inline constexpr std::string_view kSignInWithMinecraftIsolatedDocument = R"gql(m
 })gql";
 inline constexpr std::string_view kSignInWithMinecraftOperationName = "SignInWithMinecraft";
 
+/// portal/PlayerPass.graphql
+inline constexpr std::string_view kPlayerPassDocument = R"gql(query PlayerPass {
+  playerPass {
+    pass
+    expiresAt
+  }
+})gql";
+inline constexpr std::string_view kPlayerPassIsolatedDocument = R"gql(query PlayerPass {
+  playerPass {
+    pass
+    expiresAt
+  }
+})gql";
+inline constexpr std::string_view kPlayerPassOperationName = "PlayerPass";
+
 inline constexpr std::string_view documentFor(std::string_view operationName) {
   if (operationName == "MinecraftChallenge") return kMinecraftChallengeIsolatedDocument;
   if (operationName == "SignInWithMinecraft") return kSignInWithMinecraftIsolatedDocument;
+  if (operationName == "PlayerPass") return kPlayerPassIsolatedDocument;
   return {};
 }
 
@@ -11286,6 +11361,25 @@ inline constexpr std::string_view documentFor(std::string_view operationName) {
 
 namespace voxels {
 
+/// voxels/DeleteVoxelUpdates.graphql
+inline constexpr std::string_view kDeleteVoxelUpdatesDocument = R"gql(mutation DeleteVoxelUpdates($input: DeleteVoxelUpdatesInput!) {
+  deleteVoxelUpdates(input: $input) {
+    dryRun
+    edits
+    chunks
+    complete
+  }
+})gql";
+inline constexpr std::string_view kDeleteVoxelUpdatesIsolatedDocument = R"gql(mutation DeleteVoxelUpdates($input: DeleteVoxelUpdatesInput!) {
+  deleteVoxelUpdates(input: $input) {
+    dryRun
+    edits
+    chunks
+    complete
+  }
+})gql";
+inline constexpr std::string_view kDeleteVoxelUpdatesOperationName = "DeleteVoxelUpdates";
+
 /// voxels/ListVoxelUpdatesByDistance.graphql
 inline constexpr std::string_view kListVoxelUpdatesByDistanceDocument = R"gql(query ListVoxelUpdatesByDistance($input: ListVoxelUpdatesByDistanceInput!) {
   listVoxelUpdatesByDistance(input: $input) {
@@ -11576,6 +11670,21 @@ inline constexpr std::string_view kUpdateVoxelIsolatedDocument = R"gql(mutation 
 })gql";
 inline constexpr std::string_view kUpdateVoxelOperationName = "UpdateVoxel";
 
+/// voxels/VoxelUpdateCount.graphql
+inline constexpr std::string_view kVoxelUpdateCountDocument = R"gql(query VoxelUpdateCount($input: VoxelUpdateSelectionInput!) {
+  voxelUpdateCount(input: $input) {
+    edits
+    chunks
+  }
+})gql";
+inline constexpr std::string_view kVoxelUpdateCountIsolatedDocument = R"gql(query VoxelUpdateCount($input: VoxelUpdateSelectionInput!) {
+  voxelUpdateCount(input: $input) {
+    edits
+    chunks
+  }
+})gql";
+inline constexpr std::string_view kVoxelUpdateCountOperationName = "VoxelUpdateCount";
+
 /// voxels/VoxelUpdateHistory.graphql
 inline constexpr std::string_view kVoxelUpdateHistoryDocument = R"gql(query VoxelUpdateHistory(
   $appId: BigInt!
@@ -11728,12 +11837,14 @@ inline constexpr std::string_view kVoxelUpdateHistoryConnectionIsolatedDocument 
 inline constexpr std::string_view kVoxelUpdateHistoryConnectionOperationName = "VoxelUpdateHistoryConnection";
 
 inline constexpr std::string_view documentFor(std::string_view operationName) {
+  if (operationName == "DeleteVoxelUpdates") return kDeleteVoxelUpdatesIsolatedDocument;
   if (operationName == "ListVoxelUpdatesByDistance") return kListVoxelUpdatesByDistanceIsolatedDocument;
   if (operationName == "ListVoxelUpdatesByDistanceCells") return kListVoxelUpdatesByDistanceCellsIsolatedDocument;
   if (operationName == "ListVoxelUpdatesByDistanceCellsTimed") return kListVoxelUpdatesByDistanceCellsTimedIsolatedDocument;
   if (operationName == "ListVoxels") return kListVoxelsIsolatedDocument;
   if (operationName == "RollbackVoxelUpdates") return kRollbackVoxelUpdatesIsolatedDocument;
   if (operationName == "UpdateVoxel") return kUpdateVoxelIsolatedDocument;
+  if (operationName == "VoxelUpdateCount") return kVoxelUpdateCountIsolatedDocument;
   if (operationName == "VoxelUpdateHistory") return kVoxelUpdateHistoryIsolatedDocument;
   if (operationName == "VoxelUpdateHistoryConnection") return kVoxelUpdateHistoryConnectionIsolatedDocument;
   return {};

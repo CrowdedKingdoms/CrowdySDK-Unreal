@@ -1,9 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "crowdy/core/result.hpp"
 #include "crowdy/default_origin.hpp"
@@ -85,16 +88,53 @@ struct ClientConfig {
   ///
   /// Must not throw: returning an empty result leaves the client where it is,
   /// on its normal retry.
+  ///
+  /// Its answer is held to the rule every move is held to
+  /// (graphql::whyNotFollow, 0.96.0): the estate the client is on, an IP
+  /// address only to itself, and never from https or wss to http or ws. It
+  /// was held to the estate before 0.96.0. An answer the rule refuses leaves
+  /// the client where it is.
   graphql::RediscoverFn rediscover;
   /// Consecutive failures before re-discovery runs. A single blip is what
   /// reconnect backoff is for; moving on the first one would relocate clients
-  /// on any transient loss.
+  /// on any transient loss. It counts two things apart: failed reconnects of the
+  /// subscription socket, and (0.96.0) requests in a row that did not reach the
+  /// API endpoint (GraphQLClient::setUnreachableHandler says what counts). Zero
+  /// or below switches both off.
   int rediscoverAfterFailures =
       graphql::RediscoverCoordinator::kDefaultAfterFailures;
+  /// Whether the client uses the address a token refresh answers (default true; 0.96.0,
+  /// CrowdyJS's `followRefreshAddress`). From Application API v2.95.1 a refresh is answered
+  /// with the address of the instance that answered it while that instance stays in
+  /// service, so the address changes only when the instance is leaving or the client
+  /// called through the shared origin. Set false to stay on the endpoint you configured:
+  /// the refresh then installs its token and moves nothing. A call of your own to
+  /// CrowdyClient::followRefreshAddress still follows.
+  bool followRefreshAddress = true;
+  /// The app this client plays, as a decimal string (AppTokenResponse::appId); empty when it
+  /// plays none (an identity client). 0.96.0, cks-minecraft-mod MC-42.
+  ///
+  /// Re-discovery asks the shared origin where THIS app is served, so it needs the app. A
+  /// client with a realtime connection reads it from the connection. A client that only
+  /// makes requests has no connection, and until 0.96.0 it had no app either: it could not
+  /// re-discover at all. Set this on such a client (a game server's per-player client built
+  /// from an app token). gameClientConfig() and startGameSession() set it from the token.
+  /// activeAppId() answers the live connection's app while there is one, and this otherwise.
+  std::string appId;
   /// GraphQL path appended to httpUrl, or an explicitly complete custom
   /// endpoint URL. Base URLs already ending in /graphql are not duplicated.
   std::string graphqlEndpoint = "/graphql";
   long timeoutMs = 60000;
+  /// How long a request waits for a connection, in milliseconds, apart from timeoutMs,
+  /// which is for the whole request (0.96.0, cks-minecraft-mod MC-42; 5 seconds by default).
+  /// An address where nothing answers is told from a request that is slow: the call fails
+  /// as a timeout after this long, counts as a request that got no answer, and the request
+  /// path's re-discovery starts that much sooner. Never longer than timeoutMs (the shorter
+  /// of the two is used). 0 sets none, as before 0.96.0. It is for requests only: the
+  /// subscription socket has SubscriptionOptions::connectTimeoutMs and a realtime
+  /// connection GameSessionOptions::connectTimeoutMs. A transport you inject is handed it
+  /// in HttpRequest::connectTimeoutMs.
+  long connectTimeoutMs = graphql::kDefaultConnectTimeoutMs;
   /// The largest GraphQL response accepted, counted decompressed (0.85.0, 128 MiB by
   /// default); a larger one fails as a protocol error (Errc::ResponseTooLarge).
   std::size_t maxResponseBytes = graphql::kDefaultMaxResponseBytes;
@@ -177,6 +217,25 @@ struct GameplayTokenRefreshResult {
 
 using GameplayTokenRefreshCallback =
     std::function<void(GameplayTokenRefreshResult)>;
+
+/// What a re-discovery did (0.96.0): CrowdyClient::rediscoverEndpoint(appId, unreachable).
+struct RediscoverResult {
+  /// The client moved: its requests, its subscription socket and its next realtime-server
+  /// assignment go to `endpoint`.
+  bool moved = false;
+  /// The GraphQL endpoint in use when the call returned, moved or not.
+  std::string endpoint;
+  /// `endpoint` is on the shared origin (ClientConfig::discoveryUrl), not on an instance's own
+  /// address. True after a fall back to it, and for a client that was there all along.
+  bool onSharedOrigin = false;
+  /// The call asked and there was nowhere else to go: re-discovery is not configured, the
+  /// shared origin gave no answer (or the client knows no app to ask about), or the answer
+  /// named only addresses the client could not reach and the shared origin was no way out
+  /// (not configured, outside the estate, unreachable itself, or where the client already
+  /// is). False with `moved` false means another caller's re-discovery was in flight: read
+  /// graphqlClient().endpoint() once it is done.
+  bool nowhereElse = false;
+};
 
 /// The Crowded Kingdoms client. Domain accessors mirror CrowdyJS sub-clients;
 /// replication() is the native-UDP replacement for CrowdyJS's client.udp /
@@ -340,10 +399,13 @@ class CrowdyClient {
   /// subscriptions, and a fresh UDP assignment. Wired to WRONG_DATACENTER
   /// automatically; call it directly only when you have your own reason to move.
   ///
-  /// Refuses a target outside this client's estate, and returns whether the
-  /// move happened. `wsUrl` may be empty, in which case it is derived from
-  /// httpUrl. False means nothing changed — the endpoint was already current,
-  /// empty, or off-estate.
+  /// Refuses a target the rule for a server-named address refuses
+  /// (graphql::whyNotFollow, 0.96.0: outside this client's estate, another host
+  /// when either is an IP literal, http or ws when the endpoint in use is https
+  /// or wss, userinfo), for `httpUrl` and for `wsUrl` when it is given, and logs
+  /// that once for each address. Returns whether the move happened. `wsUrl` may
+  /// be empty, in which case it is derived from httpUrl. False means nothing
+  /// changed — the endpoint was already current, empty, or refused.
   bool moveToDatacenter(const std::string& httpUrl,
                         const std::string& wsUrl = {});
 
@@ -355,6 +417,62 @@ class CrowdyClient {
   /// notice a dead endpoint at once and each applying its own answer would move
   /// a struggling client repeatedly.
   bool rediscoverEndpoint(const std::string& appId);
+
+  /// Ask where to go, having failed to reach `unreachable`, and say what happened (0.96.0,
+  /// cks-minecraft-mod MC-42). Call it when you have your own evidence that the address in
+  /// use does not answer; the request path calls it by itself after
+  /// ClientConfig::rediscoverAfterFailures requests in a row got no answer.
+  ///
+  /// `unreachable` are URLs or hosts (`https://ck-va-2.example.com/graphql`,
+  /// `ck-va-2.example.com`) the caller could not reach. They are remembered with the ones
+  /// the request path could not reach: at most 8 addresses, each for 5 minutes
+  /// (graphql::UnreachableAddresses). The address in use counts as one of them for this call.
+  ///
+  /// The shared origin's answer is followed unless it names a remembered address or the one
+  /// in use. Then the client falls back to the shared origin itself
+  /// (ClientConfig::discoveryUrl) as its endpoint: that is the address that answered the
+  /// question, where an instance's own name may be gone. Gameplay then goes through the
+  /// shared balancer until something moves the client again (a WRONG_DATACENTER answer, a
+  /// SERVER_DRAINING event, another re-discovery). The same-estate rule (estate.hpp) holds
+  /// for the fallback as for any move.
+  ///
+  /// rediscoverEndpoint(appId) keeps its contract: an answer naming the address in use is no
+  /// move. It shares the remembered addresses, so it follows no answer naming one of them.
+  /// Never throws; concurrent calls share one attempt.
+  RediscoverResult rediscoverEndpoint(const std::string& appId,
+                                      const std::vector<std::string>& unreachable);
+
+  /// Use the address a token refresh answered (0.96.0, Application API v2.95.1). Called
+  /// by the client itself after every refresh that installs its token: portal().refresh()
+  /// and refreshAsync(), refreshGameplayToken() and its async twin, and the realtime
+  /// connection's own refresh, unless ClientConfig::followRefreshAddress is false. Call
+  /// it yourself only for an answer you obtained by a path of your own (the switch does
+  /// not stop a call you make). Returns whether the client's requests moved.
+  ///
+  /// An Application API instance answers a refresh with its own address while it stays
+  /// in service, and with another instance's when it is about to be removed. So the
+  /// answer differs from the address in use in two cases: the instance is leaving, or
+  /// the client called through the shared origin. When `token.applicationApiUrl` (or the
+  /// deprecated gameApiUrl, when the new name is empty) names another address than the
+  /// one in use:
+  ///
+  /// - Requests go to it from the next one on (graphqlClient().endpoint()).
+  /// - A subscription socket that is live stays where it is. The instance it is on tells
+  ///   it when it is draining, and watchRealtimeControl() moves it then. Whatever opens
+  ///   next (a first subscribe, a reconnect after the socket fails) dials
+  ///   `token.applicationApiWsUrl`, or the address derived from applicationApiUrl.
+  /// - The realtime connection is not reassigned, and a hub connection is not touched:
+  ///   neither is on the API instance's address.
+  /// - The HTTP transport's kept connections to the address left are not closed. They
+  ///   age out in the transport, which another client may share.
+  ///
+  /// Nothing changes when the answer names no address or the one in use, when it names
+  /// an address this client could not reach in the last minutes, or when the rule for a
+  /// server-named address refuses the API address or the WebSocket one
+  /// (graphql::whyNotFollow: another estate, another host when either is an IP literal,
+  /// http or ws when the endpoint in use is https or wss). The last two are logged once
+  /// for each address.
+  bool followRefreshAddress(const domains::AppTokenResponse& token);
 
   /// Watch the realtime control stream and act on it: SERVER_DRAINING
   /// re-discovers immediately and keeps the connection, terminal codes are
@@ -370,8 +488,10 @@ class CrowdyClient {
   /// discoveryUrl was set so the client could build one).
   bool canRediscover() const { return rediscover_->hasCallback(); }
 
-  /// The app id of the live replication connection, or empty. Derived rather
-  /// than stored so it cannot disagree with what is actually being played.
+  /// The app this client plays: the live replication connection's app id, derived rather
+  /// than stored so it cannot disagree with what is actually being played; with no
+  /// connection, ClientConfig::appId (0.96.0), which is how a client that only makes
+  /// requests re-discovers. Empty when neither names one.
   std::string activeAppId() const;
 
   const ClientConfig& config() const { return config_; }
@@ -389,6 +509,16 @@ class CrowdyClient {
   /// Default re-discovery: gameClientBootstrap against discoveryUrl, using the
   /// token this client already holds.
   graphql::RediscoveredEndpoint bootstrapRediscover(const std::string& appId);
+  /// What moveToDatacenter() and followRefreshAddress() share. `everything` is a move of
+  /// the whole client (a live subscription socket reconnects, the realtime connection is
+  /// reassigned); without it only the request endpoint and the socket's next address move.
+  /// Every move asks the one rule here (graphql::whyNotFollow), for both addresses.
+  bool moveEndpoints(const std::string& httpUrl, const std::string& wsUrl, bool everything);
+  /// Both rediscoverEndpoint() forms. `currentCounts` is the two-argument form's rule that
+  /// the address in use is one the caller could not reach.
+  RediscoverResult rediscoverFrom(const std::string& appId,
+                                  const std::vector<std::string>& unreachable,
+                                  bool currentCounts);
 
   ClientConfig config_;
   const core::ICrypto* crypto_ = nullptr;
@@ -399,6 +529,24 @@ class CrowdyClient {
   /// By pointer because it owns a mutex and CrowdyClient is movable.
   std::shared_ptr<graphql::RediscoverCoordinator> rediscover_ =
       std::make_shared<graphql::RediscoverCoordinator>();
+  /// Where a callback that outlives a move of this client finds it: installSelfHandlers()
+  /// keeps it pointing at the owner, and the destructor clears it.
+  std::shared_ptr<std::atomic<CrowdyClient*>> self_ =
+      std::make_shared<std::atomic<CrowdyClient*>>(nullptr);
+  /// The addresses the request path and callers could not reach lately. By pointer for the
+  /// same reason.
+  std::shared_ptr<graphql::UnreachableAddresses> unreachable_ =
+      std::make_shared<graphql::UnreachableAddresses>();
+  /// One move at a time: moveToDatacenter() writes config_ and websocketEndpoint_, and since
+  /// 0.96.0 a failing request's thread can move the client as the subscription timer and the
+  /// replication thread already could. Recursive, because a transport may answer a socket's
+  /// close from inside the move.
+  std::shared_ptr<std::recursive_mutex> moveMutex_ = std::make_shared<std::recursive_mutex>();
+  /// The "knows no app id" warning has been logged; under moveMutex_.
+  bool warnedNoAppId_ = false;
+  /// The last server-named address this client refused to move to, and why, so the refusal
+  /// is logged once for it; under moveMutex_.
+  std::string refusedAddress_;
   std::shared_ptr<graphql::IAsyncHttpTransport>
       fallbackAsyncTransport_;
   std::string websocketEndpoint_;

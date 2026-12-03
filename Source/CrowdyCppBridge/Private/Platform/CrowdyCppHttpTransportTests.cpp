@@ -13,6 +13,13 @@
 #include "Misc/OutputDeviceRedirector.h"
 #include "Platform/CrowdyCppHttpTransport.h"
 
+#if WITH_EDITOR
+#include "Containers/Ticker.h"
+#include "HttpServerModule.h"
+#include "HttpServerResponse.h"
+#include "IHttpRouter.h"
+#endif
+
 namespace
 {
 	constexpr EAutomationTestFlags CrowdyCppHttpTransportTestFlags =
@@ -222,5 +229,111 @@ bool FCrowdyCppFailedRequestStaysOutOfTheLogTest::RunTest(const FString& Paramet
 	TestEqual(TEXT("and LogHttp is back afterwards"), LogHttp.GetVerbosity(), ELogVerbosity::Display);
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyCppRedirectRefusedTest,
+	"CrowdySDK.CrowdyCppBridge.RedirectedAnswerRefused", CrowdyCppHttpTransportTestFlags)
+bool FCrowdyCppRedirectRefusedTest::RunTest(const FString& Parameters)
+{
+	const FString Asked = TEXT("https://api.example.com/graphql");
+	TestFalse(TEXT("CONTROL: the URL asked is not a redirect"), CrowdyCppTransport::WasRedirected(Asked, Asked));
+	TestFalse(TEXT("nor is curl's own spelling of it"), CrowdyCppTransport::WasRedirected(Asked, TEXT("https://API.example.com/graphql/")));
+	TestFalse(TEXT("nor an answer with no URL"), CrowdyCppTransport::WasRedirected(Asked, FString()));
+	TestTrue(TEXT("another host is"), CrowdyCppTransport::WasRedirected(Asked, TEXT("https://elsewhere.example.net/graphql")));
+	TestTrue(TEXT("and so is plain http"), CrowdyCppTransport::WasRedirected(Asked, TEXT("http://api.example.com/graphql")));
+	return true;
+}
+
+#if WITH_EDITOR
+namespace
+{
+	constexpr uint32 CrowdyCppRedirectPort = 18765;
+
+	TOptional<crowdy::graphql::HttpOutcome> SendThroughTransport(const FString& Path)
+	{
+		crowdy::graphql::HttpRequest Request = CrowdyCppTestRequest();
+		Request.url = TCHAR_TO_UTF8(*FString::Printf(TEXT("http://127.0.0.1:%u%s"), CrowdyCppRedirectPort, *Path));
+		Request.timeoutMs = 10000;
+		const TSharedRef<TOptional<crowdy::graphql::HttpOutcome>> Result = MakeShared<TOptional<crowdy::graphql::HttpOutcome>>();
+		CrowdyCppTransport::MakeFHttpTransport()->sendAsync(Request,
+			[Result](crowdy::graphql::HttpOutcome Outcome) { *Result = MoveTemp(Outcome); });
+		const double Deadline = FPlatformTime::Seconds() + 15.0;
+		while (!Result->IsSet() && FPlatformTime::Seconds() < Deadline)
+		{
+			FHttpModule::Get().GetHttpManager().Tick(0.016f);
+			FTSTicker::GetCoreTicker().Tick(0.016f);
+			FPlatformProcess::Sleep(0.016f);
+		}
+		return *Result;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyCppRedirectFromServerTest,
+	"CrowdySDK.CrowdyCppBridge.RedirectFromServerRefused", CrowdyCppHttpTransportTestFlags)
+bool FCrowdyCppRedirectFromServerTest::RunTest(const FString& Parameters)
+{
+	// Another process can hold the port (an open editor that ran this test); that is a skip, not a failure.
+	AddExpectedMessagePlain(TEXT("HttpListener unable to bind"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, -1);
+	AddExpectedMessagePlain(TEXT("is not listening/bound"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, -1);
+	AddExpectedMessagePlain(TEXT("failed to start listening on port"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, -1);
+	const TSharedPtr<IHttpRouter> Router = FHttpServerModule::Get().GetHttpRouter(CrowdyCppRedirectPort, true);
+	if (!Router.IsValid())
+	{
+		AddWarning(FString::Printf(TEXT("Port %u is taken, so the local server could not start."), CrowdyCppRedirectPort));
+		return true;
+	}
+	const FString Moved = FString::Printf(TEXT("http://127.0.0.1:%u/moved"), CrowdyCppRedirectPort);
+	auto Answer = [](const EHttpServerResponseCodes Code, const FString& Location)
+	{
+		return FHttpRequestHandler::CreateLambda([Code, Location](const FHttpServerRequest&, const FHttpResultCallback& OnComplete)
+		{
+			TUniquePtr<FHttpServerResponse> Response = FHttpServerResponse::Create(TEXT("{}"), TEXT("application/json"));
+			Response->Code = Code;
+			if (!Location.IsEmpty())
+			{
+				Response->Headers.Add(TEXT("Location"), { Location });
+			}
+			OnComplete(MoveTemp(Response));
+			return true;
+		});
+	};
+	const EHttpServerRequestVerbs Any = EHttpServerRequestVerbs::VERB_GET | EHttpServerRequestVerbs::VERB_POST;
+	const FHttpRouteHandle Routes[] = {
+		Router->BindRoute(FHttpPath(TEXT("/plain")), Any, Answer(EHttpServerResponseCodes::Ok, FString())),
+		Router->BindRoute(FHttpPath(TEXT("/moved")), Any, Answer(EHttpServerResponseCodes::Ok, FString())),
+		Router->BindRoute(FHttpPath(TEXT("/found")), Any, Answer(EHttpServerResponseCodes::Redirect, Moved)),
+		Router->BindRoute(FHttpPath(TEXT("/kept")), Any, Answer(EHttpServerResponseCodes::RedirectKeepVerb, Moved)),
+	};
+	FHttpServerModule::Get().StartAllListeners();
+	// The first router can be one that never bound; asked again with listeners on, an unbound port answers null.
+	if (!FHttpServerModule::Get().GetHttpRouter(CrowdyCppRedirectPort, true).IsValid())
+	{
+		for (const FHttpRouteHandle& Route : Routes)
+		{
+			Router->UnbindRoute(Route);
+		}
+		AddWarning(FString::Printf(TEXT("Port %u is taken, so the local server could not start."), CrowdyCppRedirectPort));
+		return true;
+	}
+
+	AddExpectedMessagePlain(TEXT("was redirected to"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 0);
+	AddExpectedMessagePlain(TEXT("HTTP request to http://127.0.0.1"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 0);
+	// curl follows a 302 as a GET but keeps the POST's Content-Length, which the local server rejects.
+	AddExpectedMessagePlain(TEXT("invalid_content_length_header"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, -1);
+	const TOptional<crowdy::graphql::HttpOutcome> Plain = SendThroughTransport(TEXT("/plain"));
+	const TOptional<crowdy::graphql::HttpOutcome> Found = SendThroughTransport(TEXT("/found"));
+	const TOptional<crowdy::graphql::HttpOutcome> Kept = SendThroughTransport(TEXT("/kept"));
+	for (const FHttpRouteHandle& Route : Routes)
+	{
+		Router->UnbindRoute(Route);
+	}
+
+	TestTrue(TEXT("CONTROL: the local server answers a plain request"), Plain.IsSet() && Plain->status.code == crowdy::Errc::Ok);
+	TestTrue(TEXT("an answer reached through a 302 is refused as a redirect"),
+		Found.IsSet() && Found->status.code != crowdy::Errc::Ok && Found->errorMessage == "refused an answer from a redirect");
+	// curl cannot replay a POST body on a 307, so the request fails before any answer reaches the transport.
+	TestTrue(TEXT("a POST sent a 307 gets no answer"), Kept.IsSet() && Kept->status.code != crowdy::Errc::Ok);
+	return true;
+}
+#endif
 
 #endif

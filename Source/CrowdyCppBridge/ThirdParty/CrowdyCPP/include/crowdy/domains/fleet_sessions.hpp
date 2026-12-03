@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "crowdy/core/clock.hpp"
 #include "crowdy/domains/domain_base.hpp"
@@ -13,22 +14,33 @@
 #include "crowdy/replication/fleet_session.hpp"
 
 /// client.admin().fleetSessions(): the Application API's part of a fleet session
-/// (Application API v2.89.0), for an organization's own game servers.
+/// (Application API v2.89.0; list() and an admin's close() need v2.95.0), for an
+/// organization's own game servers.
 ///
 /// A fleet session is one realtime session a game server opens for itself, in which it
-/// carries the players who are on it (crowdy/replication/fleet_session.hpp). These three
-/// calls open it, keep it and end it. Each takes the organization's ORG TOKEN (`cko_...`,
-/// scope `fleet:session`) as the client's bearer, from the server and never from a browser
-/// or a player's device: build a client for the server and give it the org token with
-/// CrowdyClient::setToken. Leave that client's ClientConfig::tokenStore unset, so the org
-/// token is kept only where the server keeps its secrets. The fleet token an answer carries
-/// signs the realtime session; it is not a bearer for this API.
+/// carries the players who are on it (crowdy/replication/fleet_session.hpp). These calls
+/// open it, keep it, end it and list the open ones. A game server calls them with the
+/// organization's ORG TOKEN (`cko_...`, scope `fleet:session`) as the client's bearer, from
+/// the server and never from a browser or a player's device: build a client for the server
+/// and give it the org token with CrowdyClient::setToken. Leave that client's
+/// ClientConfig::tokenStore unset, so the org token is kept only where the server keeps its
+/// secrets. The fleet token an answer carries signs the realtime session; it is not a
+/// bearer for this API. open() and refresh() take an org token and nothing else.
 ///
-/// **The org token that opened a session is the one that keeps and ends it.** Another org
-/// token of the same organization gets NOT_FOUND from refresh() and `false` from close().
-/// Revoking an org token ends every session it opened and closes the hub connections it
-/// opened. A session that is neither refreshed nor closed ends at its `expiresAt`, 24 hours
-/// after it was opened or last refreshed.
+/// **The org token that opened a session is the one that keeps it, and the one a game
+/// server ends it with.** Another org token of the same organization gets NOT_FOUND from
+/// refresh() and `false` from close(). Revoking an org token ends every session it opened
+/// and closes the hub connections it opened. A session that is neither refreshed nor closed
+/// ends at its `expiresAt`, 24 hours after it was opened or last refreshed.
+///
+/// **An admin of the organization lists its sessions and ends any of them** (0.96.0,
+/// Application API v2.95.0). list() and close() also take the session of an organization
+/// admin who holds `manage_players`: with that as the client's bearer, close() ends any
+/// session of the organization in the app, whichever org token opened it. A game server
+/// that is killed leaves its session open, and it counts toward the organization's sessions
+/// until it expires. list() shows it, and an admin's close() ends it.
+/// admin().managedPlayers().settings() reports how many sessions are open
+/// (`fleetSessionsOpen`) beside how many the organization may hold (`maxFleetSessions`).
 ///
 /// Refusals (GraphQL `extensions.code`, readers in crowdy/graphql/errors.hpp): the throwing
 /// calls raise graphql::CrowdyGraphQLError with them and the async calls deliver them in the
@@ -38,17 +50,19 @@
 /// |---|---|---|
 /// | `ORG_TOKEN_REQUIRED` | the bearer is not an org token | `orgTokenRequiredOf` |
 /// | `ORG_TOKEN_NOT_ALLOWED` | the request came from a browser (it carried an `Origin` header) | `errorWithCode` |
-/// | `FLEET_SESSION_LIMIT` | open: the organization holds as many sessions as it may (512 unless an operator set another) | `fleetSessionLimitOf` |
+/// | `FLEET_SESSION_LIMIT` | open: the organization holds as many sessions as it may (settings() reports `maxFleetSessions` and `fleetSessionsOpen`) | `fleetSessionLimitOf` |
 /// | `NOT_FOUND` | refresh: the session expired, was closed, or was opened with another org token | `fleetSessionNotFoundOf` |
 /// | `PLATFORM_BUSY` | the platform is shedding load; wait `retryAfterMs` and call again | `platformBusyOf` |
 /// | `ORG_LEGAL_ACCEPTANCE_REQUIRED` | an admin has not accepted the current Org-Managed Players Addendum | `orgLegalAcceptanceRequiredOf` |
-/// | `FORBIDDEN` | fleet sessions are not switched on for the organization, or the org token lacks the `fleet:session` scope | `errorWithCode` |
-/// | `SCOPE_MISSING` | the app is not in the org token's app list | `errorWithCode` |
+/// | `FORBIDDEN` | fleet sessions are not switched on for the organization, or the org token lacks the `fleet:session` scope; list and close with an admin's session: the user does not hold `manage_players` in the organization | `errorWithCode` |
+/// | `SCOPE_MISSING` | the app is not in the org token's app list; list: the org token belongs to another organization | `errorWithCode` |
 /// | `FEATURE_DISABLED` | the tier does not serve org-managed players | `errorWithCode` |
 ///
-/// The three documents are generated from operations/fleetSessions/FleetSessions.graphql
-/// (crowdy/generated/operations.hpp, namespace gen::fleetSessions) since 0.94.1; the
-/// constants below are those, under the names 0.94.0 gave them.
+/// The four documents are generated from operations/fleetSessions/FleetSessions.graphql
+/// (crowdy/generated/operations.hpp, namespace gen::fleetSessions): three since 0.94.1,
+/// and kFleetSessionsDocument since 0.96.1 (0.96.0 wrote it out here while the published
+/// schema did not carry `fleetSessions`). The constants below are those, under the names
+/// 0.94.0 and 0.96.0 gave them.
 namespace crowdy::domains {
 
 class FleetSessionsAPI : public DomainBase {
@@ -57,6 +71,8 @@ class FleetSessionsAPI : public DomainBase {
 
   using Callback = std::function<void(graphql::GraphQLOutcome, FleetSessionResponse)>;
   using CloseCallback = std::function<void(graphql::GraphQLOutcome, bool closed)>;
+  using ListCallback =
+      std::function<void(graphql::GraphQLOutcome, std::vector<FleetSessionListing>)>;
 
   static constexpr std::string_view kOpenFleetSessionDocument =
       gen::fleetSessions::kOpenFleetSessionIsolatedDocument;
@@ -64,6 +80,8 @@ class FleetSessionsAPI : public DomainBase {
       gen::fleetSessions::kRefreshFleetSessionIsolatedDocument;
   static constexpr std::string_view kCloseFleetSessionDocument =
       gen::fleetSessions::kCloseFleetSessionIsolatedDocument;
+  static constexpr std::string_view kFleetSessionsDocument =
+      gen::fleetSessions::kFleetSessionsIsolatedDocument;
 
   /// Open a fleet session in one of the organization's apps (`openFleetSession`), when the
   /// game server starts. The answer is the session's token and gameTokenId, when it expires
@@ -155,10 +173,16 @@ class FleetSessionsAPI : public DomainBase {
                     parsed(std::move(cb)));
   }
 
-  /// End a fleet session now (`closeFleetSession`), when its game server stops: the realtime
-  /// servers release the players it carries, and it no longer counts toward the
-  /// organization's sessions. True when a session was ended; false when there was none by
-  /// that id for this org token (already closed, or opened with another org token).
+  /// End a fleet session now (`closeFleetSession`): the realtime servers release the players
+  /// it carries, and it no longer counts toward the organization's sessions. True when a
+  /// session was ended; false when there was none by that id. Two callers:
+  ///
+  /// - A game server, when it stops, with the org token that opened the session. It ends its
+  ///   own session; for a session another org token opened the answer is false.
+  /// - An admin of the organization (Application API v2.95.0), with a session that holds
+  ///   `manage_players` as the client's bearer. It ends any session of the organization in
+  ///   that app, whichever org token opened it: find the session a killed server left open
+  ///   with list().
   bool close(std::string_view appId, std::string_view gameTokenId) const {
     return execUnwrap(kCloseFleetSessionDocument, sessionVars(appId, gameTokenId)).asBool();
   }
@@ -179,11 +203,50 @@ class FleetSessionsAPI : public DomainBase {
                std::move(cb));
   }
 
+  /// The organization's open fleet sessions (`fleetSessions`; 0.96.0, Application API
+  /// v2.95.0), oldest first within an app: each with its gameTokenId, its app, the id of the
+  /// org token that opened it, maxPlayers, and when it was opened, last refreshed and when
+  /// it expires. No answer carries a session's token. `appId` empty lists every app of the
+  /// organization.
+  ///
+  /// Use it to find the sessions that stopped servers left open: a session whose
+  /// refreshedAt is older than your servers' refresh interval belongs to a server that has
+  /// gone, and close() ends it. The list does not say whether a server is connected to a
+  /// session right now.
+  ///
+  /// Two callers: an org token with scope `fleet:session`, for its own organization (its app
+  /// list, if it has one, limits what it sees), or an admin of the organization with a
+  /// session that holds `manage_players`. Refused `SCOPE_MISSING` (the org token belongs to
+  /// another organization, or the app is not in its app list) or `FORBIDDEN`.
+  std::vector<FleetSessionListing> list(std::string_view orgId, std::string_view appId = {}) const {
+    return listingsOf(execUnwrap(kFleetSessionsDocument, listVars(orgId, appId)));
+  }
+  void listAsync(std::string_view orgId, std::string_view appId, ListCallback cb) const {
+    execUnwrapAsync(kFleetSessionsDocument, listVars(orgId, appId), {},
+                    [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+                      std::vector<FleetSessionListing> sessions;
+                      if (out.ok()) sessions = listingsOf(out.data);
+                      cb(std::move(out), std::move(sessions));
+                    });
+  }
+
  private:
   static graphql::JVal openVars(std::string_view appId) {
     graphql::JVal vars;
     vars["input"]["appId"] = appId;
     return vars;
+  }
+  static graphql::JVal listVars(std::string_view orgId, std::string_view appId) {
+    graphql::JVal vars;
+    vars["orgId"] = orgId;
+    if (!appId.empty()) vars["appId"] = appId;
+    return vars;
+  }
+  static std::vector<FleetSessionListing> listingsOf(const graphql::Json& answer) {
+    std::vector<FleetSessionListing> sessions;
+    if (!answer.isArray()) return sessions;
+    answer.forEach([&](graphql::Json entry) { sessions.push_back(FleetSessionListing::fromJson(entry)); });
+    return sessions;
   }
   static graphql::JVal sessionVars(std::string_view appId, std::string_view gameTokenId) {
     graphql::JVal vars;

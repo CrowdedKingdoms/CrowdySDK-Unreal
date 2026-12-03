@@ -63,6 +63,12 @@ public class CrowdyCppBridge : ModuleRules
 			"libOpus"
 		});
 
+		if (Target.bBuildEditor)
+		{
+			// The editor-only transport tests answer from a local server.
+			PrivateDependencyModuleNames.Add("HTTPServer");
+		}
+
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
 			// Native UDP socket (ws2_32) and OpenSSL's Windows crypto backend.

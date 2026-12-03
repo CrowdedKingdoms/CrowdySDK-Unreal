@@ -70,6 +70,9 @@ public:
 	void Forget(const FString& SpeakerKey);
 	void ForgetAll();
 
+	/** Closes a speaker's open stream so their next frame opens a new one; talking and buffered packets are kept. */
+	void Reopen(const FString& SpeakerKey);
+
 	/** While not playing, frames still drive talking but are not queued, and open streams are closed. */
 	void SetPlaying(bool bInPlaying);
 	bool IsPlaying() const { return bPlaying; }

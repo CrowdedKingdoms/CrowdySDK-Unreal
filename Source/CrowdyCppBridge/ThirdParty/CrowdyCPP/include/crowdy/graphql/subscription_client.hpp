@@ -173,8 +173,16 @@ class GraphQLSubscriptionClient {
 
   /// Move the socket to a different origin, reconnecting immediately and
   /// replaying every live subscription. False when the URL will not normalize
-  /// or is already current.
+  /// or is already current. "Already current" still moves a live socket that
+  /// setNextEndpoint() left on the address before it.
   bool setEndpoint(std::string_view endpoint);
+
+  /// Set where the next connection dials and leave a live socket where it is
+  /// (0.96.0): a first subscribe, or a reconnect after the socket fails, goes
+  /// to `endpoint`. For a move that must not interrupt a socket that works,
+  /// which is what CrowdyClient does when a token refresh answers another
+  /// address. False when the URL will not normalize or is already current.
+  bool setNextEndpoint(std::string_view endpoint);
 
   /// Call `handler` once `afterFailures` consecutive reconnects have failed, so
   /// a caller can go find a different endpoint. Zero disables it. Invoked

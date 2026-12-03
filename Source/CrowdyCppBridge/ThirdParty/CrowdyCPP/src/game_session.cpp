@@ -50,6 +50,9 @@ ClientConfig gameClientConfig(const domains::AppTokenResponse& token, ClientConf
   base.discoveryUrl = pick(token.discoveryUrl, base.discoveryUrl);
   base.wsUrl = wsOrigin.valueOrEmpty();
   base.wsEndpoint.clear();
+  // The app the token is for: what a client without a realtime connection asks the shared
+  // origin about when its endpoint stops answering (0.96.0).
+  if (!token.appId.empty()) base.appId = token.appId;
   return base;
 }
 
