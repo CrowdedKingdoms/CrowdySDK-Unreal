@@ -38,6 +38,7 @@ struct FCrowdyVoiceSettings
 	// Set by the game; unset follows each map's own voice distance.
 	TOptional<int32> DistanceChunks;
 	TSet<int64> MutedUsers;
+	TSet<int64> SpatialMutedUsers;
 	TMap<int64, float> UserVolumes;
 	TMap<int64, ECrowdyChannelVoiceMode> VoiceChannels;
 	// The user who joined VoiceChannels; channel voice is that account's, not the next one's on this game instance.
@@ -62,6 +63,10 @@ struct FCrowdyVoiceSettings
 		for (const int64 UserId : MutedUsers)
 		{
 			VoiceChat.SetUserMuted(UserId, true);
+		}
+		for (const int64 UserId : SpatialMutedUsers)
+		{
+			VoiceChat.SetUserSpatialMuted(UserId, true);
 		}
 		for (const TPair<int64, float>& Volume : UserVolumes)
 		{

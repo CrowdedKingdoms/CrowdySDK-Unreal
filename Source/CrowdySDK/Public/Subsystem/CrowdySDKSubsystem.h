@@ -304,6 +304,14 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Crowdy SDK|Voice")
 	bool IsVoiceSpeakerMuted(int64 UserId) const;
 
+	/** Stops playing a user's spatial voice (from players near you) on every map, as Set Voice Speaker Muted does; their channel voice still plays. Use it so a player you hear on a channel is not heard twice when they stand nearby. */
+	UFUNCTION(BlueprintCallable, Category = "Crowdy SDK|Voice")
+	void SetVoiceSpeakerSpatialMuted(int64 UserId, bool bMuted);
+
+	/** Whether Set Voice Speaker Spatial Muted muted this user's spatial voice. */
+	UFUNCTION(BlueprintPure, Category = "Crowdy SDK|Voice")
+	bool IsVoiceSpeakerSpatialMuted(int64 UserId) const;
+
 	/** How loud a user's voice plays on every map: 1 is as received, 0 silent, up to 4. */
 	UFUNCTION(BlueprintCallable, Category = "Crowdy SDK|Voice")
 	void SetVoiceSpeakerVolume(int64 UserId, float Volume);
