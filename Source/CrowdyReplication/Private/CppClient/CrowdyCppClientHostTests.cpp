@@ -287,6 +287,42 @@ bool FCrowdyCppRunOpWrongDomainTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyCppStoredEditsReadsOmitCompleteThroughTest,
+	"CrowdySDK.CrowdyCpp.StoredEditsReadsOmitCompleteThrough", CrowdyCppHostTestSupport::HostTestFlags)
+
+bool FCrowdyCppStoredEditsReadsOmitCompleteThroughTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyCppHostTestSupport;
+
+	const TSharedPtr<FCrowdyCppClient> Client = MakeTwoPlaneTestClient();
+	if (!TestTrue(TEXT("test client constructed"), Client.IsValid()))
+	{
+		return false;
+	}
+
+	const TCHAR* Reads[] = {
+		TEXT("ListVoxelUpdatesByDistance"),
+		TEXT("ListVoxelUpdatesByDistanceCells"),
+		TEXT("ListVoxelUpdatesByDistanceCellsTimed"),
+	};
+	for (const TCHAR* Op : Reads)
+	{
+		bool bCalled = false;
+		RunOpAndDrain(Client, ECrowdyCppApiDomain::Voxels, Op, bCalled);
+		FString Body;
+		if (!TestTrue(FString::Printf(TEXT("%s reached the transport"), Op), bCalled && Client->GetLastTestRequestBody(Body)))
+		{
+			continue;
+		}
+		TestTrue(FString::Printf(TEXT("%s sends its own query"), Op), Body.Contains(FString::Printf(TEXT("query %s("), Op)));
+		TestTrue(FString::Printf(TEXT("%s still reads the edits"), Op), Body.Contains(TEXT("listVoxelUpdatesByDistance(input: $input)")));
+		TestFalse(FString::Printf(TEXT("%s asks nothing an Application API before v2.97.0 refuses"), Op),
+			Body.Contains(TEXT("completeThrough")));
+	}
+
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyCppClosedClientTest,
 	"CrowdySDK.CrowdyCpp.ClosedClientFailsClosed", CrowdyCppHostTestSupport::HostTestFlags)
 

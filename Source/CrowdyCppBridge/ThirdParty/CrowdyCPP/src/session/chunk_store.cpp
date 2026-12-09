@@ -1505,7 +1505,9 @@ void ChunkStore::sendAsync(std::uint64_t id, AsyncCall& call) {
       const Box& box = job.boxes[call.box];
       vars["input"] = boxRegion(box.lo, box.hi, call.skip, job.since).toInput(appId_);
       if (call.edits) {
-        document = gen::voxels::kListVoxelUpdatesByDistanceCellsTimedDocument;
+        // Without `completeThrough`, which the store does not read: the document 0.98.0 sent,
+        // which every Application API takes.
+        document = domains::VoxelsAPI::kListVoxelUpdatesByDistanceCellsTimedFallbackDocument;
         request.operationName = "ListVoxelUpdatesByDistanceCellsTimed";
       } else {
         document = gen::chunks::kGetChunksByDistanceDocument;

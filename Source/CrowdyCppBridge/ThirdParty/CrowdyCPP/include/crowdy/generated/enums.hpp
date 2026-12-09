@@ -2,8 +2,8 @@
 // Regenerate with: node scripts/codegen.mjs
 // Inputs: operations/**/*.graphql and schema.gql (synced from the published
 // SDL at https://docs.crowdedkingdoms.com/schema/application-api.graphql).
-// schema.gql sha256: dff279bb041e435d1888f107f02e5ce5e6d99e722d0393a99a072981433edf81
-// operations sha256: d2aeea50b9dd7d9cd6e375ff5f8dc37423c325d6fd3779ab5a9b9bf299e77c15
+// schema.gql sha256: 53c9bf577370fc3d313926c8b4cd10eefac61cb60d5a1f7e3370a26d855f520a
+// operations sha256: f325ee990404d033b2817787e7d466fa06d8bc825c49a8e26e5f261bfb246cfd
 
 #pragma once
 
@@ -1542,6 +1542,31 @@ inline std::optional<SafetyReportStatus> safetyReportStatusFromString(std::strin
   if (s == "OPEN") return SafetyReportStatus::OPEN;
   if (s == "RESOLVED") return SafetyReportStatus::RESOLVED;
   if (s == "ESCALATED") return SafetyReportStatus::ESCALATED;
+  return std::nullopt;
+}
+
+enum class SeatState {
+  ACTIVE,
+  GRACE,
+  ENDED,
+  REVOKED,
+};
+
+inline constexpr std::string_view toString(SeatState v) {
+  switch (v) {
+    case SeatState::ACTIVE: return "ACTIVE";
+    case SeatState::GRACE: return "GRACE";
+    case SeatState::ENDED: return "ENDED";
+    case SeatState::REVOKED: return "REVOKED";
+  }
+  return "";
+}
+
+inline std::optional<SeatState> seatStateFromString(std::string_view s) {
+  if (s == "ACTIVE") return SeatState::ACTIVE;
+  if (s == "GRACE") return SeatState::GRACE;
+  if (s == "ENDED") return SeatState::ENDED;
+  if (s == "REVOKED") return SeatState::REVOKED;
   return std::nullopt;
 }
 

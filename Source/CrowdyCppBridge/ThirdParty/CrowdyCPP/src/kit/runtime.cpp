@@ -362,8 +362,11 @@ class KitRuntime::Impl : public std::enable_shared_from_this<KitRuntime::Impl> {
           return;
         }
         const bool didNotRun = reply.status == ExecStatus::Busy || reply.status == ExecStatus::RateLimited;
-        const bool unknown = reply.status == ExecStatus::DeadlineExceeded || reply.status == ExecStatus::Unavailable ||
-                             reply.status == ExecStatus::Moved;
+        // A hub whose own start failed is held back: the call did not run, and sending it
+        // again within the hold starts nothing. The caller is told at once.
+        const bool unknown = !reply.startFailed() &&
+                             (reply.status == ExecStatus::DeadlineExceeded ||
+                              reply.status == ExecStatus::Unavailable || reply.status == ExecStatus::Moved);
         if (didNotRun || (a->hasActionId && unknown)) {
           const long base = std::min(2000L, 200L << a->attempt);
           a->attempt += 1;

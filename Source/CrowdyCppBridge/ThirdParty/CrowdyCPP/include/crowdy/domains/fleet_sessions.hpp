@@ -65,6 +65,28 @@
 /// 0.94.0 and 0.96.0 gave them.
 namespace crowdy::domains {
 
+/// The most player ids one FleetSessionsAPI::playerChanges call names.
+inline constexpr std::size_t kPlayerChangesMaxUserIds = 1'000;
+
+/// Which of a player's things FleetSessionsAPI::readPlayer reads (0.98.0). The names are
+/// the ones a replication::FleetPlayerChanged notice uses, and a notice's `what` converts
+/// to this as it is: `groups` (teams and channels), `contacts` (contacts and blocks), `comm`
+/// (communication settings) and `appState`. By default: teams and channels, contacts and
+/// blocks, and app state; the communication settings only with `comm` true.
+struct FleetPlayerReadSelection {
+  bool groups = true;
+  bool contacts = true;
+  bool comm = false;
+  bool appState = true;
+
+  FleetPlayerReadSelection() = default;
+  FleetPlayerReadSelection(bool groups_, bool contacts_, bool comm_, bool appState_)
+      : groups(groups_), contacts(contacts_), comm(comm_), appState(appState_) {}
+  /// Read what a notice says changed, and nothing else.
+  FleetPlayerReadSelection(const replication::FleetPlayerChanged::What& what)  // NOLINT: implicit on purpose
+      : groups(what.groups), contacts(what.contacts), comm(what.comm), appState(what.appState) {}
+};
+
 class FleetSessionsAPI : public DomainBase {
  public:
   using DomainBase::DomainBase;
@@ -73,6 +95,8 @@ class FleetSessionsAPI : public DomainBase {
   using CloseCallback = std::function<void(graphql::GraphQLOutcome, bool closed)>;
   using ListCallback =
       std::function<void(graphql::GraphQLOutcome, std::vector<FleetSessionListing>)>;
+  using PlayerChangesCallback = std::function<void(graphql::GraphQLOutcome, PlayerChanges)>;
+  using PlayerReadCallback = std::function<void(graphql::GraphQLOutcome, FleetPlayerRead)>;
 
   static constexpr std::string_view kOpenFleetSessionDocument =
       gen::fleetSessions::kOpenFleetSessionIsolatedDocument;
@@ -230,7 +254,190 @@ class FleetSessionsAPI : public DomainBase {
                     });
   }
 
+  /// The PlayerChanges document (0.98.0). Generated from operations/fleetSessions/ since
+  /// 0.98.1, the same bytes 0.98.0 wrote out here while the published schema did not carry
+  /// Application API v2.97.0.
+  static constexpr std::string_view kPlayerChangesDocument =
+      gen::fleetSessions::kPlayerChangesDocument;
+
+  /// When the things a game server keeps about its players last changed (`playerChanges`;
+  /// 0.98.0, Application API v2.97.0): for up to kPlayerChangesMaxUserIds players of one
+  /// app, when each player's teams and channels, contacts and blocks, communication
+  /// settings and app state last changed (PlayerChange).
+  ///
+  /// CALL IT EVERY FEW SECONDS FOR THE PLAYERS THE SERVER CARRIES, WITH `since` SET TO THE
+  /// LAST ANSWER'S `asOf`. When one of a player's times differs from the one you hold, read
+  /// that thing again with the player's app token (readPlayer() sends the reads as one
+  /// request). Without `since` (empty) the answer is every named player that has a time:
+  /// that is how a server starts, and a full check to run now and then.
+  ///
+  ///  - A player who is missing from the answer is one to keep as you have them: nothing
+  ///    changed since `since`, nothing has changed for the player in this app yet, or the
+  ///    id is not a player of this app.
+  ///  - A change can be answered more than once: `asOf` is behind the read, so that a
+  ///    change being saved during one call is in the next. Compare each time with the one
+  ///    you hold, and read again only when it differs.
+  ///
+  /// With a replication::FleetSession on realtime servers v0.52.0, a `playerChanged` notice
+  /// says the same a moment after the change. A notice can be lost, so this call is the
+  /// backstop behind it, and the one way to hear of a change on an older realtime server.
+  ///
+  /// Two callers: a game server, with an org token that holds the scope `fleet:session` and
+  /// whose organization owns the app, or an admin of that organization with a session that
+  /// holds `manage_players`. `userIds` are the players' user ids as decimal strings
+  /// (FleetCarryResult::userId); a repeated id is asked about once.
+  ///
+  /// More than kPlayerChangesMaxUserIds ids is refused before any request: blocking as a
+  /// graphql::CrowdyError with code "INVALID_ARGUMENT" (an empty result in a
+  /// CROWDY_NO_EXCEPTIONS build), async as an outcome with status Errc::InvalidArgument.
+  /// The message names the count and no id. Refused by the API: `FORBIDDEN` (the org token
+  /// lacks `fleet:session`, or the user does not hold `manage_players`), `SCOPE_MISSING`
+  /// (the app is not the token's organization's, or is outside the token's app list), and
+  /// HTTP 400 from an Application API before v2.97.0, which has no such field: keep your
+  /// periodic re-read of each player there.
+  PlayerChanges playerChanges(std::string_view appId, const std::vector<std::string>& userIds,
+                              std::string_view since = {}) const {
+    if (userIds.size() > kPlayerChangesMaxUserIds) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      throw graphql::CrowdyError("INVALID_ARGUMENT", tooManyPlayers(userIds.size()));
+#else
+      return {};
+#endif
+    }
+    return PlayerChanges::fromJson(
+        execUnwrap(kPlayerChangesDocument, playerChangesVars(appId, userIds, since), "PlayerChanges"));
+  }
+  void playerChangesAsync(std::string_view appId, const std::vector<std::string>& userIds,
+                          std::string_view since, PlayerChangesCallback cb) const {
+    if (userIds.size() > kPlayerChangesMaxUserIds) {
+      deliverAsync(refusedHere(tooManyPlayers(userIds.size())),
+                   [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable { cb(std::move(out), {}); });
+      return;
+    }
+    execUnwrapAsync(kPlayerChangesDocument, playerChangesVars(appId, userIds, since), "PlayerChanges",
+                    [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+                      PlayerChanges changes;
+                      if (out.ok()) changes = PlayerChanges::fromJson(out.data);
+                      cb(std::move(out), std::move(changes));
+                    });
+  }
+
+  /// Read what a game server keeps about one player, as ONE request sent with that player's
+  /// app token (0.98.0): the player's teams and channels (`myTeams`, `myChannels`), contacts
+  /// and blocks (`myContacts`, `myBlocks`) and app state (`userAppState`), and on request
+  /// the communication settings (`myCommSettings`). They are fields of one query, so one
+  /// HTTP request carries them all. It needs no newer Application API than the single
+  /// reads.
+  ///
+  /// Use it when a player joins, when playerChanges() answers a time that differs from the
+  /// one you hold, and on a `playerChanged` notice of replication::FleetSession. Pass
+  /// `what` to read only what changed: a notice's `what` can be passed as it is.
+  ///
+  /// THE REQUEST CARRIES THE PLAYER'S TOKEN AND NOT THE CLIENT'S OWN. The client keeps its
+  /// own bearer (the org token, on a game server), and nothing is stored. `playerToken` is
+  /// the app token `mintManagedPlayerToken`, `exchangeManagedPlayerAssertion` or
+  /// `refreshAppToken` answered for this player and app. The Application API refuses any
+  /// other kind of token for these reads: `UNAUTHENTICATED` for a token that expired or was
+  /// revoked, `FORBIDDEN` for a player without access to the app.
+  ///
+  /// An empty token, or a selection of nothing, is refused before any request, as
+  /// playerChanges() refuses too many ids. The message never shows the token.
+  FleetPlayerRead readPlayer(std::string_view appId, std::string_view playerToken,
+                             const FleetPlayerReadSelection& what = {}) const {
+    if (const char* why = readRefusal(playerToken, what)) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      throw graphql::CrowdyError("INVALID_ARGUMENT", why);
+#else
+      return {};
+#endif
+    }
+    graphql::RequestOptions options;
+    options.bearer = std::string(playerToken);
+    return playerReadOf(gql_->request(gen::fleetSessions::kFleetPlayerReadIsolatedDocument,
+                                      playerReadVars(appId, what),
+                                      gen::fleetSessions::kFleetPlayerReadOperationName, options),
+                        what);
+  }
+  void readPlayerAsync(std::string_view appId, std::string_view playerToken,
+                       const FleetPlayerReadSelection& what, PlayerReadCallback cb) const {
+    if (const char* why = readRefusal(playerToken, what)) {
+      deliverAsync(refusedHere(why),
+                   [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable { cb(std::move(out), {}); });
+      return;
+    }
+    graphql::RequestOptions options;
+    options.bearer = std::string(playerToken);
+    auto scope = asyncScope_;
+    gql_->requestAsync(gen::fleetSessions::kFleetPlayerReadIsolatedDocument, playerReadVars(appId, what),
+                       gen::fleetSessions::kFleetPlayerReadOperationName, options,
+                       [scope, what, cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+                         scope->run([&] {
+                           FleetPlayerRead read;
+                           if (out.ok()) read = playerReadOf(out.data, what);
+                           cb(std::move(out), std::move(read));
+                         });
+                       });
+  }
+
  private:
+  static std::string tooManyPlayers(std::size_t count) {
+    return "playerChanges names at most " + std::to_string(kPlayerChangesMaxUserIds) +
+           " players a call, and was given " + std::to_string(count);
+  }
+  static graphql::GraphQLOutcome refusedHere(std::string why) {
+    graphql::GraphQLOutcome out;
+    out.status = Errc::InvalidArgument;
+    out.kind = graphql::GraphQLErrorKind::Protocol;
+    out.errorMessage = std::move(why);
+    return out;
+  }
+  static graphql::JVal playerChangesVars(std::string_view appId, const std::vector<std::string>& userIds,
+                                         std::string_view since) {
+    graphql::JVal vars;
+    vars["appId"] = appId;
+    std::vector<graphql::JVal> ids;
+    ids.reserve(userIds.size());
+    for (const std::string& id : userIds) ids.emplace_back(id);
+    vars["userIds"] = graphql::JVal(std::move(ids));
+    // Sent only when given: without it the answer is every named player that has a time.
+    if (!since.empty()) vars["since"] = since;
+    return vars;
+  }
+  /// Why a read is refused here, or null. What was given where a token belongs is
+  /// described and never shown: the message would otherwise be logged with it.
+  static const char* readRefusal(std::string_view playerToken, const FleetPlayerReadSelection& what) {
+    if (playerToken.empty()) return "readPlayer takes the player's app token, and was given an empty string";
+    if (!what.groups && !what.contacts && !what.comm && !what.appState)
+      return "readPlayer was asked to read nothing: set groups, contacts, comm or appState";
+    return nullptr;
+  }
+  static graphql::JVal playerReadVars(std::string_view appId, const FleetPlayerReadSelection& what) {
+    graphql::JVal vars;
+    vars["appId"] = appId;
+    vars["groups"] = graphql::JVal(what.groups);
+    vars["contacts"] = graphql::JVal(what.contacts);
+    vars["comm"] = graphql::JVal(what.comm);
+    vars["appState"] = graphql::JVal(what.appState);
+    return vars;
+  }
+  static FleetPlayerRead playerReadOf(const graphql::Json& data, const FleetPlayerReadSelection& what) {
+    FleetPlayerRead read;
+    read.groups = what.groups;
+    read.contacts = what.contacts;
+    read.comm = what.comm;
+    read.appState = what.appState;
+    if (what.groups) {
+      read.teams = data["myTeams"];
+      read.channels = data["myChannels"];
+    }
+    if (what.contacts) {
+      read.contactList = data["myContacts"];
+      read.blocks = data["myBlocks"];
+    }
+    if (what.comm) read.commSettings = data["myCommSettings"];
+    if (what.appState) read.state = data["userAppState"];
+    return read;
+  }
   static graphql::JVal openVars(std::string_view appId) {
     graphql::JVal vars;
     vars["input"]["appId"] = appId;

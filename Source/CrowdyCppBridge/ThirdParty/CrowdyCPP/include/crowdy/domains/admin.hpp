@@ -1265,11 +1265,55 @@ class UsageAPI : public detail::AdminDomain {
   void appSummaryAsync(const graphql::JVal& vars, graphql::GraphQLCallback cb) const {
     execUnwrapAsync(gen::usage::kAppUsageSummaryDocument, vars, {}, std::move(cb));
   }
+  /// The AppGraphqlOperations and OrgTokenOperations documents (0.98.0), under the names
+  /// 0.98.0 gave them. The first has the argument `to` and each row's `calls`; the second
+  /// was new. Generated from operations/usage/ since 0.98.1, the same bytes 0.98.0 wrote
+  /// out here while the published schema did not carry Application API v2.97.0.
+  static constexpr std::string_view kAppGraphqlOperationsDocument =
+      gen::usage::kAppGraphqlOperationsDocument;
+  static constexpr std::string_view kOrgTokenOperationsDocument =
+      gen::usage::kOrgTokenOperationsDocument;
+
+  /// The top GraphQL operations of an app, ranked by bytes (`appGraphqlOperations`). `vars`
+  /// are the operation's own variables, sent as they are: `orgId`, `appId`, `since`, and
+  /// optionally `limit` and, since 0.98.0, `to` (the end of the window; left out, now).
+  ///
+  /// SINCE 0.98.0 IT NEEDS APPLICATION API v2.97.0 (v2.85.0 before): each row also has
+  /// `calls`, which an earlier Application API refuses with HTTP 400. Read `calls` for the
+  /// number of calls: `totalOps` counts each call twice.
   graphql::Json appGraphqlOperations(const graphql::JVal& vars) const {
-    return execUnwrap(gen::usage::kAppGraphqlOperationsDocument, vars);
+    return execUnwrap(kAppGraphqlOperationsDocument, vars);
   }
   void appGraphqlOperationsAsync(const graphql::JVal& vars, graphql::GraphQLCallback cb) const {
-    execUnwrapAsync(gen::usage::kAppGraphqlOperationsDocument, vars, {}, std::move(cb));
+    execUnwrapAsync(kAppGraphqlOperationsDocument, vars, {}, std::move(cb));
+  }
+
+  /// What orgTokenOperations() takes beside the organization.
+  struct OrgTokenOperationsOptions {
+    /// Start of the window: an ISO 8601 time, or a duration back from now such as `15m` or
+    /// `1h`. Required.
+    std::string from;
+    /// End of the window, exclusive (ISO 8601). Empty: now.
+    std::string to;
+    /// Only the calls made with this org token, one of the organization's, revoked or not.
+    std::string orgTokenId;
+    /// Only the calls that name this app, one of the organization's.
+    std::string appId;
+    /// True for a row for each operation in each minute. The window is then at most 24
+    /// hours. Unset: one row for each operation.
+    std::optional<bool> perMinute;
+  };
+  /// What your servers called with your org tokens (`orgTokenOperations`; 0.98.0,
+  /// Application API v2.97.0): by operation, with the calls and the errors.
+  /// `{ from, to, rows: [{ operationName, minute, calls, errors }], truncated }`. It takes
+  /// a person's session with `view_usage` in the organization. An Application API before
+  /// v2.97.0 has no such field and refuses it with HTTP 400.
+  graphql::Json orgTokenOperations(std::string_view orgId, const OrgTokenOperationsOptions& options) const {
+    return execUnwrap(kOrgTokenOperationsDocument, orgTokenOperationsVars(orgId, options));
+  }
+  void orgTokenOperationsAsync(std::string_view orgId, const OrgTokenOperationsOptions& options,
+                               graphql::GraphQLCallback cb) const {
+    execUnwrapAsync(kOrgTokenOperationsDocument, orgTokenOperationsVars(orgId, options), {}, std::move(cb));
   }
   // NOTE (unified galaxy API, v13): the per-environment usage rollups
   // (environmentSummary / environmentByApp / orgByEnvironment) were retired
@@ -1358,6 +1402,19 @@ class UsageAPI : public detail::AdminDomain {
         " sufficientData daysElapsed totalProjectedBytes totalFreeAllowanceBytes"
         " apps { appId appName currentEgressBytes projectedBytes onTrackToExceed } } }",
         vars, {}, std::move(cb));
+  }
+
+ private:
+  static graphql::JVal orgTokenOperationsVars(std::string_view orgId, const OrgTokenOperationsOptions& options) {
+    // What is not set is not sent: the Application API's own defaults then apply.
+    graphql::JVal vars;
+    vars["orgId"] = orgId;
+    vars["from"] = options.from;
+    if (!options.to.empty()) vars["to"] = options.to;
+    if (!options.orgTokenId.empty()) vars["orgTokenId"] = options.orgTokenId;
+    if (!options.appId.empty()) vars["appId"] = options.appId;
+    if (options.perMinute) vars["perMinute"] = graphql::JVal(*options.perMinute);
+    return vars;
   }
 };
 

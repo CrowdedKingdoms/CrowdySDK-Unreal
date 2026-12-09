@@ -172,6 +172,13 @@ struct AppTokenResponse {
   /// The user id as an int64 (what ExecConnection::callAs and FleetCarryResult::userId
   /// carry); nullopt when it is not a decimal int64.
   std::optional<std::int64_t> userIdInt64() const { return graphql::parseBigInt(userId); }
+  /// The user id as ExecConnection::callAs and vouch take it (0.98.0): nullopt when it is
+  /// not a decimal int64, or is negative.
+  std::optional<std::uint64_t> userIdUint64() const {
+    const auto id = graphql::parseBigInt(userId);
+    if (!id || *id < 0) return std::nullopt;
+    return static_cast<std::uint64_t>(*id);
+  }
 
   static AppTokenResponse fromJson(const graphql::Json& j) {
     AppTokenResponse r;
@@ -402,6 +409,78 @@ struct FleetSessionResponse {
     if (j["server"].isObject()) r.server = ServerAssignment::fromJson(j["server"]);
     return r;
   }
+};
+
+/// One player's entry in PlayerChanges (FleetSessionsAPI::playerChanges; 0.98.0,
+/// Application API v2.97.0): when each thing a game server keeps about the player last
+/// changed in the app. A time is empty until that thing first changes.
+///
+/// | Time | What changed | Read it again with |
+/// |---|---|---|
+/// | `groupsChangedAt` | The player's teams and channels: memberships, bans, roles, and the teams and channels themselves | `myTeams`, `myChannels` |
+/// | `contactsChangedAt` | The player's contacts and blocks | `myContacts`, `myBlocks` |
+/// | `commChangedAt` | The player's communication settings | `myCommSettings` |
+/// | `appStateChangedAt` | The player's app state | `userAppState` |
+///
+/// FleetSessionsAPI::readPlayer sends those reads as one request. The times are the
+/// database's clock: compare them with each other and with `since`, never with your own.
+struct PlayerChange {
+  /// The player's user id (decimal string): FleetCarryResult::userId.
+  std::string userId;
+  /// ISO-8601, or empty when the thing has not changed for the player in this app yet.
+  std::string groupsChangedAt;
+  std::string contactsChangedAt;
+  std::string commChangedAt;
+  std::string appStateChangedAt;
+
+  static PlayerChange fromJson(const graphql::Json& j) {
+    PlayerChange r;
+    r.userId = j["userId"].asBigIntString();
+    r.groupsChangedAt = j["groupsChangedAt"].asString();
+    r.contactsChangedAt = j["contactsChangedAt"].asString();
+    r.commChangedAt = j["commChangedAt"].asString();
+    r.appStateChangedAt = j["appStateChangedAt"].asString();
+    return r;
+  }
+};
+
+/// What FleetSessionsAPI::playerChanges answers.
+struct PlayerChanges {
+  /// The time to pass as `since` in the next call (ISO-8601).
+  std::string asOf;
+  /// One entry for each player named that has a time to answer, in order of `userId`. A
+  /// player who is missing is one to keep as you have them.
+  std::vector<PlayerChange> players;
+
+  static PlayerChanges fromJson(const graphql::Json& j) {
+    PlayerChanges r;
+    r.asOf = j["asOf"].asString();
+    j["players"].forEach([&](graphql::Json entry) { r.players.push_back(PlayerChange::fromJson(entry)); });
+    return r;
+  }
+};
+
+/// What FleetSessionsAPI::readPlayer read for one player, in one request (0.98.0). A value
+/// is set only for what was asked for: `teams` and `channels` (groups), `contacts` and
+/// `blocks` (contacts), `commSettings` (comm), and `appState` (appState; a null Json when
+/// the player has none in the app).
+struct FleetPlayerRead {
+  /// What was read: the selection the call was made with.
+  bool groups = false;
+  bool contacts = false;
+  bool comm = false;
+  bool appState = false;
+  /// `myTeams` and `myChannels`: the player's teams and channels in the app, with roles and
+  /// permissions. Arrays; empty Json when `groups` was not read.
+  graphql::Json teams;
+  graphql::Json channels;
+  /// `myContacts` (accepted contacts) and `myBlocks`. Arrays; empty when not read.
+  graphql::Json contactList;
+  graphql::Json blocks;
+  /// `myCommSettings`: the player's voice and video settings in the app.
+  graphql::Json commSettings;
+  /// `userAppState`: the player's state in the app, or a null Json when there is none.
+  graphql::Json state;
 };
 
 /// One of an organization's open fleet sessions, as FleetSessionsAPI::list answers it

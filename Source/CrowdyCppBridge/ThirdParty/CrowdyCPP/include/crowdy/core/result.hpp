@@ -69,6 +69,9 @@ struct Status {
   constexpr Status(Errc c) : code(c) {}
   constexpr bool ok() const { return code == Errc::Ok; }
   constexpr explicit operator bool() const { return ok(); }
+  /// The code, under the name Result<T> has it (0.98.0): `errcName(sent.error())` reads the
+  /// same for a call that answers a Status and for one that answers a Result.
+  constexpr Errc error() const { return code; }
 };
 
 /// Minimal expected-like carrier for hot paths.

@@ -519,6 +519,17 @@ CrowdyClient::CrowdyClient(ClientConfig config) : config_(std::move(config)) {
   webSocketTransport_ = config_.webSocketTransport
                             ? config_.webSocketTransport
                             : graphql::makeCurlWebSocketTransport();
+  if (!webSocketTransport_ && graphql::curlWebSocketTransportBuilt()) {
+    // The build has the transport and the libcurl this program runs with does not: a
+    // consumer linked another libcurl. Said once and loudly, because every hub connection
+    // and subscription would otherwise fail later with nothing to say why.
+    core::defaultLogger().log(
+        core::LogLevel::Error,
+        "CrowdyCPP was built with libcurl's WebSocket transport, and the libcurl this program "
+        "runs with has no WebSocket support (it needs 8.13 or newer, with ws and wss): hub "
+        "connections and GraphQL subscriptions have no transport. Link the libcurl CrowdyCPP "
+        "was built with, or set ClientConfig::webSocketTransport.");
+  }
   subscriptions_ = std::make_shared<graphql::GraphQLSubscriptionClient>(
       graphql::GraphQLSubscriptionClientConfig{
           subscriptionEndpoint, config_.webSocket,
