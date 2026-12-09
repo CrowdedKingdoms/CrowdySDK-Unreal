@@ -39,6 +39,11 @@ public:
 		EditCondition="PlaybackMode == ECrowdyVoicePlaybackMode::Spatial"))
 	TSoftObjectPtr<USoundAttenuation> Attenuation = TSoftObjectPtr<USoundAttenuation>(FSoftObjectPath(TEXT("/CrowdySDK/Data/Voice/SA_CrowdyVoice.SA_CrowdyVoice")));
 
+	/** Spatial only: how a raised voice fades, one sent farther than the map's voice distance, such as a shout made with Set Voice Chat Distance. Give it a longer falloff than the Attenuation so the players a shout reaches can hear it. Only a listener the map's voice distance would not reach can tell a voice is raised; nearer listeners keep the Attenuation. Empty plays every voice with the Attenuation. */
+	UPROPERTY(Config, EditAnywhere, Category="Playback", meta=(DisplayName="Raised Voice Attenuation",
+		EditCondition="PlaybackMode == ECrowdyVoicePlaybackMode::Spatial"))
+	TSoftObjectPtr<USoundAttenuation> RaisedVoiceAttenuation;
+
 	/** Spatial only, where the Attenuation muffles voices behind walls: how often each heard voice checks for a wall, one trace each time. */
 	UPROPERTY(Config, EditAnywhere, Category="Playback", meta=(DisplayName="Occlusion Checks Per Second", ClampMin=1, ClampMax=30,
 		EditCondition="PlaybackMode == ECrowdyVoicePlaybackMode::Spatial"))

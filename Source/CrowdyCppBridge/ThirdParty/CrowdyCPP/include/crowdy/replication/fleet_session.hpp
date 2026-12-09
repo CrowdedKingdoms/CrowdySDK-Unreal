@@ -53,6 +53,21 @@
 ///    server answers anything else under that id UNAUTHORIZED, so this class has no way to
 ///    send it: every other send names a carried player.
 ///
+/// From realtime servers v0.52.0 (0.98.0) the session is also sent, because it asks for
+/// both by default:
+///
+///  - every refusal with the carried player its send was for, in 11 bytes where it was 3
+///    (FleetConfig::namedRefusals): FleetHandlers::sendRefused then reports every refusal
+///    of a player's send, whatever the session's send rate, so UNAUTHORIZED for a player's
+///    own pose tells a busy server which player it no longer carries;
+///  - a notice when something about a carried player changed (FleetConfig::playerNotices):
+///    FleetHandlers::playerChanged says which player and what kind of thing, and the game
+///    server reads it again with the player's token.
+///
+/// An earlier server ignores the two capability bits and nothing changes. The session reads
+/// both forms of a refusal whatever it asked for, and reads the id of a refusal only when
+/// the frame verified.
+///
 /// This class makes no Application API call. It takes the token and the server it is given,
 /// so a server with its own HTTP client uses it as it is; refreshDue() says when to call
 /// `refreshFleetSession`, and applyRefresh() takes the answer.
@@ -204,15 +219,24 @@ struct FleetSessionReleased {
 
 /// FleetHandlers::sendRefused: a verified refusal of one send for a carried player.
 ///
+/// HOW THE SESSION KNOWS THE PLAYER. From realtime servers v0.52.0 a refusal names the
+/// player it is for (`named` true; FleetConfig::namedRefusals, on by default), so every
+/// verified refusal of a player's send is reported, whatever the session's send rate. From
+/// an earlier server a refusal is three bytes and names nobody: it is reported only when
+/// the sequence number it echoes can only be one player's (`named` false), which a session
+/// sending more than about 85 messages a second can rarely say.
+///
 /// The session changes no carry on a refusal, because most reasons are not about the carry:
 ///
 ///  - TOKEN_EXPIRED (32): the send landed just before the PLAYER's token expired. Refresh
 ///    the player's token (`refreshAppToken`) and carry the player again with
 ///    PlayerToken::replaces. Without a new carry FLEET_RELEASED, reason 2, follows.
 ///  - UNAUTHORIZED (7), one of:
-///      the player is no longer carried here (released, idle, sign-in ended, carried by
-///        another session; that session's FLEET_RELEASED can be lost or arrive up to about
-///        6 seconds late, so this refusal is the sign): carry again if you mean to;
+///      the realtime server does not count the player as carried by this session (released,
+///        idle, sign-in ended, carried by another session; that session's FLEET_RELEASED
+///        can be lost or arrive up to about 6 seconds late, so this refusal is the sign):
+///        carry again if you mean to, or stop serving the player. `carried` says what this
+///        session's own table held when the refusal arrived;
 ///      the send named the player's previous token id after a refreshed token's carry took
 ///        effect: carry with PlayerToken::replaces and the session names the new id itself;
 ///      a permission is missing (access, voice, video, text, direct message, voxel write):
@@ -224,20 +248,78 @@ struct FleetSessionReleased {
 ///        nothing to do;
 ///      the player's access to the app is suspended or ended: stop serving the player.
 ///  - APP_PAUSED (33): the app is paused; nothing the player did.
+///  - INVALID_REQUEST (15), INVALID_APP_ID (18), USER_NOT_AUTHENTICATED (20): the message
+///    itself.
 ///
 /// Not refused at all, so never here: a send past the player's rate budget is dropped in
 /// silence.
 struct FleetSendRefused {
-  /// The gameTokenId the refused message named: the carried player's.
+  /// The gameTokenId the refused message named in its tail: the player's.
   std::int64_t playerGameTokenId = 0;
-  /// The player's user id when the session still holds the player; 0 otherwise.
+  /// The player's user id when the session's table holds the player and knows it; 0
+  /// otherwise.
   std::int64_t userId = 0;
   /// The sequence number the send returned.
   std::uint8_t sequence = 0;
   wire::ErrorCode code = wire::ErrorCode::UnknownError;
+  /// True when the refusal itself named the player (0.98.0, realtime servers v0.52.0). False
+  /// when the session worked the player out from the sequence number of a three-byte
+  /// refusal, as through 0.97.1.
+  bool named = false;
+  /// Whether this session counted the player as carried when the refusal arrived (0.98.0).
+  /// False for a player the session released, or was told was released, after the send
+  /// left, and for one whose carry on another realtime server still waits for its answer.
+  bool carried = false;
+  /// True when the refused message was a heartbeat (0.98.0): every message the session sent
+  /// for the player under that sequence number in the last kFleetRefusalWindowMs was one. A
+  /// heartbeat refused UNAUTHORIZED for a player the session holds is reported by
+  /// FleetHandlers::notPresent and does not come here, unless those heartbeats were for
+  /// more than one actor or place and nothing says which was refused.
+  bool heartbeat = false;
+  /// What kind of message was refused, when the session can tell (0.98.0): every message it
+  /// sent for the player under that sequence number in the last kFleetRefusalWindowMs had
+  /// this type (wire::MessageType::ActorUpdateRequest for a pose, VoxelUpdateRequest for an
+  /// edit, and so on). Empty when they differed, or when the session holds no record of the
+  /// send any more (Stats::sendRecordsDropped). Only this SDK has it.
+  std::optional<wire::MessageType> messageType;
 
   /// The player's own token expired: refresh it and carry again with PlayerToken::replaces.
   bool playerTokenExpired() const { return code == wire::ErrorCode::TokenExpired; }
+  /// UNAUTHORIZED: see the list above. For a player's own pose (actorUpdate()) it is the
+  /// sign that the realtime server no longer counts the player as carried here.
+  bool unauthorized() const { return code == wire::ErrorCode::Unauthorized; }
+  /// The refused message was a player's actor update, as far as the session can tell.
+  bool actorUpdate() const { return messageType == wire::MessageType::ActorUpdateRequest; }
+};
+
+/// FleetHandlers::playerChanged: something about a carried player changed (0.98.0, realtime
+/// servers v0.52.0). The notice says what kind of thing changed. It does not say who
+/// changed it or what the new value is: read what the flags name again from the
+/// Application API, with the player's token (domains::FleetSessionsAPI::readPlayer takes
+/// `what` as it is).
+struct FleetPlayerChanged {
+  /// What changed. Several may be set, and some come together: for a change of contacts,
+  /// blocks or communication settings the realtime servers are told that one of them
+  /// changed and not which, so `contacts` and `comm` are both set. Read what every set flag
+  /// names.
+  struct What {
+    /// The player's teams and channels: memberships and roles.
+    bool groups = false;
+    /// The player's contacts and blocks.
+    bool contacts = false;
+    /// The player's communication settings.
+    bool comm = false;
+    /// The player's app state.
+    bool appState = false;
+    /// The byte as it was sent (wire::FleetPlayerChange bits), with the bits this build does
+    /// not know.
+    std::uint8_t raw = 0;
+  };
+  /// The id this session holds the player under now.
+  std::int64_t playerGameTokenId = 0;
+  /// The player's user id when the session knows it from the carry's answer; 0 otherwise.
+  std::int64_t userId = 0;
+  What what;
 };
 
 /// One row of the carried-players table.
@@ -319,9 +401,18 @@ struct FleetHandlers {
   std::function<void(const SpatialNotification&, FleetRecipients)> singleActorMessage;
   std::function<void(const ChannelNotification&, FleetRecipients)> channelMessage;
   std::function<void(const ChannelNotification&, FleetRecipients)> channelAudio;
-  /// A refusal of one send, by its sequence number: every error frame the session is sent.
-  /// The frame carries a one-byte sequence the whole session shares and names no player;
-  /// `sendRefused` below names the player when the session can tell.
+  /// A refusal of one send: every error frame the session is sent, with its sequence
+  /// number. A three-byte frame carries a one-byte sequence the whole session shares and
+  /// names no player. From realtime servers v0.52.0 the session is sent every refusal in 11
+  /// bytes (FleetConfig::namedRefusals), and one that verified says what the refused
+  /// message was sent for: GenericError::named, with `playerGameTokenId` the carried player
+  /// or 0 for a message of the session's own (namesPlayer(), sessionsOwn()). A handler
+  /// written for 0.97.1 keeps working: it receives every refusal it received before, with
+  /// the same sequence, code and `verified`. `sendRefused` below reports a player's
+  /// refusal with what the session knows of the player.
+  ///
+  /// A REFUSAL THAT DID NOT VERIFY NEVER NAMES A PLAYER: `named` is false and the id is 0,
+  /// exactly as for a three-byte refusal with the same sequence number and code.
   ///
   /// Realtime servers v0.50.3 send a fleet session its refusals inside its signed bundles,
   /// so GenericError::verified is true for them. A lone three-byte frame has no HMAC and
@@ -330,11 +421,33 @@ struct FleetHandlers {
   /// nothing in the session: no carry ends on it, and none makes refreshDue() true. The
   /// signed word that the session itself ended is `sessionReleased`.
   std::function<void(const GenericError&)> genericError;
-  /// A VERIFIED refusal of a send for a carried player, when the sequence number it echoes
-  /// can only be that player's (FleetSendRefused). After `genericError`, which has fired for
-  /// the same frame. The session changes no carry on it: FleetSendRefused says what the
-  /// code means and what to do.
+  /// A VERIFIED refusal of a send for a carried player (FleetSendRefused). After
+  /// `genericError`, which has fired for the same frame. The session changes no carry on
+  /// it: FleetSendRefused says what the code means and what to do.
+  ///
+  ///  - From realtime servers v0.52.0 (0.98.0): called for EVERY refusal that names a
+  ///    player, for every code, whatever the session's send rate. UNAUTHORIZED for a send
+  ///    the session believed it could make is the sign that the realtime server no longer
+  ///    counts the player as carried here when FLEET_RELEASED was lost. It is also called
+  ///    for a player the table no longer holds (`carried` false, `userId` 0).
+  ///  - From an earlier server, and in the moment before the session's capabilities have
+  ///    arrived on a new assignment: called only when the sequence number a three-byte
+  ///    refusal echoes can only be one player's, as through 0.97.1.
+  ///
+  /// Not called for: a refusal that did not verify, whose id is read by nothing; a refusal
+  /// of the session's own message; a heartbeat refused UNAUTHORIZED for a player the
+  /// session holds, which `notPresent` reports once (FleetSendRefused::heartbeat has the
+  /// one exception).
   std::function<void(const FleetSendRefused&)> sendRefused;
+  /// Something about a player this session carries changed, in a frame that verified
+  /// (FleetPlayerChanged; 0.98.0, realtime servers v0.52.0, to a session that asked for it:
+  /// FleetConfig::playerNotices, on by default). The session reads nothing again by itself:
+  /// the game server decides what to read, with the player's token. At most one a second
+  /// for a player; the same change can be told twice; and a notice can be lost, so keep a
+  /// slow re-read of each player behind it. A notice for a player the session's table does
+  /// not hold is counted (Stats::playerNoticesIgnored) and not delivered. A notice is not a
+  /// release: a player who is disabled, deleted or signed out is still told by `released`.
+  std::function<void(const FleetPlayerChanged&)> playerChanged;
   /// A carried player's keepalive (sendHeartbeat(player, ...)) was refused UNAUTHORIZED, in
   /// a frame that verified: that player's actor is not present where the keepalive named
   /// (ActorNotPresent, with `playerGameTokenId`; 0.95.0, for realtime servers v0.51.0). From
@@ -347,6 +460,13 @@ struct FleetHandlers {
   /// 6 seconds. The first report needs a refusal whose sequence number can only be that
   /// keepalive's (as `sendRefused` does); once it stands, any refusal of the player's
   /// keepalive there keeps it standing.
+  ///
+  /// A refusal in its named form (0.98.0, realtime servers v0.52.0) says which player it is
+  /// for, so the first report then needs only that the player's own messages under that
+  /// sequence number in the last 3 seconds were heartbeats for one actor and place: the
+  /// session's send rate no longer matters. The report cannot say why the heartbeat was
+  /// refused: the player has no access at the place, or the realtime server no longer
+  /// counts the player as carried by this session.
   std::function<void(const ActorNotPresent&)> notPresent;
   /// That report ended: a keepalive there was accepted (no refusal for
   /// kKeepaliveAnswerWaitMs), the player's next keepalive or update named another chunk, or
@@ -416,8 +536,10 @@ inline constexpr std::size_t kFleetTableMargin = 32;
 inline constexpr std::size_t kFleetMaxPlayersCeiling = 1'024;
 
 /// How long after a send a refusal of it can still arrive: the realtime servers hold a send
-/// up to 2 seconds before they refuse it. FleetHandlers::sendRefused names a player only
-/// when no send for another player used the same sequence number in this time.
+/// up to 2 seconds before they refuse it. For a three-byte refusal
+/// FleetHandlers::sendRefused names a player only when no send for another player used the
+/// same sequence number in this time. A named refusal is matched against the sends the
+/// session made for that player under the number in this time.
 inline constexpr std::int64_t kFleetRefusalWindowMs = 3'000;
 
 /// How long a fleet session lets its realtime server say nothing that verifies before it
@@ -455,6 +577,20 @@ struct FleetConfig {
   /// carried players is in range (ClientCapability::kFleetOwnState). Off by default: a game
   /// server simulates its own players. setFleetOwnState() changes it while connected.
   bool fleetOwnState = false;
+
+  /// Ask for refusals that name their player (ClientCapability::kFleetNamedRefusal; 0.98.0,
+  /// realtime servers v0.52.0). ON BY DEFAULT. With it every refusal the session is sent is
+  /// 11 bytes and names the carried player the refused message was for, which
+  /// FleetHandlers::sendRefused reports. A server before v0.52.0 ignores the bit and sends
+  /// three bytes, and the session reads both forms whatever this is. setNamedRefusals()
+  /// changes it while connected. False sends what 0.97.1 sent.
+  bool namedRefusals = true;
+  /// Ask to be told when something about a carried player changed
+  /// (ClientCapability::kFleetPlayerNotices, FLEET_PLAYER_CHANGED; 0.98.0, realtime servers
+  /// v0.52.0). ON BY DEFAULT. A server before v0.52.0 ignores the bit and sends no notice.
+  /// Each notice is a datagram the session is sent, and is metered as every other.
+  /// setPlayerNotices() changes it while connected. False sends what 0.97.1 sent.
+  bool playerNotices = true;
 
   /// A FLEET_CARRY with no result is sent again this often, each time with a new time and
   /// proof (the server may drop a carry unanswered, and the same bytes again would be a
@@ -525,8 +661,29 @@ class FleetSession {
     /// Verified COMMAND_SESSION_RELEASED frames with a reason other than idleness: each
     /// made a refresh due (FleetHandlers::sessionReleased).
     std::uint64_t sessionReleases = 0;
-    /// Verified refusals FleetHandlers::sendRefused could name a player for.
+    /// Reports made to FleetHandlers::sendRefused: verified refusals the session could name
+    /// a player for, from the refusal itself or, for three bytes, from its sequence number.
     std::uint64_t sendRefusalsNamed = 0;
+    /// Refusals received in the 11-byte form that names what the send was for, verified or
+    /// not (0.98.0, realtime servers v0.52.0).
+    std::uint64_t namedRefusalsReceived = 0;
+    /// Of sendRefusalsNamed, those that named a player this session's table did not hold.
+    std::uint64_t sendRefusalsNotCarried = 0;
+    /// Verified named refusals of a message the session sent under its own id (id 0).
+    std::uint64_t ownSendsRefused = 0;
+    /// FLEET_PLAYER_CHANGED notices that verified.
+    std::uint64_t playerNoticesReceived = 0;
+    /// Of playerNoticesReceived, those that named a player this session's table did not
+    /// hold: not delivered.
+    std::uint64_t playerNoticesIgnored = 0;
+    /// Records of what was sent under a sequence number that were dropped while a refusal
+    /// of them could still arrive, because the number held as many as it may. The session
+    /// keeps a record of each send for kFleetRefusalWindowMs, to match a named refusal to
+    /// it, and never more for one sequence number than a session whose players all send at
+    /// the platform's message budget can reach. Anything but 0 means sends past that
+    /// budget. A refusal of a send whose record was dropped still names its player; it is
+    /// then not known to be a heartbeat's, and FleetSendRefused::messageType is empty.
+    std::uint64_t sendRecordsDropped = 0;
     /// Carries for a new player that ended FleetCarryStatus::TableFull: the table held
     /// tableLimit() rows, and nothing was sent.
     std::uint64_t carriesRefusedTableFull = 0;
@@ -618,6 +775,18 @@ class FleetSession {
   /// the starting value is FleetConfig::fleetOwnState. Any thread.
   void setFleetOwnState(bool on);
   bool fleetOwnState() const noexcept;
+  /// Start or stop asking for refusals that name their player
+  /// (ClientCapability::kFleetNamedRefusal; 0.98.0, realtime servers v0.52.0). Advertised at
+  /// once when connected and it changed; the starting value is FleetConfig::namedRefusals.
+  /// The session reads both forms of a refusal either way. Any thread.
+  void setNamedRefusals(bool on);
+  bool namedRefusals() const noexcept;
+  /// Start or stop asking to be told when something about a carried player changed
+  /// (ClientCapability::kFleetPlayerNotices; 0.98.0, realtime servers v0.52.0). Advertised
+  /// at once when connected and it changed; the starting value is
+  /// FleetConfig::playerNotices. Any thread.
+  void setPlayerNotices(bool on);
+  bool playerNotices() const noexcept;
   /// Connection::setOwnMediaEcho for this session; the starting value is
   /// FleetConfig::transport.ownMediaEcho.
   void setOwnMediaEcho(bool on) { connection_->setOwnMediaEcho(on); }
@@ -688,6 +857,10 @@ class FleetSession {
   /// It has no answer and is safe to repeat; one that is lost leaves the carry until the
   /// player idles out or is carried elsewhere. NotConnected, with the player out of the
   /// table and nothing sent, while the session is not connected.
+  ///
+  /// The id is sent as it is given. A release that names no player (an id of 0) is one the
+  /// realtime server refuses INVALID_REQUEST as the session's own message
+  /// (GenericError::sessionsOwn()); pass the gameTokenId the player was carried under.
   Status release(std::int64_t playerGameTokenId);
 
   /// True when the server confirmed a carry of this gameTokenId and nothing ended it.
@@ -872,11 +1045,22 @@ class FleetSession {
   void onDelivery(const wire::FleetDeliveryView& delivery);
   /// A verified COMMAND_SESSION_RELEASED that is not the idle one. Network thread.
   void onSessionReleased(std::uint8_t reason);
-  /// A message left under `sequence` for the carried player `player` (0: the session's own).
-  void onSent(std::uint8_t sequence, std::int64_t player);
-  /// The carried player a verified refusal's sequence number can only be, or 0.
-  std::int64_t refusedPlayer(std::uint8_t sequence);
+  /// A message of `type` left under `sequence` for the carried player `player` (0: the
+  /// session's own); `heartbeat` is the send when it was a heartbeat.
+  void onSent(std::uint8_t sequence, std::int64_t player, wire::MessageType type,
+              const SpatialSend* heartbeat);
+  /// The carried player a verified three-byte refusal's sequence number can only be, or 0,
+  /// and the type of that message.
+  std::int64_t refusedPlayer(std::uint8_t sequence, wire::MessageType* type = nullptr);
   void onGenericError(const GenericError& error);
+  /// A VERIFIED refusal in its named form: reported for its player.
+  void onNamedError(const GenericError& error);
+  void onPlayerChanged(const wire::FleetPlayerChangedView& changed);
+  /// Add or remove one capability flag, and advertise at once when it changed.
+  void setCapability(std::uint32_t bit, bool on);
+  bool capability(std::uint32_t bit) const noexcept;
+  /// The most send records one sequence number holds.
+  std::size_t sendRecordsPerSequence() const noexcept;
   /// FLEET_RELEASE for `id`, under the session's own id.
   Status sendRelease(std::int64_t id);
   void expireCarries();
@@ -925,13 +1109,55 @@ class FleetSession {
     std::int64_t player = 0;
     std::int64_t atMs = 0;
     std::int64_t otherAtMs = 0;
+    wire::MessageType type{};
   };
   std::mutex sentMutex_;
   std::array<SentAs, 256> sentBySequence_{};
+  /// What a named refusal is matched against: every message that left under a sequence
+  /// number in the last kFleetRefusalWindowMs, oldest first, with the id in its tail (0:
+  /// the session's own), and for a heartbeat the actor and the place it named. Bounded for
+  /// each number (sendRecordsPerSequence()): past that the oldest record goes and is
+  /// counted. Under sentMutex_.
+  struct SendRecord {
+    std::int64_t player = 0;
+    std::int64_t atMs = 0;
+    wire::MessageType type{};
+  };
+  struct HeartbeatRecord {
+    std::int64_t player = 0;
+    std::int64_t atMs = 0;
+    core::ActorUuid uuid{};
+    wire::ChunkCoord chunk;
+  };
+  /// A queue that gives its memory back in steps: records leave from the front.
+  template <typename T>
+  struct Recent {
+    std::vector<T> items;
+    std::size_t head = 0;
+    std::size_t size() const { return items.size() - head; }
+    const T& front() const { return items[head]; }
+    void dropFront() {
+      ++head;
+      if (head == items.size()) {
+        items.clear();
+        head = 0;
+      } else if (head >= 64 && head * 2 >= items.size()) {
+        items.erase(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(head));
+        head = 0;
+      }
+    }
+  };
+  std::array<Recent<SendRecord>, 256> sendRecords_;
+  std::array<Recent<HeartbeatRecord>, 256> heartbeatRecords_;
   std::atomic<std::uint64_t> noLiveTokenRetries_{0};
   std::atomic<std::uint64_t> replacedIdFrames_{0};
   std::atomic<std::uint64_t> sessionReleases_{0};
   std::atomic<std::uint64_t> sendRefusalsNamed_{0};
+  std::atomic<std::uint64_t> sendRefusalsNotCarried_{0};
+  std::atomic<std::uint64_t> ownSendsRefused_{0};
+  std::atomic<std::uint64_t> playerNoticesReceived_{0};
+  std::atomic<std::uint64_t> playerNoticesIgnored_{0};
+  std::atomic<std::uint64_t> sendRecordsDropped_{0};
   std::atomic<std::uint64_t> carriesRefusedTableFull_{0};
   std::atomic<int> maxPlayers_{0};
   /// Carries that ended here before anything was sent (TableFull), to be reported from the

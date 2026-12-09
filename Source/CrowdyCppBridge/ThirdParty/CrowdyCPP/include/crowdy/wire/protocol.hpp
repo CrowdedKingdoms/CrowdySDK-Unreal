@@ -92,6 +92,11 @@ enum class MessageType : std::uint8_t {
   /// player's own session would be sent, in its unsigned form]; 1 to
   /// fleet::kMaxDeliveryRecipients players.
   FleetDelivery = 53,
+  /// Server -> client, a fleet session only (realtime servers v0.52.0): something about a
+  /// carried player changed. [type][8B player gameTokenId][1B what]; `what` is a set of
+  /// FleetPlayerChange bits, never 0. Sent to a session whose capabilities carry
+  /// ClientCapability::kFleetPlayerNotices, signed as FleetReleased is.
+  FleetPlayerChanged = 61,
 
   ActorUpdateRequest = 128,
   ActorUpdateNotification = 130,
@@ -175,9 +180,35 @@ inline constexpr std::uint32_t kOwnMediaEcho = 1u << 2;
 /// carried players is in range. A request like kOwnMediaEcho, so it is not in kAll;
 /// FleetSession::setFleetOwnState adds it.
 inline constexpr std::uint32_t kFleetOwnState = 1u << 3;
+/// A fleet session only (realtime servers v0.52.0): every refusal sent to the session is the
+/// 11-byte form, [3][sequence][errorCode][8B player gameTokenId], which names the carried
+/// player the refused message was sent for (0 for a message of the session's own). A server
+/// before v0.52.0 ignores the bit and sends three bytes, and a player's own session that
+/// sets it is served as if it had not. A request, so it is not in kAll;
+/// FleetConfig::namedRefusals adds it.
+inline constexpr std::uint32_t kFleetNamedRefusal = 1u << 4;
+/// A fleet session only (realtime servers v0.52.0): the session is sent FleetPlayerChanged
+/// (61) when something about a player it carries changed. A server before v0.52.0 ignores
+/// the bit and sends no notice. A request, so it is not in kAll;
+/// FleetConfig::playerNotices adds it.
+inline constexpr std::uint32_t kFleetPlayerNotices = 1u << 5;
 /// Everything this SDK build can read.
 inline constexpr std::uint32_t kAll = kBundleSigned | kBoundControl;
 }  // namespace ClientCapability
+
+/// The bits of FleetPlayerChanged's `what` byte (realtime servers v0.52.0): what about the
+/// carried player changed. Several may be set. Bits 4 to 7 are reserved: a reader ignores
+/// the bits it does not know. CrowdyJS `FleetPlayerChange`.
+namespace FleetPlayerChange {
+/// The player's teams and channels: memberships and roles.
+inline constexpr std::uint8_t kGroups = 1u << 0;
+/// The player's contacts and blocks.
+inline constexpr std::uint8_t kContacts = 1u << 1;
+/// The player's communication settings.
+inline constexpr std::uint8_t kComm = 1u << 2;
+/// The player's app state.
+inline constexpr std::uint8_t kAppState = 1u << 3;
+}  // namespace FleetPlayerChange
 
 /// True for the long HMAC spatial layout: types 128-140, SingleActorMessage
 /// (142), the video pair and actor-left (143-145), plus the non-spatial
@@ -263,6 +294,11 @@ constexpr std::uint8_t kMaxDistance = 8;
 // ---- GenericError frame -----------------------------------------------------
 // [1B type=3][1B seq][1B errorCode]
 constexpr std::size_t kGenericErrorSize = 3;
+// A refusal that names its player (realtime servers v0.52.0, to a fleet session whose
+// capabilities carry ClientCapability::kFleetNamedRefusal):
+// [1B type=3][1B sequence][1B errorCode][8B player gameTokenId i64 LE]. The id is the game
+// token id in the tail of the refused message, or 0 when that was the session's own.
+constexpr std::size_t kNamedGenericErrorSize = kGenericErrorSize + 8;  // 11
 
 // ---- CommandReconnect frame -------------------------------------------------
 // [1B type=22][32B HMAC-SHA256 over the type byte, keyed on the game token]
@@ -311,13 +347,15 @@ constexpr std::size_t kReleasePayloadSize = 8;
 constexpr std::size_t kCarryResultSize = 1 + 8 + 8 + 1;  // 18
 // FleetReleased: [1B type=52][8B player gameTokenId][1B reason]
 constexpr std::size_t kReleasedSize = 1 + 8 + 1;  // 10
+// FleetPlayerChanged: [1B type=61][8B player gameTokenId][1B what]
+constexpr std::size_t kPlayerChangedSize = 1 + 8 + 1;  // 10
 // FleetDelivery: [1B type=53][1B count][count x 8B player gameTokenId][notification]
 constexpr std::size_t kDeliveryHeaderSize = 2;
 /// The most players one FleetDelivery lists; the server splits a longer list over frames.
 constexpr std::size_t kMaxDeliveryRecipients = 32;
 
-// How the three server frames are signed (realtime servers v0.50.3). A session reads both
-// forms whatever it advertised:
+// How the server frames are signed (realtime servers v0.50.3; FleetPlayerChanged, v0.52.0,
+// travels exactly as FleetReleased does). A session reads both forms whatever it advertised:
 //
 //  - a member of a MESSAGE_BUNDLE_SIGNED (30): the frame as above, with no HMAC of its own
 //    (the bundle's one HMAC covers it). Only to a session that advertised BundleSigned.
@@ -328,6 +366,7 @@ constexpr std::size_t kMaxDeliveryRecipients = 32;
 //    to be a bundle member (above kMaxBundledDeliverySize).
 constexpr std::size_t kCarryResultSignedSize = kCarryResultSize + kHmacTagSize;  // 50
 constexpr std::size_t kReleasedSignedSize = kReleasedSize + kHmacTagSize;        // 42
+constexpr std::size_t kPlayerChangedSignedSize = kPlayerChangedSize + kHmacTagSize;  // 42
 /// The largest FleetDelivery that travels inside a MESSAGE_BUNDLE_SIGNED.
 constexpr std::size_t kMaxBundledDeliverySize = 1197;
 /// The largest datagram a fleet session is sent: a FleetDelivery for one player, alone, with

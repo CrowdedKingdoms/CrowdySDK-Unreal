@@ -20,7 +20,8 @@
 /// (the token's gameApiUrl, gameApiWsUrl and discoveryUrl), stores the token there, and opens the
 /// native replication connection signed with it. The token then refreshes on that client as any
 /// app token does (portal().refresh(), refreshGameplayToken(), the connection's proactive
-/// refresh) until its sign-in ends.
+/// refresh) until its sign-in ends, and since 0.96.0 the client's requests go to the API address
+/// each refresh answers (CrowdyClient::followRefreshAddress).
 ///
 ///   auto token = identity.portal().signInWithMinecraft(input);
 ///   crowdy::GameSessionOptions options;
@@ -40,6 +41,7 @@ replication::TokenInfo replicationTokenOf(const domains::AppTokenResponse& token
 /// store, timeouts) with its origins replaced by the token's. httpUrl is gameApiUrl, wsUrl is
 /// gameApiWsUrl (wsEndpoint is cleared), discoveryUrl is discoveryUrl. An origin the token leaves
 /// null falls back to `fallbackOrigin` (httpUrl and discoveryUrl), then to what `base` had.
+/// appId is the token's (0.96.0), so the client can re-discover without a realtime connection.
 ClientConfig gameClientConfig(const domains::AppTokenResponse& token, ClientConfig base = {},
                               std::string_view fallbackOrigin = {});
 

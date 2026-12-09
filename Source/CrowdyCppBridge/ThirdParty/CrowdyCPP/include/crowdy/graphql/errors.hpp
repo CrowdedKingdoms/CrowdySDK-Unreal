@@ -172,6 +172,10 @@ inline constexpr std::string_view kOrgLegalAcceptanceRequiredCode =
 /// extensions.code for a field that takes an org token (`cko_...`) and was called with any
 /// other bearer, or from a browser (HTTP 403); see orgTokenRequiredOf().
 inline constexpr std::string_view kOrgTokenRequiredCode = "ORG_TOKEN_REQUIRED";
+/// extensions.code for "this call takes an app token" (HTTP 403, Application API v2.96.0):
+/// PortalAPI::playerPass() called with a session token; see appTokenRequiredOf(). CrowdyJS
+/// `APP_TOKEN_REQUIRED_CODE` (0.97.1).
+inline constexpr std::string_view kAppTokenRequiredCode = "APP_TOKEN_REQUIRED";
 /// extensions.code for openFleetSession when the organization holds as many fleet sessions
 /// as it may (HTTP 403); see fleetSessionLimitOf().
 inline constexpr std::string_view kFleetSessionLimitCode = "FLEET_SESSION_LIMIT";
@@ -371,6 +375,14 @@ inline bool orgLegalAcceptanceRequiredOf(const std::vector<GraphQLErrorDetail>& 
 /// Not fixed by retrying.
 inline bool orgTokenRequiredOf(const std::vector<GraphQLErrorDetail>& errors) {
   return errorWithCode(errors, kOrgTokenRequiredCode) != nullptr;
+}
+
+/// True when a call that takes a player's app token was refused APP_TOKEN_REQUIRED (HTTP
+/// 403, Application API v2.96.0): it was sent a session token. PortalAPI::playerPass()
+/// answers it. Call with the client that holds the player's app token. Not fixed by
+/// retrying. CrowdyJS `appTokenRequiredOf` (0.97.1).
+inline bool appTokenRequiredOf(const std::vector<GraphQLErrorDetail>& errors) {
+  return errorWithCode(errors, kAppTokenRequiredCode) != nullptr;
 }
 
 /// True when openFleetSession was refused FLEET_SESSION_LIMIT: the organization holds as many

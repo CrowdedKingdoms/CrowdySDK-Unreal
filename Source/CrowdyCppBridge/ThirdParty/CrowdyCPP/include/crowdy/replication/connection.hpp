@@ -401,8 +401,8 @@ class Connection {
   // One parsed inbound message, copied off the receive buffer for the ring.
   // Assignment copies only the used bytes, not the whole buffer.
   struct Event {
-    /// Fleet: a FLEET_CARRY_RESULT, FLEET_RELEASED or FLEET_DELIVERY, queued only for the
-    /// connection inside a FleetSession.
+    /// Fleet: a FLEET_CARRY_RESULT, FLEET_RELEASED, FLEET_DELIVERY or FLEET_PLAYER_CHANGED,
+    /// queued only for the connection inside a FleetSession.
     enum class Kind : std::uint8_t { Spatial, Channel, Error, Status, Fleet } kind = Kind::Spatial;
     ConnState statusValue = ConnState::Idle;
     /// The message was a member of a MESSAGE_BUNDLE_SIGNED whose HMAC verified.
@@ -456,11 +456,18 @@ class Connection {
     /// assignment) that verified, with any reason but the idle one. The same frame then
     /// reaches `message` from poll() as the two bytes [45][reason].
     std::function<void(std::uint8_t reason)> sessionReleased;
-    /// Any sending thread: a message left with this sequence number, for the carried player
-    /// `player` (the game token id its tail names), or 0 for one of the session's own.
-    std::function<void(std::uint8_t sequence, std::int64_t player)> sent;
-    /// Flags added to every CLIENT_CAPABILITIES (ClientCapability::kFleetOwnState).
+    /// Any sending thread: a message of `type` left with this sequence number, for the
+    /// carried player `player` (the game token id its tail names), or 0 for one of the
+    /// session's own. `heartbeat` is the send when the message was a heartbeat
+    /// (CLIENT_ACTOR_HEARTBEAT) and null otherwise; it is valid only during the call.
+    std::function<void(std::uint8_t sequence, std::int64_t player, wire::MessageType type,
+                       const SpatialSend* heartbeat)>
+        sent;
+    /// Flags added to every CLIENT_CAPABILITIES (ClientCapability::kFleetOwnState,
+    /// kFleetNamedRefusal, kFleetPlayerNotices).
     std::atomic<std::uint32_t> capabilities{0};
+    /// poll(): refusals that arrived in the 11-byte form, verified or not.
+    std::atomic<std::uint64_t> namedRefusalsReceived{0};
   };
   std::unique_ptr<FleetHooks> fleet_;
 

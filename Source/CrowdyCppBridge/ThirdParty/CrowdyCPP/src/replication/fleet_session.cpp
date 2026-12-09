@@ -49,6 +49,15 @@ FleetSessionReleaseReason sessionReleaseReasonOf(std::uint8_t wireReason) {
 /// seconds.
 constexpr std::int64_t kRetiredForMs = 60'000;
 
+/// A carried player's message budget on the platform: this many a second, with bursts to
+/// kPlayerMessageBurst. A message past it is dropped there without a refusal. What bounds
+/// the send records a session keeps (FleetSession::sendRecordsPerSequence).
+constexpr std::size_t kPlayerMessagesPerSecond = 500;
+constexpr std::size_t kPlayerMessageBurst = 1'000;
+/// Room in each sequence number's records for the session's own messages (carries,
+/// capabilities, heartbeats).
+constexpr std::size_t kOwnSendRecords = 4;
+
 /// The long-spatial frame of a message that names no place and no actor: chunk (0,0,0),
 /// distance 0, a zero UUID. CLIENT_CAPABILITIES is sent this way.
 SpatialSend controlSend(Bytes payload) {
@@ -178,9 +187,15 @@ FleetSession::FleetSession(FleetConfig config, const core::ICrypto& crypto,
   hooks->tick = [this] { onTick(); };
   hooks->advertised = [this] { onAdvertised(); };
   hooks->sessionReleased = [this](std::uint8_t reason) { onSessionReleased(reason); };
-  hooks->sent = [this](std::uint8_t sequence, std::int64_t player) { onSent(sequence, player); };
-  hooks->capabilities.store(config_.fleetOwnState ? wire::ClientCapability::kFleetOwnState : 0u,
-                            std::memory_order_release);
+  hooks->sent = [this](std::uint8_t sequence, std::int64_t player, wire::MessageType type,
+                       const SpatialSend* heartbeat) { onSent(sequence, player, type, heartbeat); };
+  // The two requests of realtime servers v0.52.0 are on unless switched off: a server
+  // before v0.52.0 ignores them.
+  hooks->capabilities.store(
+      (config_.fleetOwnState ? wire::ClientCapability::kFleetOwnState : 0u) |
+          (config_.namedRefusals ? wire::ClientCapability::kFleetNamedRefusal : 0u) |
+          (config_.playerNotices ? wire::ClientCapability::kFleetPlayerNotices : 0u),
+      std::memory_order_release);
   connection_->fleet_ = std::move(hooks);
 
   // Whatever arrives outside a FLEET_DELIVERY is for the session as a whole.
@@ -236,6 +251,13 @@ FleetSession::Stats FleetSession::stats() const {
   stats.replacedIdFrames = replacedIdFrames_.load(std::memory_order_relaxed);
   stats.sessionReleases = sessionReleases_.load(std::memory_order_relaxed);
   stats.sendRefusalsNamed = sendRefusalsNamed_.load(std::memory_order_relaxed);
+  stats.namedRefusalsReceived =
+      connection_->fleet_->namedRefusalsReceived.load(std::memory_order_relaxed);
+  stats.sendRefusalsNotCarried = sendRefusalsNotCarried_.load(std::memory_order_relaxed);
+  stats.ownSendsRefused = ownSendsRefused_.load(std::memory_order_relaxed);
+  stats.playerNoticesReceived = playerNoticesReceived_.load(std::memory_order_relaxed);
+  stats.playerNoticesIgnored = playerNoticesIgnored_.load(std::memory_order_relaxed);
+  stats.sendRecordsDropped = sendRecordsDropped_.load(std::memory_order_relaxed);
   stats.carriesRefusedTableFull = carriesRefusedTableFull_.load(std::memory_order_relaxed);
   return stats;
 }
@@ -375,8 +397,7 @@ bool FleetSession::refreshDue() const {
   return clock_.epochMillis() >= since + (expiresAt - since) / 2;
 }
 
-void FleetSession::setFleetOwnState(bool on) {
-  constexpr std::uint32_t bit = wire::ClientCapability::kFleetOwnState;
+void FleetSession::setCapability(std::uint32_t bit, bool on) {
   auto& capabilities = connection_->fleet_->capabilities;
   const std::uint32_t before = on ? capabilities.fetch_or(bit, std::memory_order_acq_rel)
                                   : capabilities.fetch_and(~bit, std::memory_order_acq_rel);
@@ -384,9 +405,32 @@ void FleetSession::setFleetOwnState(bool on) {
   if (state() == ConnState::Connected) (void)connection_->sendCapabilities();
 }
 
+bool FleetSession::capability(std::uint32_t bit) const noexcept {
+  return (connection_->fleet_->capabilities.load(std::memory_order_acquire) & bit) != 0;
+}
+
+void FleetSession::setFleetOwnState(bool on) {
+  setCapability(wire::ClientCapability::kFleetOwnState, on);
+}
+
 bool FleetSession::fleetOwnState() const noexcept {
-  return (connection_->fleet_->capabilities.load(std::memory_order_acquire) &
-          wire::ClientCapability::kFleetOwnState) != 0;
+  return capability(wire::ClientCapability::kFleetOwnState);
+}
+
+void FleetSession::setNamedRefusals(bool on) {
+  setCapability(wire::ClientCapability::kFleetNamedRefusal, on);
+}
+
+bool FleetSession::namedRefusals() const noexcept {
+  return capability(wire::ClientCapability::kFleetNamedRefusal);
+}
+
+void FleetSession::setPlayerNotices(bool on) {
+  setCapability(wire::ClientCapability::kFleetPlayerNotices, on);
+}
+
+bool FleetSession::playerNotices() const noexcept {
+  return capability(wire::ClientCapability::kFleetPlayerNotices);
 }
 
 // ---------------------------------------------------------------------------
@@ -946,6 +990,10 @@ void FleetSession::onFleetMessage(Bytes message) {
       if (const auto delivery = wire::parseFleetDelivery(message); delivery.ok())
         onDelivery(delivery.value());
       break;
+    case MessageType::FleetPlayerChanged:
+      if (const auto changed = wire::parseFleetPlayerChanged(message); changed.ok())
+        onPlayerChanged(changed.value());
+      break;
     case MessageType::CommandSessionReleasedBound:
       // The receive path verified it and told the session at once (onSessionReleased); this
       // is the same frame's turn on the poll() thread, for the handler.
@@ -982,16 +1030,54 @@ void FleetSession::onSessionReleased(std::uint8_t reason) {
   }
 }
 
-void FleetSession::onSent(std::uint8_t sequence, std::int64_t player) {
-  const std::int64_t now = std::max<std::int64_t>(clock_.monotonicMillis(), 1);
-  std::lock_guard lock(sentMutex_);
-  SentAs& slot = sentBySequence_[sequence];
-  if (slot.player != player) slot.otherAtMs = slot.atMs;
-  slot.player = player;
-  slot.atMs = now;
+std::size_t FleetSession::sendRecordsPerSequence() const noexcept {
+  // Within the time a record is kept, a player inside the platform's budget sends at most
+  // the burst and that time's worth of the rate, and the 256 numbers are used in turn, so a
+  // session whose players all send at their budget never reaches this. Sends past the
+  // budget are dropped by the platform anyway; here their oldest records are.
+  const int named = maxPlayers_.load(std::memory_order_relaxed);
+  const std::size_t players =
+      named > 0 ? std::min(static_cast<std::size_t>(named), kFleetMaxPlayersCeiling) : kFleetMaxPlayersCeiling;
+  const std::size_t inWindow =
+      players * (kPlayerMessageBurst +
+                 kPlayerMessagesPerSecond * static_cast<std::size_t>(kFleetRefusalWindowMs) / 1'000);
+  return (inWindow + 255) / 256 + kOwnSendRecords;
 }
 
-std::int64_t FleetSession::refusedPlayer(std::uint8_t sequence) {
+void FleetSession::onSent(std::uint8_t sequence, std::int64_t player, wire::MessageType type,
+                          const SpatialSend* heartbeat) {
+  const std::int64_t now = std::max<std::int64_t>(clock_.monotonicMillis(), 1);
+  const std::size_t most = sendRecordsPerSequence();
+  std::uint64_t dropped = 0;
+  {
+    std::lock_guard lock(sentMutex_);
+    // Whatever was sent under this number before, a three-byte refusal with it now answers
+    // this message. A named refusal can still answer an earlier one, while one can arrive.
+    SentAs& slot = sentBySequence_[sequence];
+    if (slot.player != player) slot.otherAtMs = slot.atMs;
+    slot.player = player;
+    slot.atMs = now;
+    slot.type = type;
+
+    auto& sends = sendRecords_[sequence];
+    while (sends.size() > 0 && now - sends.front().atMs > kFleetRefusalWindowMs) sends.dropFront();
+    // Bounded whatever the caller's send rate: the oldest records go first, and are counted.
+    while (sends.size() >= most) {
+      sends.dropFront();
+      ++dropped;
+    }
+    sends.items.push_back(SendRecord{player, now, type});
+    if (heartbeat != nullptr) {
+      auto& beats = heartbeatRecords_[sequence];
+      while (beats.size() > 0 && now - beats.front().atMs > kFleetRefusalWindowMs) beats.dropFront();
+      while (beats.size() >= most) beats.dropFront();
+      beats.items.push_back(HeartbeatRecord{player, now, heartbeat->uuid, heartbeat->chunk});
+    }
+  }
+  if (dropped != 0) sendRecordsDropped_.fetch_add(dropped, std::memory_order_relaxed);
+}
+
+std::int64_t FleetSession::refusedPlayer(std::uint8_t sequence, wire::MessageType* type) {
   const std::int64_t now = clock_.monotonicMillis();
   std::lock_guard lock(sentMutex_);
   const SentAs& slot = sentBySequence_[sequence];
@@ -999,6 +1085,7 @@ std::int64_t FleetSession::refusedPlayer(std::uint8_t sequence) {
   // refusal can take, and nothing for anyone else left under the number in that time.
   if (slot.player == 0 || slot.atMs == 0 || now - slot.atMs > kFleetRefusalWindowMs) return 0;
   if (slot.otherAtMs != 0 && now - slot.otherAtMs <= kFleetRefusalWindowMs) return 0;
+  if (type != nullptr) *type = slot.type;
   return slot.player;
 }
 
@@ -1015,6 +1102,13 @@ std::optional<ActorNotPresent> FleetSession::notPresent(std::int64_t playerGameT
 }
 
 void FleetSession::onGenericError(const GenericError& error) {
+  // A refusal that names its player (realtime servers v0.52.0) is judged from the name.
+  // Connection sets `named` only for a frame that verified: an unverified 11-byte refusal
+  // arrives here as the three bytes it starts with.
+  if (error.named) {
+    onNamedError(error);
+    return;
+  }
   if (active_.genericError) active_.genericError(error);
   // Only a refusal the server signed names a player: an unsigned frame could carry any
   // sequence number. Neither changes a carry.
@@ -1033,19 +1127,137 @@ void FleetSession::onGenericError(const GenericError& error) {
     if (report && active_.notPresent) active_.notPresent(*report);
     return;
   }
-  const std::int64_t player = refusedPlayer(error.sequence);
+  wire::MessageType type{};
+  const std::int64_t player = refusedPlayer(error.sequence, &type);
   if (player == 0) return;
   FleetSendRefused refused;
   refused.playerGameTokenId = player;
   refused.sequence = error.sequence;
   refused.code = error.code;
+  refused.heartbeat = error.keepalive;
+  refused.messageType = type;
   {
     std::lock_guard lock(playersMutex_);
     const auto it = rowOfLocked(player);
-    if (it != players_.end()) refused.userId = it->second.userId;
+    if (it != players_.end()) {
+      refused.userId = it->second.userId;
+      refused.carried = it->second.carried;
+    }
   }
   sendRefusalsNamed_.fetch_add(1, std::memory_order_relaxed);
   if (active_.sendRefused) active_.sendRefused(refused);
+}
+
+void FleetSession::onNamedError(const GenericError& error) {
+  // The name replaces the guess a three-byte refusal needs: the refused message is one this
+  // session sent under that sequence number with that id in its tail, whatever else used
+  // the number. Like every refusal it changes no state of the session. It is reported for
+  // its player: a heartbeat refused UNAUTHORIZED makes or keeps the one not-present report,
+  // and anything else reaches sendRefused.
+  const std::int64_t player = error.playerGameTokenId;  // 0: the session's own message
+  const bool unauthorized = error.code == wire::ErrorCode::Unauthorized;
+  const std::int64_t now = clock_.monotonicMillis();
+  if (player == 0) ownSendsRefused_.fetch_add(1, std::memory_order_relaxed);
+
+  // What this session sent under the number with that id while a refusal could still come.
+  std::size_t sends = 0;
+  std::size_t heartbeats = 0;
+  bool oneType = true;
+  wire::MessageType type{};
+  bool onePlace = true;
+  HeartbeatRecord last;
+  {
+    std::lock_guard lock(sentMutex_);
+    const auto& records = sendRecords_[error.sequence];
+    for (std::size_t i = records.head; i < records.items.size(); ++i) {
+      const SendRecord& sent = records.items[i];
+      if (sent.player != player || now - sent.atMs > kFleetRefusalWindowMs) continue;
+      if (sends != 0 && sent.type != type) oneType = false;
+      type = sent.type;
+      ++sends;
+    }
+    const auto& beats = heartbeatRecords_[error.sequence];
+    for (std::size_t i = beats.head; i < beats.items.size(); ++i) {
+      const HeartbeatRecord& beat = beats.items[i];
+      if (beat.player != player || now - beat.atMs > kFleetRefusalWindowMs) continue;
+      if (heartbeats != 0 && !(beat.uuid == last.uuid && beat.chunk == last.chunk)) onePlace = false;
+      last = beat;
+      ++heartbeats;
+    }
+  }
+  // A heartbeat's refusal: every message sent for that player under the number was one.
+  const bool heartbeat =
+      sends != 0 && oneType && type == wire::MessageType::ClientActorHeartbeat;
+  if (heartbeat && unauthorized) {
+    std::lock_guard lock(connection_->statsMutex_);
+    ++connection_->stats_.keepalivesRefused;
+  }
+  if (active_.genericError) {
+    GenericError told = error;
+    told.keepalive = heartbeat;
+    active_.genericError(told);
+  }
+  // The session's own refused message has no player to report.
+  if (player == 0) return;
+
+  FleetSendRefused refused;
+  refused.playerGameTokenId = player;
+  refused.sequence = error.sequence;
+  refused.code = error.code;
+  refused.named = true;
+  refused.heartbeat = heartbeat;
+  if (sends != 0 && oneType) refused.messageType = type;
+  bool held = false;
+  {
+    std::lock_guard lock(playersMutex_);
+    const auto it = rowOfLocked(player);
+    if (it != players_.end()) {
+      held = true;
+      refused.userId = it->second.userId;
+      refused.carried = it->second.carried;
+    }
+  }
+  if (heartbeat && unauthorized && held && onePlace && heartbeats == sends) {
+    // Told once for the player, the actor and the place, by notPresent. It needs to be one
+    // actor's heartbeat at one place; the name makes the rest certain, so the sequence
+    // number may have been used by any number of other messages meanwhile.
+    Connection::KeepaliveSent sent;
+    sent.set = true;
+    sent.sentAtMs = last.atMs;
+    sent.player = player;
+    sent.uuid = last.uuid;
+    sent.chunk = last.chunk;
+    const auto report = connection_->keepaliveRefused(sent, error.sequence, /*verified=*/true);
+    if (report && active_.notPresent) active_.notPresent(*report);
+    return;
+  }
+  sendRefusalsNamed_.fetch_add(1, std::memory_order_relaxed);
+  if (!held) sendRefusalsNotCarried_.fetch_add(1, std::memory_order_relaxed);
+  if (active_.sendRefused) active_.sendRefused(refused);
+}
+
+void FleetSession::onPlayerChanged(const wire::FleetPlayerChangedView& changed) {
+  // A hint for the game server. The session reads nothing again itself, and no carry
+  // changes on it.
+  playerNoticesReceived_.fetch_add(1, std::memory_order_relaxed);
+  FleetPlayerChanged change;
+  {
+    std::lock_guard lock(playersMutex_);
+    const auto it = rowOfLocked(changed.playerGameTokenId);
+    if (it == players_.end()) {
+      // Not a player of this session's table: released here a moment ago, or never carried.
+      playerNoticesIgnored_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    change.playerGameTokenId = it->first;
+    change.userId = it->second.userId;
+  }
+  change.what.raw = changed.what;
+  change.what.groups = (changed.what & wire::FleetPlayerChange::kGroups) != 0;
+  change.what.contacts = (changed.what & wire::FleetPlayerChange::kContacts) != 0;
+  change.what.comm = (changed.what & wire::FleetPlayerChange::kComm) != 0;
+  change.what.appState = (changed.what & wire::FleetPlayerChange::kAppState) != 0;
+  if (active_.playerChanged) active_.playerChanged(change);
 }
 
 void FleetSession::onCarryResult(const wire::FleetCarryResultView& view) {

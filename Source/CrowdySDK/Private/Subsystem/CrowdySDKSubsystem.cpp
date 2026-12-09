@@ -48,6 +48,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/IConsoleManager.h"
 #include "Replication/Subsystems/CrowdyStateReplicator.h"
+#include "Sound/AudioBus.h"
 
 #include <atomic>
 
@@ -894,6 +895,32 @@ bool UCrowdySDKSubsystem::IsVoiceSpeakerMuted(const int64 UserId) const
 	return VoiceSettings.MutedUsers.Contains(UserId);
 }
 
+void UCrowdySDKSubsystem::SetVoiceSpeakerSpatialMuted(const int64 UserId, const bool bMuted)
+{
+	if (UserId == 0)
+	{
+		UE_LOG(LogCrowdySDK, Warning, TEXT("Set Voice Speaker Spatial Muted needs a user id; 0 is no user. Get Voice Speaker User Id answers 0 until the speaker's user is known."));
+		return;
+	}
+	if (bMuted)
+	{
+		VoiceSettings.SpatialMutedUsers.Add(UserId);
+	}
+	else
+	{
+		VoiceSettings.SpatialMutedUsers.Remove(UserId);
+	}
+	if (UVoiceChatSubsystem* VoiceChat = BoundVoiceChat.Get())
+	{
+		VoiceChat->SetUserSpatialMuted(UserId, bMuted);
+	}
+}
+
+bool UCrowdySDKSubsystem::IsVoiceSpeakerSpatialMuted(const int64 UserId) const
+{
+	return VoiceSettings.SpatialMutedUsers.Contains(UserId);
+}
+
 void UCrowdySDKSubsystem::SetVoiceSpeakerVolume(const int64 UserId, const float Volume)
 {
 	if (UserId == 0)
@@ -1077,6 +1104,58 @@ float UCrowdySDKSubsystem::GetVoiceChannelVolume(const int64 ChannelId) const
 {
 	const float* Volume = VoiceSettings.ChannelVolumes.Find(ChannelId);
 	return Volume ? *Volume : 1.0f;
+}
+
+void UCrowdySDKSubsystem::SetVoiceChannelBusSend(const int64 ChannelId, UAudioBus* Bus, const float SendLevel, const bool bOutputToBusOnly)
+{
+	if (ChannelId == 0)
+	{
+		UE_LOG(LogCrowdySDK, Warning, TEXT("Set Voice Channel Bus Send needs a channel id; 0 is no channel."));
+		return;
+	}
+	if (!Bus)
+	{
+		ClearVoiceChannelBusSend(ChannelId);
+		return;
+	}
+	const float Clamped = FMath::IsFinite(SendLevel) ? FMath::Clamp(SendLevel, 0.0f, 1.0f) : 1.0f;
+	UE_CLOG(Clamped != SendLevel, LogCrowdySDK, Warning, TEXT("Voice channel bus send level %f is outside 0 to 1; using %.2f."),
+		SendLevel, Clamped);
+	FCrowdyVoiceBusSend& Send = VoiceSettings.ChannelBusSends.Add(ChannelId);
+	Send.Bus = Bus;
+	Send.SendLevel = Clamped;
+	Send.bOutputToBusOnly = bOutputToBusOnly;
+	if (UVoiceChatSubsystem* VoiceChat = BoundVoiceChat.Get())
+	{
+		VoiceChat->SetChannelBusSend(ChannelId, Bus, Clamped, bOutputToBusOnly);
+	}
+}
+
+void UCrowdySDKSubsystem::ClearVoiceChannelBusSend(const int64 ChannelId)
+{
+	VoiceSettings.ChannelBusSends.Remove(ChannelId);
+	if (UVoiceChatSubsystem* VoiceChat = BoundVoiceChat.Get())
+	{
+		VoiceChat->SetChannelBusSend(ChannelId, nullptr);
+	}
+}
+
+UAudioBus* UCrowdySDKSubsystem::GetVoiceChannelBusSend(const int64 ChannelId, float& SendLevel, bool& bOutputToBusOnly) const
+{
+	const FCrowdyVoiceBusSend* Send = VoiceSettings.ChannelBusSends.Find(ChannelId);
+	SendLevel = Send ? Send->SendLevel : 0.0f;
+	bOutputToBusOnly = Send && Send->bOutputToBusOnly;
+	return Send ? Send->Bus.Get() : nullptr;
+}
+
+void UCrowdySDKSubsystem::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
+{
+	Super::AddReferencedObjects(InThis, Collector);
+	// The voice settings are not reflected, so the buses they hold are reported here.
+	for (TPair<int64, FCrowdyVoiceBusSend>& Send : CastChecked<UCrowdySDKSubsystem>(InThis)->VoiceSettings.ChannelBusSends)
+	{
+		Collector.AddReferencedObject(Send.Value.Bus, InThis);
+	}
 }
 
 int32 UCrowdySDKSubsystem::MapVoiceDistance(const UWorld* World)
@@ -1734,7 +1813,9 @@ void UCrowdySDKSubsystem::BindVoiceChat(UVoiceChatSubsystem* VoiceChat)
 		});
 	};
 	LeaveChannelVoiceOfAnotherUser();
-	VoiceSettings.ApplyTo(*VoiceChat, MapVoiceDistance(VoiceChat->GetWorld()));
+	const int32 MapDistance = MapVoiceDistance(VoiceChat->GetWorld());
+	VoiceChat->SetMapDistance(MapDistance);
+	VoiceSettings.ApplyTo(*VoiceChat, MapDistance);
 	HandleVoiceMicStateChanged(VoiceChat->GetMicState());
 }
 
