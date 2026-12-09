@@ -1,8 +1,8 @@
 CrowdyCPP vendored snapshot
 version: 0.98.1
-commit:  08e45e4eb2ee8f95c1893e28a6f6a8981cbd7559
-tag:     test/v0.98.1
-tier:    test (https://ck.test.crowdedkingdoms.com)
+commit:  558af838513d99f3fedecb1f6e059b761782dc5a
+tag:     prod/v0.98.1
+tier:    prod (https://ck.prod.crowdedkingdoms.com)
 source:  C:\Users\DANY\Documents\Unreal Projects\CrowdyCPP
 Regenerate with scripts/sync-crowdycpp.ps1. Do not hand-edit vendored files.
 Bridge-supplied symbols (not vendored): defaultLogger, systemClock,
