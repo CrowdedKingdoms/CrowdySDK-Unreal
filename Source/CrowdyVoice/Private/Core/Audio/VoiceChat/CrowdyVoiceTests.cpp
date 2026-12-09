@@ -3,15 +3,22 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Components/AudioComponent.h"
+#include "Core/CrowdySDKBridgeSubsystem.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceDeveloperSettings.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceMic.h"
 #include "Misc/ScopeExit.h"
+#include "Sound/AudioBus.h"
 #include "Sound/SoundAttenuation.h"
 #include "Core/Audio/VoiceChat/CrowdyVoicePlayback.h"
 #include "Core/Audio/VoiceChat/CrowdyVoiceSettings.h"
 #include "Core/Audio/VoiceChat/VoiceChatSubsystem.h"
 #include "CrowdyCppVoice.h"
+#include "Engine/GameInstance.h"
+#include "HAL/PlatformTime.h"
+#include "Messages/Communication/FClientAudioNotification.h"
+#include "Subsystem/CrowdyGameSession.h"
 #include "UObject/Package.h"
+#include "UObject/StrongObjectPtr.h"
 
 #include <limits>
 
@@ -175,6 +182,7 @@ namespace
 		void MuteVoiceChat() { Calls.Add(TEXT("mute")); }
 		void StartVoiceChat() { Calls.Add(TEXT("start")); }
 		void SetUserMuted(const int64 UserId, const bool bMuted) { Calls.Add(FString::Printf(TEXT("mute user %lld %d"), UserId, bMuted ? 1 : 0)); }
+		void SetUserSpatialMuted(const int64 UserId, const bool bMuted) { Calls.Add(FString::Printf(TEXT("spatial mute user %lld %d"), UserId, bMuted ? 1 : 0)); }
 		void SetUserVolume(const int64 UserId, const float Volume) { Calls.Add(FString::Printf(TEXT("volume user %lld %.2f"), UserId, Volume)); }
 		void SetChannelVoice(const int64 ChannelId, const bool bOn, const ECrowdyChannelVoiceMode Mode)
 		{
@@ -182,6 +190,10 @@ namespace
 		}
 		void SetChannelMuted(const int64 ChannelId, const bool bMuted) { Calls.Add(FString::Printf(TEXT("mute channel %lld %d"), ChannelId, bMuted ? 1 : 0)); }
 		void SetChannelVolume(const int64 ChannelId, const float Volume) { Calls.Add(FString::Printf(TEXT("volume channel %lld %.2f"), ChannelId, Volume)); }
+		void SetChannelBusSend(const int64 ChannelId, UAudioBus* Bus, const float SendLevel, const bool bOutputToBusOnly)
+		{
+			Calls.Add(FString::Printf(TEXT("bus send %lld %s %.2f %d"), ChannelId, Bus ? *Bus->GetName() : TEXT("none"), SendLevel, bOutputToBusOnly ? 1 : 0));
+		}
 		void SetSpatialVoiceEnabled(const bool bEnabled) { Calls.Add(FString::Printf(TEXT("spatial %d"), bEnabled ? 1 : 0)); }
 		void SetPlaybackVolume(const float Volume) { Calls.Add(FString::Printf(TEXT("playback volume %.2f"), Volume)); }
 		void SetInputDevice(const FString& DeviceId) { Calls.Add(FString::Printf(TEXT("input device %s"), *DeviceId)); }
@@ -762,10 +774,12 @@ bool FCrowdyVoiceMutedUsersTest::RunTest(const FString& Parameters)
 
 	FCrowdyVoiceSettings Settings;
 	Settings.MutedUsers.Add(7);
+	Settings.SpatialMutedUsers.Add(9);
 	Settings.UserVolumes.Add(8, 0.5f);
 	FCrowdyVoiceTestVoiceChat NextMap;
 	Settings.ApplyTo(NextMap, 1);
 	TestTrue(TEXT("a mute carries to the next map"), NextMap.Calls.Contains(TEXT("mute user 7 1")));
+	TestTrue(TEXT("and so does a spatial mute"), NextMap.Calls.Contains(TEXT("spatial mute user 9 1")));
 	TestTrue(TEXT("and so does a volume"), NextMap.Calls.Contains(TEXT("volume user 8 0.50")));
 	return true;
 }
@@ -1112,6 +1126,650 @@ bool FCrowdyVoicePlaybackVolumeTest::RunTest(const FString& Parameters)
 
 	VoiceChat->SetPlaybackVolume(2.0f);
 	TestEqual(TEXT("a volume above 1 plays as received"), VoiceChat->GetPlaybackVolume(), 1.0f);
+	return true;
+}
+
+namespace
+{
+	/** Encodes one talker's frames, each received at its own frame's moment, so the receiver never finds one late. */
+	struct FCrowdyVoiceTestTalker
+	{
+		TArray<uint8> PacketAt(FAutomationTestBase& Test, const int32 Frame)
+		{
+			if (Frame > NextFrame)
+			{
+				Encoder.Skip(Frame - NextFrame);
+			}
+			NextFrame = Frame + 1;
+			TArray<int16> Silence;
+			Silence.SetNumZeroed(FCrowdyCppVoiceEncoder::FrameSamples);
+			TArray<uint8> Packet;
+			Test.TestTrue(TEXT("a frame encodes"), Encoder.IsValid() && Encoder.Encode(Silence, false, Packet));
+			return Packet;
+		}
+
+		FCrowdyCppVoiceEncoder Encoder;
+		int32 NextFrame = 0;
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceChannelBusSendTest,
+	"CrowdySDK.CrowdyVoice.ChannelBusSendFollowsItsChannel", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceChannelBusSendTest::RunTest(const FString& Parameters)
+{
+	const FString Uuid = FString::Printf(TEXT("%032X"), 42);
+	const FString Pa = UVoiceChatSubsystem::ChannelStreamKey(812, Uuid);
+	const FString Other = UVoiceChatSubsystem::ChannelStreamKey(813, Uuid);
+	UAudioBus* Bus = NewObject<UAudioBus>(GetTransientPackage());
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	VoiceChat->ResolveSpeakerUser = [](const FGuid&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
+	VoiceChat->StartPlaybackForTest();
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+		VoiceChat->ResolveSpeakerUser = nullptr;
+	};
+	VoiceChat->SetChannelVoice(812, true, ECrowdyChannelVoiceMode::Listen);
+	VoiceChat->SetChannelVoice(813, true, ECrowdyChannelVoiceMode::Listen);
+	VoiceChat->SetChannelBusSend(812, Bus, 0.5f, true);
+
+	// Frames 50 apart, so each arrives after the last was played and none is late.
+	const auto Receive = [&](const int32 Frame, const bool bSpatialToo = false)
+	{
+		const TArray<uint8> Packet = Talker.PacketAt(*this, Frame);
+		const int64 SentMs = Frame * 20;
+		VoiceChat->ReceiveChannelAudioForTest(812, Uuid, Packet, SentMs);
+		VoiceChat->ReceiveChannelAudioForTest(813, Uuid, Packet, SentMs);
+		if (bSpatialToo)
+		{
+			VoiceChat->PushSpatialAudioForTest(Uuid, Packet, SentMs);
+		}
+		return SentMs;
+	};
+	const auto Level = [&](const FString& Key) { return VoiceChat->BusLevelForTest(Key, Bus); };
+
+	VoiceChat->UpdatePlaybackForTest(Receive(0, true) + DueMs);
+	TestEqual(TEXT("a channel with a send feeds its bus at the send level"), Level(Pa), 0.5f);
+	TestTrue(TEXT("CONTROL: another channel's stream is open"), VoiceChat->PlaysOutputForTest(Other));
+	TestEqual(TEXT("and does not feed the bus"), Level(Other), 0.0f);
+	TestTrue(TEXT("CONTROL: the same talker's spatial voice is open"), VoiceChat->PlaysOutputForTest(Uuid));
+	TestEqual(TEXT("and does not feed it either"), Level(Uuid), 0.0f);
+	TestFalse(TEXT("output to bus only keeps the channel off its usual output"), VoiceChat->PlaysOutputForTest(Pa));
+
+	VoiceChat->SetChannelVolume(812, 0.5f);
+	// The mixer applies the stream's volume before the bus send, so these read the volume the stream is given.
+	TestEqual(TEXT("the channel volume scales the stream feeding the bus"), Level(Pa), 0.25f);
+	VoiceChat->SetUserVolume(77, 2.0f);
+	TestEqual(TEXT("and so does the talker's own volume"), Level(Pa), 0.5f);
+	VoiceChat->SetPlaybackVolume(0.5f);
+	TestEqual(TEXT("and the playback volume"), Level(Pa), 0.25f);
+	VoiceChat->SetChannelVolume(812, 0.0f);
+	TestEqual(TEXT("a channel at volume 0 sends silence"), Level(Pa), 0.0f);
+	VoiceChat->SetChannelVolume(812, 1.0f);
+	VoiceChat->SetUserVolume(77, 1.0f);
+	VoiceChat->SetPlaybackVolume(1.0f);
+
+	VoiceChat->MuteVoiceChat();
+	TestEqual(TEXT("stopping playback silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->PlayVoiceChat();
+	VoiceChat->UpdatePlaybackForTest(Receive(50) + DueMs);
+	TestEqual(TEXT("and playing again feeds it again"), Level(Pa), 0.5f);
+
+	Receive(100);
+	VoiceChat->SetChannelMuted(812, true);
+	TestEqual(TEXT("muting the channel silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->SetChannelMuted(812, false);
+	VoiceChat->UpdatePlaybackForTest(100 * 20 + DueMs);
+	TestEqual(TEXT("and audio queued before the mute never reaches it"), Level(Pa), 0.0f);
+
+	VoiceChat->UpdatePlaybackForTest(Receive(150) + DueMs);
+	TestEqual(TEXT("CONTROL: an unmuted channel feeds the bus again"), Level(Pa), 0.5f);
+	Receive(200);
+	VoiceChat->SetUserMuted(77, true);
+	TestEqual(TEXT("blocking the talker silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->UpdatePlaybackForTest(Receive(250) + DueMs);
+	TestEqual(TEXT("with their queued and later audio"), Level(Pa), 0.0f);
+	VoiceChat->SetUserMuted(77, false);
+
+	VoiceChat->UpdatePlaybackForTest(Receive(300) + DueMs);
+	VoiceChat->SetChannelVoice(812, false);
+	TestEqual(TEXT("leaving the channel's voice silences the bus"), Level(Pa), 0.0f);
+	VoiceChat->SetChannelVoice(812, true, ECrowdyChannelVoiceMode::Listen);
+
+	VoiceChat->UpdatePlaybackForTest(Receive(350) + DueMs);
+	TestEqual(TEXT("CONTROL: the rejoined channel feeds the bus"), Level(Pa), 0.5f);
+	VoiceChat->SetChannelBusSend(812, nullptr);
+	TestEqual(TEXT("clearing the send stops the bus at once"), Level(Pa), 0.0f);
+	VoiceChat->UpdatePlaybackForTest(Receive(400) + DueMs);
+	TestEqual(TEXT("and it stays stopped"), Level(Pa), 0.0f);
+	TestTrue(TEXT("while the channel plays through its usual output again"), VoiceChat->PlaysOutputForTest(Pa));
+
+	VoiceChat->SetChannelBusSend(812, Bus, 1.0f, false);
+	VoiceChat->UpdatePlaybackForTest(Receive(450) + DueMs);
+	TestEqual(TEXT("a send set while the channel plays feeds the bus from its next frame"), Level(Pa), 1.0f);
+	TestTrue(TEXT("alongside its usual output"), VoiceChat->PlaysOutputForTest(Pa));
+	VoiceChat->SetChannelBusSend(812, Bus, 1.0f, false);
+	TestEqual(TEXT("setting the same send again keeps the channel playing"), Level(Pa), 1.0f);
+	VoiceChat->SetChannelBusSend(813, nullptr);
+	TestTrue(TEXT("and clearing a channel with no send leaves its voice playing"), VoiceChat->PlaysOutputForTest(Other));
+
+	VoiceChat->SetChannelBusSend(9, Bus, 9.0f);
+	const FCrowdyVoiceBusSend* Loud = VoiceChat->FindChannelBusSend(9);
+	TestTrue(TEXT("a send level is held to 1, as the mixer holds it"), Loud && Loud->SendLevel == 1.0f);
+	VoiceChat->SetChannelBusSend(0, Bus);
+	TestNull(TEXT("and no channel takes no send"), VoiceChat->FindChannelBusSend(0));
+
+	// With no world a stream has no component, so the routing a bus-only stream's component gets is checked on its own.
+	UAudioComponent* Speaker = NewObject<UAudioComponent>(GetTransientPackage());
+	TestNull(TEXT("CONTROL: a plain component leaves reverb to its sound class"), Speaker->GetAttenuationSettingsToApply());
+	UVoiceChatSubsystem::RouteBusOnlyForTest(*Speaker);
+	const FSoundAttenuationSettings* Routed = Speaker->bAllowSpatialization ? Speaker->GetAttenuationSettingsToApply() : nullptr;
+	TestTrue(TEXT("a bus-only stream sends nothing to reverb"), Routed && !Routed->bEnableReverbSend);
+	TestTrue(TEXT("and plays unplaced at full volume"), Routed && !Routed->bSpatialize && !Routed->bAttenuate);
+
+	FCrowdyVoiceSettings Settings;
+	FCrowdyVoiceBusSend& Kept = Settings.ChannelBusSends.Add(812);
+	Kept.Bus = Bus;
+	Kept.SendLevel = 0.5f;
+	Kept.bOutputToBusOnly = true;
+	FCrowdyVoiceTestVoiceChat NextMap;
+	Settings.ApplyTo(NextMap, 1);
+	TestTrue(TEXT("a bus send carries to the next map"), NextMap.Calls.Contains(FString::Printf(TEXT("bus send 812 %s 0.50 1"), *Bus->GetName())));
+	return true;
+}
+
+// A spatial mute drops a user's spatial voice before it is decoded, while the same user's channel voice plays on.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceSpatialMuteTest,
+	"CrowdySDK.CrowdyVoice.SpatialMuteKeepsChannelVoice", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceSpatialMuteTest::RunTest(const FString& Parameters)
+{
+	const FString Uuid = FString::Printf(TEXT("%032X"), 46);
+	const FString Channel = UVoiceChatSubsystem::ChannelStreamKey(812, Uuid);
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	VoiceChat->ResolveSpeakerUser = [](const FGuid&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
+	VoiceChat->SetMapDistance(1);
+	VoiceChat->StartPlaybackForTest();
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+		VoiceChat->ResolveSpeakerUser = nullptr;
+	};
+	VoiceChat->SetChannelVoice(812, true, ECrowdyChannelVoiceMode::Listen);
+
+	FClientAudioNotification Notification;
+	Notification.UUID = FCrowdyActorId::FromStringOrUnset(Uuid);
+	Notification.ChunkX = 10;
+	Notification.ChunkY = 20;
+	const FString Spatial = Notification.UUID.ToString();
+	// The talker is in the listener's chunk and on the channel at once; frames 50 apart, so none is late.
+	const auto Receive = [&](const int32 Frame)
+	{
+		const int64 SentMs = Frame * 20;
+		Notification.Payload = Talker.PacketAt(*this, Frame);
+		VoiceChat->ReceiveChannelAudioForTest(812, Uuid, Notification.Payload, SentMs);
+		VoiceChat->HandleAudioForTest(Notification, SentMs);
+		return SentMs;
+	};
+
+	VoiceChat->UpdatePlaybackForTest(Receive(0) + DueMs);
+	TestTrue(TEXT("CONTROL: the talker's spatial voice plays"), VoiceChat->PlaysOutputForTest(Spatial));
+	TestTrue(TEXT("CONTROL: and so does their channel voice"), VoiceChat->PlaysOutputForTest(Channel));
+
+	VoiceChat->SetUserSpatialMuted(77, true);
+	TestTrue(TEXT("muting leaves their open channel stream playing"), VoiceChat->PlaysOutputForTest(Channel));
+	TestTrue(TEXT("the user reads as spatially muted"), VoiceChat->IsUserSpatialMuted(77));
+	TestFalse(TEXT("and not as muted everywhere"), VoiceChat->IsUserMuted(77));
+	const int64 MutedBefore = VoiceChat->GetStats().PacketsMuted;
+	VoiceChat->UpdatePlaybackForTest(Receive(50) + DueMs);
+	TestFalse(TEXT("a spatial mute stops their spatial voice"), VoiceChat->PlaysOutputForTest(Spatial));
+	TestEqual(TEXT("dropping it before decode"), VoiceChat->GetStats().PacketsMuted, MutedBefore + 1);
+	TestTrue(TEXT("while their channel voice plays on"), VoiceChat->PlaysOutputForTest(Channel));
+
+	VoiceChat->SetUserSpatialMuted(77, false);
+	VoiceChat->UpdatePlaybackForTest(Receive(100) + DueMs);
+	TestTrue(TEXT("unmuting brings their spatial voice back"), VoiceChat->PlaysOutputForTest(Spatial));
+
+	VoiceChat->SetUserMuted(77, true);
+	VoiceChat->UpdatePlaybackForTest(Receive(150) + DueMs);
+	TestFalse(TEXT("a full mute still stops their spatial voice"), VoiceChat->PlaysOutputForTest(Spatial));
+	TestFalse(TEXT("and their channel voice"), VoiceChat->PlaysOutputForTest(Channel));
+	return true;
+}
+
+// With anyone spatially muted, an unknown nearby speaker waits for their user; a channel speaker never does.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceSpatialMuteUnknownSpeakerTest,
+	"CrowdySDK.CrowdyVoice.SpatialMuteHoldsAnUnknownSpeaker", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceSpatialMuteUnknownSpeakerTest::RunTest(const FString& Parameters)
+{
+	const FString Uuid = FString::Printf(TEXT("%032X"), 47);
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	TMap<FGuid, TFunction<void(int64)>> Pending;
+	VoiceChat->ResolveSpeakerUser = [&Pending](const FGuid& SpeakerId, TFunction<void(int64)> OnResolved) { Pending.Add(SpeakerId, MoveTemp(OnResolved)); };
+	VoiceChat->SetMapDistance(1);
+	VoiceChat->StartPlaybackForTest();
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+		VoiceChat->ResolveSpeakerUser = nullptr;
+	};
+	VoiceChat->SetUserSpatialMuted(88, true);
+
+	const FString Waiting = FString::Printf(TEXT("%032X"), 48);
+	TestFalse(TEXT("with someone spatially muted, an unknown nearby speaker waits for the lookup"), VoiceChat->AdmitSpeakerForTest(Waiting, 0));
+	TestTrue(TEXT("an unknown channel speaker plays at once"),
+		VoiceChat->AdmitSpeakerForTest(UVoiceChatSubsystem::ChannelStreamKey(812, FString::Printf(TEXT("%032X"), 49)), 0, 812));
+
+	FClientAudioNotification Notification;
+	Notification.UUID = FCrowdyActorId::FromStringOrUnset(Uuid);
+	Notification.ChunkX = 10;
+	Notification.ChunkY = 20;
+	const FString Spatial = Notification.UUID.ToString();
+	const auto Receive = [&](const int32 Frame)
+	{
+		const int64 SentMs = Frame * 20;
+		Notification.Payload = Talker.PacketAt(*this, Frame);
+		VoiceChat->HandleAudioForTest(Notification, SentMs);
+		return SentMs;
+	};
+	Receive(0);
+	// A lookup slower than the hold lets the speaker play until it answers.
+	const int32 PastHold = static_cast<int32>(UVoiceChatSubsystem::UserLookupHoldMs / 20) + 1;
+	VoiceChat->UpdatePlaybackForTest(Receive(PastHold) + DueMs);
+	TestTrue(TEXT("CONTROL: an unknown speaker plays once the hold passes"), VoiceChat->PlaysOutputForTest(Spatial));
+
+	TFunction<void(int64)>* Answer = Pending.Find(VoiceChat->TrackedSpeakerIdForTest(Spatial));
+	TestNotNull(TEXT("CONTROL: their user was asked for"), Answer);
+	if (Answer)
+	{
+		(*Answer)(88);
+	}
+	TestFalse(TEXT("a late answer naming a spatially muted user stops their spatial voice"), VoiceChat->PlaysOutputForTest(Spatial));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceRaisedAttenuationTest,
+	"CrowdySDK.CrowdyVoice.RaisedVoiceSwitchesAttenuation", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceRaisedAttenuationTest::RunTest(const FString& Parameters)
+{
+	UCrowdyVoiceDeveloperSettings* Settings = GetMutableDefault<UCrowdyVoiceDeveloperSettings>();
+	const ECrowdyVoicePlaybackMode PreviousMode = Settings->PlaybackMode;
+	const TSoftObjectPtr<USoundAttenuation> PreviousUsual = Settings->Attenuation;
+	const TSoftObjectPtr<USoundAttenuation> PreviousRaised = Settings->RaisedVoiceAttenuation;
+	ON_SCOPE_EXIT
+	{
+		Settings->PlaybackMode = PreviousMode;
+		Settings->Attenuation = PreviousUsual;
+		Settings->RaisedVoiceAttenuation = PreviousRaised;
+	};
+	USoundAttenuation* Usual = NewObject<USoundAttenuation>(GetTransientPackage());
+	Usual->Attenuation.bAttenuate = true;
+	Usual->Attenuation.FalloffDistance = 2000.0f;
+	USoundAttenuation* Raised = NewObject<USoundAttenuation>(GetTransientPackage());
+	Raised->Attenuation.bAttenuate = true;
+	Raised->Attenuation.FalloffDistance = 4500.0f;
+	Settings->PlaybackMode = ECrowdyVoicePlaybackMode::Spatial;
+	Settings->Attenuation = Usual;
+	Settings->RaisedVoiceAttenuation = Raised;
+
+	const FString Uuid = FString::Printf(TEXT("%032X"), 45);
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	VoiceChat->ReadSettingsForTest();
+	VoiceChat->SetMapDistance(1);
+	VoiceChat->StartPlaybackForTest();
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+	};
+	// Sent from the chunk Offset away from the listener's at NowMs, as the server delivers it; a voice frame is 20 ms.
+	FClientAudioNotification Notification;
+	Notification.UUID = FCrowdyActorId::FromStringOrUnset(Uuid);
+	const FString Key = Notification.UUID.ToString();
+	int32 Frame = 0;
+	int64 NowMs = static_cast<int64>(FPlatformTime::Seconds() * 1000.0);
+	const auto Receive = [&](const FInt64Vector& Offset)
+	{
+		Notification.ChunkX = 10 + Offset.X;
+		Notification.ChunkY = 20 + Offset.Y;
+		Notification.ChunkZ = Offset.Z;
+		Notification.Payload = Talker.PacketAt(*this, Frame);
+		Frame += 50;
+		NowMs += 20;
+		VoiceChat->HandleAudioForTest(Notification, NowMs);
+	};
+	constexpr int64 HoldMs = UVoiceChatSubsystem::RaisedHoldMs;
+
+	Receive(FInt64Vector(2, 0, 0));
+	VoiceChat->UpdatePlaybackForTest(NowMs + DueMs);
+	TestTrue(TEXT("CONTROL: the speaker's stream is open"), VoiceChat->PlaysOutputForTest(Key));
+	TestTrue(TEXT("a speaker heard from past the map's distance opens raised"), VoiceChat->IsStreamRaisedForTest(Key));
+
+	// With no world a stream has no component, so the test gives it one to watch.
+	UAudioComponent* Component = NewObject<UAudioComponent>(GetTransientPackage());
+	VoiceChat->SetStreamComponentForTest(Key, Component);
+	const auto Falloff = [Component] { return Component->bOverrideAttenuation ? Component->AttenuationOverrides.FalloffDistance : -1.0f; };
+
+	Receive(FInt64Vector(1, -1, 0));
+	TestTrue(TEXT("heard from within the map's distance just after a raised packet the speaker stays raised"), VoiceChat->IsStreamRaisedForTest(Key));
+	NowMs += HoldMs - 60;
+	Receive(FInt64Vector(1, -1, 0));
+	TestTrue(TEXT("and still does a frame before the hold ends"), VoiceChat->IsStreamRaisedForTest(Key));
+	Receive(FInt64Vector(1, -1, 0));
+	TestFalse(TEXT("once the hold ends the speaker is not raised"), VoiceChat->IsStreamRaisedForTest(Key));
+	TestEqual(TEXT("and plays with the usual attenuation"), Falloff(), 2000.0f);
+	Receive(FInt64Vector(0, 0, -3));
+	TestEqual(TEXT("heard from farther on any axis switches the playing stream to the Raised Voice Attenuation at once"), Falloff(), 4500.0f);
+	NowMs += HoldMs;
+	Receive(FInt64Vector::ZeroValue);
+	TestEqual(TEXT("a speaker in the listener's own chunk is not raised"), Falloff(), 2000.0f);
+
+	// A speaker walking along the chunk border the map's distance ends at.
+	bool bStayedRaised = true;
+	for (int32 Packet = 0; Packet < 20; ++Packet)
+	{
+		Receive(Packet % 2 == 0 ? FInt64Vector(-2, 1, 0) : FInt64Vector(-1, 1, 0));
+		bStayedRaised &= Falloff() == 4500.0f;
+	}
+	TestTrue(TEXT("a speaker heard from both sides of the border stays raised"), bStayedRaised);
+
+	Receive(FInt64Vector(-2, 1, 0));
+	VoiceChat->SetMapDistance(2);
+	TestEqual(TEXT("a map whose own distance reaches as far is not raised"), Falloff(), 2000.0f);
+	VoiceChat->SetMapDistance(1);
+	TestEqual(TEXT("CONTROL: and is raised again on a nearer map"), Falloff(), 4500.0f);
+
+	VoiceChat->SetMapDistance(8);
+	Receive(FInt64Vector(100, 0, 0));
+	TestEqual(TEXT("a chunk past the farthest the server relays reads as that farthest, so not past a map's distance of 8"), Falloff(), 2000.0f);
+	Receive(FInt64Vector(TNumericLimits<int64>::Min(), 0, 0));
+	TestEqual(TEXT("and so does the farthest chunk there is"), Falloff(), 2000.0f);
+	VoiceChat->SetMapDistance(1);
+	TestEqual(TEXT("CONTROL: which is raised on a nearer map"), Falloff(), 4500.0f);
+
+	TStrongObjectPtr<UGameInstance> Instance(NewObject<UGameInstance>(GetTransientPackage()));
+	TStrongObjectPtr<UCrowdyGameSession> PawnlessSession(NewObject<UCrowdyGameSession>(Instance.Get()));
+	VoiceChat->ReadListenerChunkForTest(PawnlessSession.Get());
+	Receive(FInt64Vector(5, 0, 0));
+	TestEqual(TEXT("a listener with no pawn has no chunk to measure from, so no speaker reads as raised"), Falloff(), 2000.0f);
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	Receive(FInt64Vector(5, 0, 0));
+	TestEqual(TEXT("CONTROL: the same packet is raised for a listener standing in a chunk"), Falloff(), 4500.0f);
+
+	Settings->RaisedVoiceAttenuation.Reset();
+	VoiceChat->ReadSettingsForTest();
+	UAudioComponent* Unset = NewObject<UAudioComponent>(GetTransientPackage());
+	VoiceChat->SetStreamComponentForTest(Key, Unset);
+	Receive(FInt64Vector(1, 0, 0));
+	Receive(FInt64Vector(5, 0, 0));
+	TestFalse(TEXT("with no Raised Voice Attenuation a raised voice changes nothing"), Unset->bOverrideAttenuation);
+	return true;
+}
+
+namespace
+{
+	/** A voice chat sending on one channel through a stand-in session, with a test microphone and the local voice tap recorded. */
+	struct FCrowdyVoiceTapFixture
+	{
+		static constexpr int64 ChannelId = 119;
+
+		TStrongObjectPtr<UGameInstance> Instance;
+		TStrongObjectPtr<UCrowdyGameSession> Session;
+		TStrongObjectPtr<UCrowdySDKBridgeSubsystem> Bridge;
+		TStrongObjectPtr<UVoiceChatSubsystem> VoiceChat;
+		FCrowdyVoiceTestDeviceCounts Counts;
+		TArray<FCrowdyVoiceTestFrame> Tapped;
+		int32 Sent = 0;
+		int32 NextRamp = 0;
+
+		bool Open()
+		{
+			Instance.Reset(NewObject<UGameInstance>(GetTransientPackage()));
+			Session.Reset(NewObject<UCrowdyGameSession>(Instance.Get()));
+			Bridge.Reset(NewObject<UCrowdySDKBridgeSubsystem>(Instance.Get()));
+			VoiceChat.Reset(NewObject<UVoiceChatSubsystem>(GetTransientPackage()));
+			if (!Session.IsValid() || !Bridge.IsValid() || !VoiceChat.IsValid())
+			{
+				return false;
+			}
+			Bridge->SendMessageFn = [this](const ICrowdyMessage&) { ++Sent; };
+			VoiceChat->StartSendingForTest(MakeUnique<FCrowdyVoiceTestMicDevice>(Counts), Session.Get(), Bridge.Get(), FString::Printf(TEXT("%032X"), 42));
+			VoiceChat->SetSpatialVoiceEnabled(false);
+			VoiceChat->SetChannelVoice(ChannelId, true, ECrowdyChannelVoiceMode::Talk);
+			VoiceChat->OnLocalVoiceFrame.AddLambda([this](const TConstArrayView<int16> Frame, const bool bLast)
+			{
+				Tapped.Add({ TArray<int16>(Frame.GetData(), Frame.Num()), bLast });
+			});
+			return true;
+		}
+
+		~FCrowdyVoiceTapFixture()
+		{
+			if (VoiceChat.IsValid())
+			{
+				VoiceChat->EndPlaybackForTest();
+			}
+		}
+
+		static int64 NowMs() { return static_cast<int64>(FPlatformTime::Seconds() * 1000.0); }
+
+		/** Captures and pumps NumFrames frames of voice; false while the microphone is closed. */
+		bool Talk(const int32 NumFrames)
+		{
+			TArray<float> Samples;
+			Samples.SetNumUninitialized(NumFrames * FCrowdyVoiceMic::FrameSamples);
+			for (float& Sample : Samples)
+			{
+				Sample = CrowdyVoiceTestRampValue(NextRamp++) / 32767.0f;
+			}
+			const bool bWritten = VoiceChat->WriteMicForTest(Samples);
+			VoiceChat->PumpMicForTest(NowMs());
+			return bWritten;
+		}
+
+		void Silence(const int32 NumFrames)
+		{
+			TArray<float> Samples;
+			Samples.SetNumZeroed(NumFrames * FCrowdyVoiceMic::FrameSamples);
+			VoiceChat->WriteMicForTest(Samples);
+			VoiceChat->PumpMicForTest(NowMs());
+		}
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapGatesTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapGates", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapGatesTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	TestFalse(TEXT("with push-to-talk up the microphone takes nothing"), Fixture.Talk(2));
+	TestEqual(TEXT("and nothing is tapped"), Fixture.Tapped.Num(), 0);
+
+	Fixture.VoiceChat->StartVoiceChat();
+	Fixture.Silence(3);
+	TestEqual(TEXT("silence before any voice is not tapped"), Fixture.Tapped.Num(), 0);
+	TestEqual(TEXT("nor sent"), Fixture.Sent, 0);
+
+	Fixture.NextRamp = 0;
+	TestTrue(TEXT("with push-to-talk down the microphone captures"), Fixture.Talk(2));
+	if (!TestEqual(TEXT("each frame sent is tapped"), Fixture.Tapped.Num(), 2))
+	{
+		return false;
+	}
+	TestEqual(TEXT("one tapped frame for each packet sent"), Fixture.Sent, 2);
+	TestEqual(TEXT("a tapped frame is a whole frame"), Fixture.Tapped[0].Samples.Num(), FCrowdyVoiceMic::FrameSamples);
+	TestEqual(TEXT("holding the voice as captured"), Fixture.Tapped[1].Samples[5], CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples + 5));
+	TestFalse(TEXT("and mid-spurt"), Fixture.Tapped[1].bLast);
+
+	// The silence gate holds a spurt open through a short pause, then ends it.
+	int32 SilentFrames = 0;
+	while (SilentFrames < 100 && !Fixture.Tapped.Last().bLast)
+	{
+		Fixture.Silence(1);
+		++SilentFrames;
+	}
+	TestTrue(TEXT("the silence gate ends the spurt, and the tap sees it end"), Fixture.Tapped.Last().bLast);
+	TestEqual(TEXT("every frame the gate let through was tapped"), Fixture.Tapped.Num(), Fixture.Sent);
+	const int32 AtSpurtEnd = Fixture.Tapped.Num();
+	Fixture.Silence(5);
+	TestEqual(TEXT("silence after the spurt ends is not tapped"), Fixture.Tapped.Num(), AtSpurtEnd);
+
+	Fixture.Talk(1);
+	Fixture.VoiceChat->StopVoiceChat();
+	if (!TestEqual(TEXT("releasing push-to-talk mid-spurt taps the frame and the end"), Fixture.Tapped.Num(), AtSpurtEnd + 2))
+	{
+		return false;
+	}
+	TestTrue(TEXT("the spurt ends on the tap"), Fixture.Tapped.Last().bLast);
+	TestFalse(TEXT("once released the microphone takes nothing"), Fixture.Talk(1));
+	TestEqual(TEXT("and nothing more is tapped"), Fixture.Tapped.Num(), AtSpurtEnd + 2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapUnsentTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapOnlySentFrames", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapUnsentTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+	Fixture.VoiceChat->StartVoiceChat();
+
+	Fixture.VoiceChat->SetChannelVoice(FCrowdyVoiceTapFixture::ChannelId, true, ECrowdyChannelVoiceMode::Listen);
+	Fixture.Talk(2);
+	TestEqual(TEXT("with spatial voice off and only listening on a channel, nothing is sent"), Fixture.Sent, 0);
+	TestEqual(TEXT("and nothing is tapped"), Fixture.Tapped.Num(), 0);
+
+	Fixture.VoiceChat->SetChannelVoice(FCrowdyVoiceTapFixture::ChannelId, true, ECrowdyChannelVoiceMode::Talk);
+	TFunction<void(const ICrowdyMessage&)> Send = MoveTemp(Fixture.Bridge->SendMessageFn);
+	Fixture.Bridge->SendMessageFn = nullptr;
+	Fixture.Talk(2);
+	TestEqual(TEXT("with no connection nothing is tapped"), Fixture.Tapped.Num(), 0);
+
+	Fixture.Bridge->SendMessageFn = MoveTemp(Send);
+	Fixture.Talk(1);
+	TestEqual(TEXT("once connected the frames sent are tapped"), Fixture.Tapped.Num(), 1);
+	TestEqual(TEXT("as they are sent"), Fixture.Sent, 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapFeedTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapFeed", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapFeedTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	TArray<int16> Pcm;
+	Pcm.SetNumUninitialized(FCrowdyVoiceMic::FrameSamples + 100);
+	for (int32 Index = 0; Index < Pcm.Num(); ++Index)
+	{
+		Pcm[Index] = CrowdyVoiceTestRampValue(Index);
+	}
+	TestTrue(TEXT("voice is fed while the microphone is closed"), Fixture.VoiceChat->FeedVoicePcm(Pcm));
+	if (!TestEqual(TEXT("a fed whole frame is tapped"), Fixture.Tapped.Num(), 1))
+	{
+		return false;
+	}
+	TestEqual(TEXT("as fed"), Fixture.Tapped[0].Samples[7], CrowdyVoiceTestRampValue(7));
+
+	Fixture.VoiceChat->EndVoiceFeed();
+	if (!TestEqual(TEXT("ending the feed taps the end"), Fixture.Tapped.Num(), 2))
+	{
+		return false;
+	}
+	TestTrue(TEXT("flagged last"), Fixture.Tapped[1].bLast);
+	TestEqual(TEXT("starting with the partial frame fed"), Fixture.Tapped[1].Samples[0], CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapReentryTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapListenerStopsVoice", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapReentryTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	// A listener that releases push-to-talk on the first frame runs after the pump, so the frames it ends follow in order.
+	UVoiceChatSubsystem* VoiceChat = Fixture.VoiceChat.Get();
+	VoiceChat->OnLocalVoiceFrame.AddLambda([VoiceChat](TConstArrayView<int16>, bool)
+	{
+		VoiceChat->StopVoiceChat();
+	});
+	VoiceChat->StartVoiceChat();
+	Fixture.Talk(3);
+	if (!TestEqual(TEXT("the frames pumped and the end the listener caused are all tapped"), Fixture.Tapped.Num(), 4))
+	{
+		return false;
+	}
+	TestFalse(TEXT("the pumped frames come first"), Fixture.Tapped[2].bLast);
+	TestTrue(TEXT("then the end"), Fixture.Tapped[3].bLast);
+	TestEqual(TEXT("in capture order"), Fixture.Tapped[2].Samples[0], CrowdyVoiceTestRampValue(2 * FCrowdyVoiceMic::FrameSamples));
+	TestEqual(TEXT("and the microphone is closed"), VoiceChat->GetMicState(), ECrowdyVoiceMicState::Off);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceLocalTapDeviceChangeTest,
+	"CrowdySDK.CrowdyVoice.LocalVoiceTapDeviceChange", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceLocalTapDeviceChangeTest::RunTest(const FString& Parameters)
+{
+	FCrowdyVoiceTapFixture Fixture;
+	if (!TestTrue(TEXT("a voice chat with a stand-in session is built"), Fixture.Open()))
+	{
+		return false;
+	}
+
+	Fixture.VoiceChat->StartVoiceChat();
+	Fixture.Talk(1);
+	TestEqual(TEXT("a frame is tapped while talking"), Fixture.Tapped.Num(), 1);
+
+	// Half a frame captured, then the microphone moves: what was captured goes out and the spurt ends.
+	TArray<float> Half;
+	Half.SetNumUninitialized(FCrowdyVoiceMic::FrameSamples / 2);
+	for (int32 Index = 0; Index < Half.Num(); ++Index)
+	{
+		Half[Index] = CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples + Index) / 32767.0f;
+	}
+	Fixture.VoiceChat->WriteMicForTest(Half);
+	Fixture.Counts.Present.Add(TEXT("usb"));
+	Fixture.VoiceChat->SetInputDevice(TEXT("usb"));
+	if (!TestEqual(TEXT("choosing another microphone taps the end before it returns"), Fixture.Tapped.Num(), 2))
+	{
+		return false;
+	}
+	TestTrue(TEXT("flagged last"), Fixture.Tapped[1].bLast);
+	TestEqual(TEXT("holding what was captured"), Fixture.Tapped[1].Samples[0], CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples));
+	TestEqual(TEXT("padded with silence"), Fixture.Tapped[1].Samples[FCrowdyVoiceMic::FrameSamples - 1], static_cast<int16>(0));
 	return true;
 }
 

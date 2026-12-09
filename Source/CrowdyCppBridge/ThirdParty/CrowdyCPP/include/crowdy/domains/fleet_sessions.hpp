@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "crowdy/core/clock.hpp"
 #include "crowdy/domains/domain_base.hpp"
@@ -13,22 +14,33 @@
 #include "crowdy/replication/fleet_session.hpp"
 
 /// client.admin().fleetSessions(): the Application API's part of a fleet session
-/// (Application API v2.89.0), for an organization's own game servers.
+/// (Application API v2.89.0; list() and an admin's close() need v2.95.0), for an
+/// organization's own game servers.
 ///
 /// A fleet session is one realtime session a game server opens for itself, in which it
-/// carries the players who are on it (crowdy/replication/fleet_session.hpp). These three
-/// calls open it, keep it and end it. Each takes the organization's ORG TOKEN (`cko_...`,
-/// scope `fleet:session`) as the client's bearer, from the server and never from a browser
-/// or a player's device: build a client for the server and give it the org token with
-/// CrowdyClient::setToken. Leave that client's ClientConfig::tokenStore unset, so the org
-/// token is kept only where the server keeps its secrets. The fleet token an answer carries
-/// signs the realtime session; it is not a bearer for this API.
+/// carries the players who are on it (crowdy/replication/fleet_session.hpp). These calls
+/// open it, keep it, end it and list the open ones. A game server calls them with the
+/// organization's ORG TOKEN (`cko_...`, scope `fleet:session`) as the client's bearer, from
+/// the server and never from a browser or a player's device: build a client for the server
+/// and give it the org token with CrowdyClient::setToken. Leave that client's
+/// ClientConfig::tokenStore unset, so the org token is kept only where the server keeps its
+/// secrets. The fleet token an answer carries signs the realtime session; it is not a
+/// bearer for this API. open() and refresh() take an org token and nothing else.
 ///
-/// **The org token that opened a session is the one that keeps and ends it.** Another org
-/// token of the same organization gets NOT_FOUND from refresh() and `false` from close().
-/// Revoking an org token ends every session it opened and closes the hub connections it
-/// opened. A session that is neither refreshed nor closed ends at its `expiresAt`, 24 hours
-/// after it was opened or last refreshed.
+/// **The org token that opened a session is the one that keeps it, and the one a game
+/// server ends it with.** Another org token of the same organization gets NOT_FOUND from
+/// refresh() and `false` from close(). Revoking an org token ends every session it opened
+/// and closes the hub connections it opened. A session that is neither refreshed nor closed
+/// ends at its `expiresAt`, 24 hours after it was opened or last refreshed.
+///
+/// **An admin of the organization lists its sessions and ends any of them** (0.96.0,
+/// Application API v2.95.0). list() and close() also take the session of an organization
+/// admin who holds `manage_players`: with that as the client's bearer, close() ends any
+/// session of the organization in the app, whichever org token opened it. A game server
+/// that is killed leaves its session open, and it counts toward the organization's sessions
+/// until it expires. list() shows it, and an admin's close() ends it.
+/// admin().managedPlayers().settings() reports how many sessions are open
+/// (`fleetSessionsOpen`) beside how many the organization may hold (`maxFleetSessions`).
 ///
 /// Refusals (GraphQL `extensions.code`, readers in crowdy/graphql/errors.hpp): the throwing
 /// calls raise graphql::CrowdyGraphQLError with them and the async calls deliver them in the
@@ -38,18 +50,42 @@
 /// |---|---|---|
 /// | `ORG_TOKEN_REQUIRED` | the bearer is not an org token | `orgTokenRequiredOf` |
 /// | `ORG_TOKEN_NOT_ALLOWED` | the request came from a browser (it carried an `Origin` header) | `errorWithCode` |
-/// | `FLEET_SESSION_LIMIT` | open: the organization holds as many sessions as it may (512 unless an operator set another) | `fleetSessionLimitOf` |
+/// | `FLEET_SESSION_LIMIT` | open: the organization holds as many sessions as it may (settings() reports `maxFleetSessions` and `fleetSessionsOpen`) | `fleetSessionLimitOf` |
 /// | `NOT_FOUND` | refresh: the session expired, was closed, or was opened with another org token | `fleetSessionNotFoundOf` |
 /// | `PLATFORM_BUSY` | the platform is shedding load; wait `retryAfterMs` and call again | `platformBusyOf` |
 /// | `ORG_LEGAL_ACCEPTANCE_REQUIRED` | an admin has not accepted the current Org-Managed Players Addendum | `orgLegalAcceptanceRequiredOf` |
-/// | `FORBIDDEN` | fleet sessions are not switched on for the organization, or the org token lacks the `fleet:session` scope | `errorWithCode` |
-/// | `SCOPE_MISSING` | the app is not in the org token's app list | `errorWithCode` |
+/// | `FORBIDDEN` | fleet sessions are not switched on for the organization, or the org token lacks the `fleet:session` scope; list and close with an admin's session: the user does not hold `manage_players` in the organization | `errorWithCode` |
+/// | `SCOPE_MISSING` | the app is not in the org token's app list; list: the org token belongs to another organization | `errorWithCode` |
 /// | `FEATURE_DISABLED` | the tier does not serve org-managed players | `errorWithCode` |
 ///
-/// The three documents are generated from operations/fleetSessions/FleetSessions.graphql
-/// (crowdy/generated/operations.hpp, namespace gen::fleetSessions) since 0.94.1; the
-/// constants below are those, under the names 0.94.0 gave them.
+/// The four documents are generated from operations/fleetSessions/FleetSessions.graphql
+/// (crowdy/generated/operations.hpp, namespace gen::fleetSessions): three since 0.94.1,
+/// and kFleetSessionsDocument since 0.96.1 (0.96.0 wrote it out here while the published
+/// schema did not carry `fleetSessions`). The constants below are those, under the names
+/// 0.94.0 and 0.96.0 gave them.
 namespace crowdy::domains {
+
+/// The most player ids one FleetSessionsAPI::playerChanges call names.
+inline constexpr std::size_t kPlayerChangesMaxUserIds = 1'000;
+
+/// Which of a player's things FleetSessionsAPI::readPlayer reads (0.98.0). The names are
+/// the ones a replication::FleetPlayerChanged notice uses, and a notice's `what` converts
+/// to this as it is: `groups` (teams and channels), `contacts` (contacts and blocks), `comm`
+/// (communication settings) and `appState`. By default: teams and channels, contacts and
+/// blocks, and app state; the communication settings only with `comm` true.
+struct FleetPlayerReadSelection {
+  bool groups = true;
+  bool contacts = true;
+  bool comm = false;
+  bool appState = true;
+
+  FleetPlayerReadSelection() = default;
+  FleetPlayerReadSelection(bool groups_, bool contacts_, bool comm_, bool appState_)
+      : groups(groups_), contacts(contacts_), comm(comm_), appState(appState_) {}
+  /// Read what a notice says changed, and nothing else.
+  FleetPlayerReadSelection(const replication::FleetPlayerChanged::What& what)  // NOLINT: implicit on purpose
+      : groups(what.groups), contacts(what.contacts), comm(what.comm), appState(what.appState) {}
+};
 
 class FleetSessionsAPI : public DomainBase {
  public:
@@ -57,6 +93,10 @@ class FleetSessionsAPI : public DomainBase {
 
   using Callback = std::function<void(graphql::GraphQLOutcome, FleetSessionResponse)>;
   using CloseCallback = std::function<void(graphql::GraphQLOutcome, bool closed)>;
+  using ListCallback =
+      std::function<void(graphql::GraphQLOutcome, std::vector<FleetSessionListing>)>;
+  using PlayerChangesCallback = std::function<void(graphql::GraphQLOutcome, PlayerChanges)>;
+  using PlayerReadCallback = std::function<void(graphql::GraphQLOutcome, FleetPlayerRead)>;
 
   static constexpr std::string_view kOpenFleetSessionDocument =
       gen::fleetSessions::kOpenFleetSessionIsolatedDocument;
@@ -64,6 +104,8 @@ class FleetSessionsAPI : public DomainBase {
       gen::fleetSessions::kRefreshFleetSessionIsolatedDocument;
   static constexpr std::string_view kCloseFleetSessionDocument =
       gen::fleetSessions::kCloseFleetSessionIsolatedDocument;
+  static constexpr std::string_view kFleetSessionsDocument =
+      gen::fleetSessions::kFleetSessionsIsolatedDocument;
 
   /// Open a fleet session in one of the organization's apps (`openFleetSession`), when the
   /// game server starts. The answer is the session's token and gameTokenId, when it expires
@@ -155,10 +197,16 @@ class FleetSessionsAPI : public DomainBase {
                     parsed(std::move(cb)));
   }
 
-  /// End a fleet session now (`closeFleetSession`), when its game server stops: the realtime
-  /// servers release the players it carries, and it no longer counts toward the
-  /// organization's sessions. True when a session was ended; false when there was none by
-  /// that id for this org token (already closed, or opened with another org token).
+  /// End a fleet session now (`closeFleetSession`): the realtime servers release the players
+  /// it carries, and it no longer counts toward the organization's sessions. True when a
+  /// session was ended; false when there was none by that id. Two callers:
+  ///
+  /// - A game server, when it stops, with the org token that opened the session. It ends its
+  ///   own session; for a session another org token opened the answer is false.
+  /// - An admin of the organization (Application API v2.95.0), with a session that holds
+  ///   `manage_players` as the client's bearer. It ends any session of the organization in
+  ///   that app, whichever org token opened it: find the session a killed server left open
+  ///   with list().
   bool close(std::string_view appId, std::string_view gameTokenId) const {
     return execUnwrap(kCloseFleetSessionDocument, sessionVars(appId, gameTokenId)).asBool();
   }
@@ -179,11 +227,233 @@ class FleetSessionsAPI : public DomainBase {
                std::move(cb));
   }
 
+  /// The organization's open fleet sessions (`fleetSessions`; 0.96.0, Application API
+  /// v2.95.0), oldest first within an app: each with its gameTokenId, its app, the id of the
+  /// org token that opened it, maxPlayers, and when it was opened, last refreshed and when
+  /// it expires. No answer carries a session's token. `appId` empty lists every app of the
+  /// organization.
+  ///
+  /// Use it to find the sessions that stopped servers left open: a session whose
+  /// refreshedAt is older than your servers' refresh interval belongs to a server that has
+  /// gone, and close() ends it. The list does not say whether a server is connected to a
+  /// session right now.
+  ///
+  /// Two callers: an org token with scope `fleet:session`, for its own organization (its app
+  /// list, if it has one, limits what it sees), or an admin of the organization with a
+  /// session that holds `manage_players`. Refused `SCOPE_MISSING` (the org token belongs to
+  /// another organization, or the app is not in its app list) or `FORBIDDEN`.
+  std::vector<FleetSessionListing> list(std::string_view orgId, std::string_view appId = {}) const {
+    return listingsOf(execUnwrap(kFleetSessionsDocument, listVars(orgId, appId)));
+  }
+  void listAsync(std::string_view orgId, std::string_view appId, ListCallback cb) const {
+    execUnwrapAsync(kFleetSessionsDocument, listVars(orgId, appId), {},
+                    [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+                      std::vector<FleetSessionListing> sessions;
+                      if (out.ok()) sessions = listingsOf(out.data);
+                      cb(std::move(out), std::move(sessions));
+                    });
+  }
+
+  /// The PlayerChanges document (0.98.0). Generated from operations/fleetSessions/ since
+  /// 0.98.1, the same bytes 0.98.0 wrote out here while the published schema did not carry
+  /// Application API v2.97.0.
+  static constexpr std::string_view kPlayerChangesDocument =
+      gen::fleetSessions::kPlayerChangesDocument;
+
+  /// When the things a game server keeps about its players last changed (`playerChanges`;
+  /// 0.98.0, Application API v2.97.0): for up to kPlayerChangesMaxUserIds players of one
+  /// app, when each player's teams and channels, contacts and blocks, communication
+  /// settings and app state last changed (PlayerChange).
+  ///
+  /// CALL IT EVERY FEW SECONDS FOR THE PLAYERS THE SERVER CARRIES, WITH `since` SET TO THE
+  /// LAST ANSWER'S `asOf`. When one of a player's times differs from the one you hold, read
+  /// that thing again with the player's app token (readPlayer() sends the reads as one
+  /// request). Without `since` (empty) the answer is every named player that has a time:
+  /// that is how a server starts, and a full check to run now and then.
+  ///
+  ///  - A player who is missing from the answer is one to keep as you have them: nothing
+  ///    changed since `since`, nothing has changed for the player in this app yet, or the
+  ///    id is not a player of this app.
+  ///  - A change can be answered more than once: `asOf` is behind the read, so that a
+  ///    change being saved during one call is in the next. Compare each time with the one
+  ///    you hold, and read again only when it differs.
+  ///
+  /// With a replication::FleetSession on realtime servers v0.52.0, a `playerChanged` notice
+  /// says the same a moment after the change. A notice can be lost, so this call is the
+  /// backstop behind it, and the one way to hear of a change on an older realtime server.
+  ///
+  /// Two callers: a game server, with an org token that holds the scope `fleet:session` and
+  /// whose organization owns the app, or an admin of that organization with a session that
+  /// holds `manage_players`. `userIds` are the players' user ids as decimal strings
+  /// (FleetCarryResult::userId); a repeated id is asked about once.
+  ///
+  /// More than kPlayerChangesMaxUserIds ids is refused before any request: blocking as a
+  /// graphql::CrowdyError with code "INVALID_ARGUMENT" (an empty result in a
+  /// CROWDY_NO_EXCEPTIONS build), async as an outcome with status Errc::InvalidArgument.
+  /// The message names the count and no id. Refused by the API: `FORBIDDEN` (the org token
+  /// lacks `fleet:session`, or the user does not hold `manage_players`), `SCOPE_MISSING`
+  /// (the app is not the token's organization's, or is outside the token's app list), and
+  /// HTTP 400 from an Application API before v2.97.0, which has no such field: keep your
+  /// periodic re-read of each player there.
+  PlayerChanges playerChanges(std::string_view appId, const std::vector<std::string>& userIds,
+                              std::string_view since = {}) const {
+    if (userIds.size() > kPlayerChangesMaxUserIds) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      throw graphql::CrowdyError("INVALID_ARGUMENT", tooManyPlayers(userIds.size()));
+#else
+      return {};
+#endif
+    }
+    return PlayerChanges::fromJson(
+        execUnwrap(kPlayerChangesDocument, playerChangesVars(appId, userIds, since), "PlayerChanges"));
+  }
+  void playerChangesAsync(std::string_view appId, const std::vector<std::string>& userIds,
+                          std::string_view since, PlayerChangesCallback cb) const {
+    if (userIds.size() > kPlayerChangesMaxUserIds) {
+      deliverAsync(refusedHere(tooManyPlayers(userIds.size())),
+                   [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable { cb(std::move(out), {}); });
+      return;
+    }
+    execUnwrapAsync(kPlayerChangesDocument, playerChangesVars(appId, userIds, since), "PlayerChanges",
+                    [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+                      PlayerChanges changes;
+                      if (out.ok()) changes = PlayerChanges::fromJson(out.data);
+                      cb(std::move(out), std::move(changes));
+                    });
+  }
+
+  /// Read what a game server keeps about one player, as ONE request sent with that player's
+  /// app token (0.98.0): the player's teams and channels (`myTeams`, `myChannels`), contacts
+  /// and blocks (`myContacts`, `myBlocks`) and app state (`userAppState`), and on request
+  /// the communication settings (`myCommSettings`). They are fields of one query, so one
+  /// HTTP request carries them all. It needs no newer Application API than the single
+  /// reads.
+  ///
+  /// Use it when a player joins, when playerChanges() answers a time that differs from the
+  /// one you hold, and on a `playerChanged` notice of replication::FleetSession. Pass
+  /// `what` to read only what changed: a notice's `what` can be passed as it is.
+  ///
+  /// THE REQUEST CARRIES THE PLAYER'S TOKEN AND NOT THE CLIENT'S OWN. The client keeps its
+  /// own bearer (the org token, on a game server), and nothing is stored. `playerToken` is
+  /// the app token `mintManagedPlayerToken`, `exchangeManagedPlayerAssertion` or
+  /// `refreshAppToken` answered for this player and app. The Application API refuses any
+  /// other kind of token for these reads: `UNAUTHENTICATED` for a token that expired or was
+  /// revoked, `FORBIDDEN` for a player without access to the app.
+  ///
+  /// An empty token, or a selection of nothing, is refused before any request, as
+  /// playerChanges() refuses too many ids. The message never shows the token.
+  FleetPlayerRead readPlayer(std::string_view appId, std::string_view playerToken,
+                             const FleetPlayerReadSelection& what = {}) const {
+    if (const char* why = readRefusal(playerToken, what)) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      throw graphql::CrowdyError("INVALID_ARGUMENT", why);
+#else
+      return {};
+#endif
+    }
+    graphql::RequestOptions options;
+    options.bearer = std::string(playerToken);
+    return playerReadOf(gql_->request(gen::fleetSessions::kFleetPlayerReadIsolatedDocument,
+                                      playerReadVars(appId, what),
+                                      gen::fleetSessions::kFleetPlayerReadOperationName, options),
+                        what);
+  }
+  void readPlayerAsync(std::string_view appId, std::string_view playerToken,
+                       const FleetPlayerReadSelection& what, PlayerReadCallback cb) const {
+    if (const char* why = readRefusal(playerToken, what)) {
+      deliverAsync(refusedHere(why),
+                   [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable { cb(std::move(out), {}); });
+      return;
+    }
+    graphql::RequestOptions options;
+    options.bearer = std::string(playerToken);
+    auto scope = asyncScope_;
+    gql_->requestAsync(gen::fleetSessions::kFleetPlayerReadIsolatedDocument, playerReadVars(appId, what),
+                       gen::fleetSessions::kFleetPlayerReadOperationName, options,
+                       [scope, what, cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+                         scope->run([&] {
+                           FleetPlayerRead read;
+                           if (out.ok()) read = playerReadOf(out.data, what);
+                           cb(std::move(out), std::move(read));
+                         });
+                       });
+  }
+
  private:
+  static std::string tooManyPlayers(std::size_t count) {
+    return "playerChanges names at most " + std::to_string(kPlayerChangesMaxUserIds) +
+           " players a call, and was given " + std::to_string(count);
+  }
+  static graphql::GraphQLOutcome refusedHere(std::string why) {
+    graphql::GraphQLOutcome out;
+    out.status = Errc::InvalidArgument;
+    out.kind = graphql::GraphQLErrorKind::Protocol;
+    out.errorMessage = std::move(why);
+    return out;
+  }
+  static graphql::JVal playerChangesVars(std::string_view appId, const std::vector<std::string>& userIds,
+                                         std::string_view since) {
+    graphql::JVal vars;
+    vars["appId"] = appId;
+    std::vector<graphql::JVal> ids;
+    ids.reserve(userIds.size());
+    for (const std::string& id : userIds) ids.emplace_back(id);
+    vars["userIds"] = graphql::JVal(std::move(ids));
+    // Sent only when given: without it the answer is every named player that has a time.
+    if (!since.empty()) vars["since"] = since;
+    return vars;
+  }
+  /// Why a read is refused here, or null. What was given where a token belongs is
+  /// described and never shown: the message would otherwise be logged with it.
+  static const char* readRefusal(std::string_view playerToken, const FleetPlayerReadSelection& what) {
+    if (playerToken.empty()) return "readPlayer takes the player's app token, and was given an empty string";
+    if (!what.groups && !what.contacts && !what.comm && !what.appState)
+      return "readPlayer was asked to read nothing: set groups, contacts, comm or appState";
+    return nullptr;
+  }
+  static graphql::JVal playerReadVars(std::string_view appId, const FleetPlayerReadSelection& what) {
+    graphql::JVal vars;
+    vars["appId"] = appId;
+    vars["groups"] = graphql::JVal(what.groups);
+    vars["contacts"] = graphql::JVal(what.contacts);
+    vars["comm"] = graphql::JVal(what.comm);
+    vars["appState"] = graphql::JVal(what.appState);
+    return vars;
+  }
+  static FleetPlayerRead playerReadOf(const graphql::Json& data, const FleetPlayerReadSelection& what) {
+    FleetPlayerRead read;
+    read.groups = what.groups;
+    read.contacts = what.contacts;
+    read.comm = what.comm;
+    read.appState = what.appState;
+    if (what.groups) {
+      read.teams = data["myTeams"];
+      read.channels = data["myChannels"];
+    }
+    if (what.contacts) {
+      read.contactList = data["myContacts"];
+      read.blocks = data["myBlocks"];
+    }
+    if (what.comm) read.commSettings = data["myCommSettings"];
+    if (what.appState) read.state = data["userAppState"];
+    return read;
+  }
   static graphql::JVal openVars(std::string_view appId) {
     graphql::JVal vars;
     vars["input"]["appId"] = appId;
     return vars;
+  }
+  static graphql::JVal listVars(std::string_view orgId, std::string_view appId) {
+    graphql::JVal vars;
+    vars["orgId"] = orgId;
+    if (!appId.empty()) vars["appId"] = appId;
+    return vars;
+  }
+  static std::vector<FleetSessionListing> listingsOf(const graphql::Json& answer) {
+    std::vector<FleetSessionListing> sessions;
+    if (!answer.isArray()) return sessions;
+    answer.forEach([&](graphql::Json entry) { sessions.push_back(FleetSessionListing::fromJson(entry)); });
+    return sessions;
   }
   static graphql::JVal sessionVars(std::string_view appId, std::string_view gameTokenId) {
     graphql::JVal vars;

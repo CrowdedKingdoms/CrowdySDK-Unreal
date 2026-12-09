@@ -464,6 +464,37 @@ inline Result<GenericErrorView> parseGenericError(Bytes datagram) {
   return GenericErrorView{datagram[1], static_cast<ErrorCode>(datagram[2])};
 }
 
+/// A refusal of one send (GENERIC_ERROR_MESSAGE, 3) as a fleet session is sent it, in
+/// either of its forms.
+struct FleetRefusalView {
+  std::uint8_t sequence;
+  ErrorCode code;
+  /// True for the 11-byte form, which names what the refused message was sent for.
+  bool named;
+  /// The named form only: the game token id in the tail of the refused message, a carried
+  /// player's, or 0 when the message was sent under the session's own id. 0 for the
+  /// three-byte form, which says nothing of it: read `named` first.
+  std::int64_t playerGameTokenId;
+};
+
+/// Read a refusal a fleet session was sent. The length says which form it is, so a reader
+/// never guesses: 3 bytes, [3][sequence][errorCode], from a server before v0.52.0, to a
+/// session that did not set ClientCapability::kFleetNamedRefusal, and from any server until
+/// the session's capabilities have arrived; 11 bytes, the same followed by [8B player
+/// gameTokenId], otherwise. Malformed for any other length. This does not verify, and a
+/// refusal has no HMAC of its own: it is as good as the bundle it came in. READ THE ID ONLY
+/// OF A REFUSAL THAT VERIFIED: in one that did not, it is whatever its sender wrote.
+/// CrowdyJS `parseFleetRefusal`.
+inline Result<FleetRefusalView> parseFleetRefusal(Bytes frame) {
+  if (frame.empty() || frame[0] != static_cast<std::uint8_t>(MessageType::GenericError))
+    return Errc::Malformed;
+  if (frame.size() == kGenericErrorSize)
+    return FleetRefusalView{frame[1], static_cast<ErrorCode>(frame[2]), false, 0};
+  if (frame.size() != kNamedGenericErrorSize) return Errc::Malformed;
+  return FleetRefusalView{frame[1], static_cast<ErrorCode>(frame[2]), true,
+                          le::readI64(frame.data() + kGenericErrorSize)};
+}
+
 /// Verify a COMMAND_RECONNECT frame: HMAC-SHA256 over the single type byte, keyed on this
 /// client's game token, as the server and the game API's UDP proxy compute it (before 0.81.0
 /// this appended the token to the message, so no server's frame ever verified). Unverified
@@ -603,7 +634,7 @@ inline Result<std::size_t> encodeFleetReleasePayload(std::int64_t playerGameToke
   return fleet::kReleasePayloadSize;
 }
 
-/// Verify a fleet session's server frame (51, 52 or 53) in the form that carries its own
+/// Verify a fleet session's server frame (51, 52, 53 or 61) in the form that carries its own
 /// HMAC: alone in its datagram, or a member of a MESSAGE_BUNDLE (2). The last 32 bytes are
 /// HMAC-SHA256(key = the fleet token, message = every byte before them, from the type byte
 /// on, followed by the fleet token's 64 octets). Returns the frame without its HMAC, for the
@@ -619,7 +650,8 @@ inline Result<Bytes> verifyFleetFrame(const core::ICrypto& crypto, Bytes message
   const std::uint8_t type = message[0];
   if (type != static_cast<std::uint8_t>(MessageType::FleetCarryResult) &&
       type != static_cast<std::uint8_t>(MessageType::FleetReleased) &&
-      type != static_cast<std::uint8_t>(MessageType::FleetDelivery))
+      type != static_cast<std::uint8_t>(MessageType::FleetDelivery) &&
+      type != static_cast<std::uint8_t>(MessageType::FleetPlayerChanged))
     return Errc::Malformed;
   const Status cryptoStatus = crypto.availability();
   if (!cryptoStatus.ok()) return cryptoStatus.code;
@@ -667,6 +699,25 @@ inline Result<FleetReleasedView> parseFleetReleased(Bytes frame) {
     return Errc::Malformed;
   const std::uint8_t* b = frame.data();
   return FleetReleasedView{le::readI64(b + 1), b[9]};
+}
+
+struct FleetPlayerChangedView {
+  std::int64_t playerGameTokenId;
+  /// FleetPlayerChange bits, never 0. Bits this build does not know are kept.
+  std::uint8_t what;
+};
+
+/// Parse a FLEET_PLAYER_CHANGED (61) without its HMAC: [type][8B player gameTokenId][1B
+/// what], 10 bytes exactly (realtime servers v0.52.0). Malformed for a frame that is not
+/// one, for any other length, and for a `what` of 0, which the realtime servers never send.
+/// This does not verify. CrowdyJS `parseFleetPlayerChanged`.
+inline Result<FleetPlayerChangedView> parseFleetPlayerChanged(Bytes frame) {
+  if (frame.size() != fleet::kPlayerChangedSize ||
+      frame[0] != static_cast<std::uint8_t>(MessageType::FleetPlayerChanged))
+    return Errc::Malformed;
+  const std::uint8_t* b = frame.data();
+  if (b[9] == 0) return Errc::Malformed;
+  return FleetPlayerChangedView{le::readI64(b + 1), b[9]};
 }
 
 /// A parsed FLEET_DELIVERY (53). `notification` points into the original buffer.

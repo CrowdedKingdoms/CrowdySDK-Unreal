@@ -24,6 +24,7 @@ THIRD_PARTY_INCLUDES_START
 #include "crowdy/domains/exec.hpp"
 #include "crowdy/domains/portal.hpp"
 #include "crowdy/domains/types.hpp"
+#include "crowdy/domains/world_data.hpp"
 #include "crowdy/generated/operations.hpp"
 #include "crowdy/graphql/auth_state.hpp"
 #include "crowdy/graphql/estate.hpp"
@@ -1573,6 +1574,25 @@ namespace
 		return Next.fetch_add(1, std::memory_order_relaxed);
 	}
 
+	// The stored-edits reads go without `completeThrough`, which nothing here reads and an Application API before v2.97.0 refuses.
+	std::string_view VoxelsDocument(const std::string& Op)
+	{
+		using crowdy::domains::VoxelsAPI;
+		if (Op == "ListVoxelUpdatesByDistance")
+		{
+			return VoxelsAPI::kListVoxelUpdatesByDistanceFallbackDocument;
+		}
+		if (Op == "ListVoxelUpdatesByDistanceCells")
+		{
+			return VoxelsAPI::kListVoxelUpdatesByDistanceCellsFallbackDocument;
+		}
+		if (Op == "ListVoxelUpdatesByDistanceCellsTimed")
+		{
+			return VoxelsAPI::kListVoxelUpdatesByDistanceCellsTimedFallbackDocument;
+		}
+		return crowdy::gen::voxels::documentFor(Op);
+	}
+
 	// The single-operation document to send, out of the generated operation sets. An operation the domain does not
 	// define resolves to an empty view, which the caller refuses rather than sending a guessed document.
 	//
@@ -1598,7 +1618,7 @@ namespace
 		case ECrowdyCppApiDomain::State:         return state::documentFor(Op);
 		case ECrowdyCppApiDomain::Host:          return host::documentFor(Op);
 		case ECrowdyCppApiDomain::Chunks:        return chunks::documentFor(Op);
-		case ECrowdyCppApiDomain::Voxels:        return voxels::documentFor(Op);
+		case ECrowdyCppApiDomain::Voxels:        return VoxelsDocument(Op);
 		case ECrowdyCppApiDomain::Actors:        return actors::documentFor(Op);
 		case ECrowdyCppApiDomain::ServerStatus:  return serverStatus::documentFor(Op);
 		case ECrowdyCppApiDomain::Teleport:      return teleport::documentFor(Op);

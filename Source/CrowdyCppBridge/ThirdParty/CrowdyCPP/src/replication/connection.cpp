@@ -428,7 +428,9 @@ Result<std::uint8_t> Connection::sendLongSpatial(MessageType type, const Spatial
              notPresentCount_.load(std::memory_order_relaxed) != 0) [[unlikely]] {
     noteActorUpdateSent(player, p);
   }
-  if (fleet_ && fleet_->sent) fleet_->sent(params.sequence, player);
+  if (fleet_ && fleet_->sent)
+    fleet_->sent(params.sequence, player, type,
+                 type == MessageType::ClientActorHeartbeat ? &p : nullptr);
   return params.sequence;
 }
 
@@ -758,7 +760,8 @@ Result<std::uint8_t> Connection::sendChannelRequest(MessageType type, std::int64
   if (!st.ok()) return st.code;
   noteGameplaySend(type, SpatialSend{});
   if (fleet_ && fleet_->sent)
-    fleet_->sent(params.sequence, params.gameTokenId != creds.gameTokenId ? params.gameTokenId : 0);
+    fleet_->sent(params.sequence, params.gameTokenId != creds.gameTokenId ? params.gameTokenId : 0,
+                 type, nullptr);
   return params.sequence;
 }
 
@@ -797,7 +800,8 @@ Result<std::uint8_t> Connection::sendRangedChannelMessageAs(Sender as, std::int6
   if (!st.ok()) return st.code;
   noteGameplaySend(MessageType::ChannelMessageRangedRequest, SpatialSend{});
   if (fleet_ && fleet_->sent)
-    fleet_->sent(params.sequence, params.gameTokenId != creds.gameTokenId ? params.gameTokenId : 0);
+    fleet_->sent(params.sequence, params.gameTokenId != creds.gameTokenId ? params.gameTokenId : 0,
+                 MessageType::ChannelMessageRangedRequest, nullptr);
   return params.sequence;
 }
 
@@ -907,16 +911,43 @@ Result<std::uint8_t> Connection::sendHeartbeatAs(Sender as, const wire::ChunkCoo
 // Receive path
 // ---------------------------------------------------------------------------
 
+#if defined(_MSC_VER)
+#define CROWDY_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define CROWDY_NOINLINE __attribute__((noinline))
+#else
+#define CROWDY_NOINLINE
+#endif
+
+namespace {
+
+// Whether a GENERIC_ERROR_MESSAGE is one a connection reads: 3 bytes, or for a fleet session
+// 3 or 11 (realtime servers v0.52.0). OUT OF LINE ON PURPOSE. A refusal is rare, and with
+// this test written inline in handleDatagram every received message cost about 30 ns more
+// (0.98.0: 7% on plain bundles, 9% on signed ones, benchmarks/README.md "bench_receive
+// (0.98.1)"). The branch is never taken by an actor update; the cost was in the code the
+// compiler made for the per-message path around it.
+CROWDY_NOINLINE bool refusalWellFormed(bool fleet, Bytes message) {
+  return fleet ? wire::parseFleetRefusal(message).ok() : wire::parseGenericError(message).ok();
+}
+
+}  // namespace
+
 bool Connection::admitFleetFrame(Bytes& message, bool signedBundle, const Credentials& creds,
                                  std::int64_t now) {
   const std::uint8_t type = message[0];
   const wire::Token64& token = creds.token;
-  // A fleet session's three frames. Inside a signed bundle the bundle's HMAC, checked
+  // A fleet session's frames. Inside a signed bundle the bundle's HMAC, checked
   // above, vouches for them. Anywhere else (alone, or in a plain bundle) each is
   // followed by its own HMAC, which is checked and taken off here; what is queued is
   // the frame without it, so the largest datagram (1,242 bytes) queues as 1,210.
   Errc verdict = Errc::Ok;
-  if (!signedBundle) {
+  if (!signedBundle && type == static_cast<std::uint8_t>(MessageType::FleetPlayerChanged) &&
+      message.size() <= wire::kHmacTagSize) {
+    // A notice too short to hold an HMAC came without one: nothing shows the realtime
+    // server sent it (the wire contract's fixture counts it with the HMAC failures).
+    verdict = Errc::HmacMismatch;
+  } else if (!signedBundle) {
     const auto frame = wire::verifyFleetFrame(crypto_, message, token, creds.mac.get());
     if (frame.ok()) {
       message = frame.value();
@@ -931,6 +962,9 @@ bool Connection::admitFleetFrame(Bytes& message, bool signedBundle, const Creden
     verdict = wire::parseFleetCarryResult(message).error();
   } else if (type == static_cast<std::uint8_t>(MessageType::FleetReleased)) {
     verdict = wire::parseFleetReleased(message).error();
+  } else if (type == static_cast<std::uint8_t>(MessageType::FleetPlayerChanged)) {
+    // 10 bytes exactly, with a `what` that is not 0 (realtime servers v0.52.0).
+    verdict = wire::parseFleetPlayerChanged(message).error();
   } else {
     // The notification inside is what a player's own session would have been sent, in
     // its unsigned form: nothing here is taken on its own word.
@@ -1114,7 +1148,11 @@ void Connection::handleDatagram(Bytes datagram) {
 
     Event e;
     if (type == static_cast<std::uint8_t>(MessageType::GenericError)) {
-      if (!wire::parseGenericError(message).ok()) {
+      // A fleet session is sent a refusal in 3 bytes or, from realtime servers v0.52.0 when
+      // it asked, in 11 (the last 8 the game token id the refused message named). It reads
+      // both lengths at any time and nothing else: the length says which form it is. A
+      // player's connection is only ever sent three bytes and reads them as before.
+      if (!refusalWellFormed(static_cast<bool>(fleet_), message)) {
         std::lock_guard lock(statsMutex_);
         ++stats_.malformed;
         return;
@@ -1134,8 +1172,9 @@ void Connection::handleDatagram(Bytes datagram) {
       return;
     } else if (fleet_ && (type == static_cast<std::uint8_t>(MessageType::FleetCarryResult) ||
                           type == static_cast<std::uint8_t>(MessageType::FleetReleased) ||
-                          type == static_cast<std::uint8_t>(MessageType::FleetDelivery))) {
-      // A fleet session's three frames, read out of line: a player's connection is never
+                          type == static_cast<std::uint8_t>(MessageType::FleetDelivery) ||
+                          type == static_cast<std::uint8_t>(MessageType::FleetPlayerChanged))) {
+      // A fleet session's own frames, read out of line: a player's connection is never
       // sent one, and its path through here stays as short as it was before them.
       if (!admitFleetFrame(message, signedBundle, creds, now)) return;
       e.kind = Event::Kind::Fleet;
@@ -1512,6 +1551,19 @@ std::size_t Connection::poll(std::size_t maxEvents) {
       case Event::Kind::Error: {
         auto err = wire::parseGenericError(message);
         if (err.ok()) {
+          // The named form (realtime servers v0.52.0, a fleet session only). Its id is read
+          // only when the frame verified: an unverified one is handled exactly as the three
+          // bytes it starts with, since anyone who can reach the socket could have written
+          // any id after them.
+          bool named = false;
+          std::int64_t namedPlayer = 0;
+          if (fleet_ && message.size() == wire::kNamedGenericErrorSize) {
+            fleet_->namedRefusalsReceived.fetch_add(1, std::memory_order_relaxed);
+            if (e.verified) {
+              named = true;
+              namedPlayer = wire::parseFleetRefusal(message)->playerGameTokenId;
+            }
+          }
           // To a fleet session the frame answers one send for a carried player and is about
           // that player's token (the fleet token's own expiry is a signed
           // COMMAND_SESSION_RELEASED, reason 2): it changes nothing here, whatever its code,
@@ -1539,14 +1591,23 @@ std::size_t Connection::poll(std::size_t maxEvents) {
           // makes one report for the actor and the place. Nothing else here changes on it,
           // whatever sent it. A fleet session decides for itself which refusal names a
           // player (FleetSession::onGenericError), so it makes its own reports.
-          const std::optional<KeepaliveSent> keepalive = keepaliveAnswered(err->sequence);
+          //
+          // A named refusal says whose message it answers, so the session judges it from
+          // that player's own sends and not by the sequence number alone
+          // (FleetSession::onNamedError, which also counts a refused heartbeat).
+          const std::optional<KeepaliveSent> keepalive =
+              named ? std::nullopt : keepaliveAnswered(err->sequence);
           const bool notPresent = keepalive && err->code == wire::ErrorCode::Unauthorized;
           if (notPresent) {
             std::lock_guard lock(statsMutex_);
             ++stats_.keepalivesRefused;
           }
-          if (handlers.genericError)
-            handlers.genericError({err->sequence, err->code, e.verified, keepalive.has_value()});
+          if (handlers.genericError) {
+            GenericError refusal{err->sequence, err->code, e.verified, keepalive.has_value()};
+            refusal.named = named;
+            refusal.playerGameTokenId = namedPlayer;
+            handlers.genericError(refusal);
+          }
           if (notPresent && !fleet_) {
             const auto report = keepaliveRefused(*keepalive, err->sequence, e.verified);
             if (report && handlers.notPresent) handlers.notPresent(*report);

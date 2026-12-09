@@ -171,7 +171,7 @@ public:
 	/** Sends every whole frame Samples completes; a remainder waits for the next push. */
 	void Push(TConstArrayView<int16> Samples);
 
-	/** Ends the talk spurt and drops a partial frame. */
+	/** Ends the talk spurt, sending a partial frame padded with silence as its last. */
 	void End();
 
 	bool IsInSpurt() const { return Gate.IsInSpurt(); }

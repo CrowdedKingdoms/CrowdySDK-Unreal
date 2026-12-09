@@ -61,6 +61,33 @@ bool ExecReply::rateLimited() const {
          (status == ExecStatus::Busy && std::string_view(payload).substr(0, kRateLimited.size()) == kRateLimited);
 }
 
+namespace {
+
+/// Whether a refusal's message starts with `code` and a colon. The sentence after the colon
+/// is the gateway's to change, so nothing else of it is read.
+bool startsWithCode(std::string_view message, std::string_view code) {
+  return message.size() > code.size() && message.substr(0, code.size()) == code && message[code.size()] == ':';
+}
+
+}  // namespace
+
+bool ExecReply::passRequired() const {
+  return status == ExecStatus::Denied && startsWithCode(payload, kExecPassRequiredCode);
+}
+
+bool ExecReply::passInvalid() const {
+  return status == ExecStatus::Denied && startsWithCode(payload, kExecPassInvalidCode);
+}
+
+bool ExecReply::startFailed() const {
+  // The code, a colon and a space, on `Unavailable` and on nothing else (ck-exec 0.28.0).
+  const std::string_view message(payload);
+  const std::string_view code = kExecStartFailedCode;
+  return status == ExecStatus::Unavailable && message.size() >= code.size() + 2 &&
+         message.substr(0, code.size()) == code && message[code.size()] == ':' &&
+         message[code.size() + 1] == ' ';
+}
+
 bool ExecReply::platformBusy() const {
   // The message a refused connect call leaves (dialFailureMessage): "no host for this app:
   // PLATFORM_BUSY, retry in N ms: ...".
@@ -128,6 +155,16 @@ Result<std::string> encode(const ClientFrame& f) {
   if (f.kind == K::Ping) {
     out.push_back(static_cast<char>(0x04));
     putU32(out, f.rid);
+    return out;
+  }
+  if (f.kind == K::Vouch) {
+    // vouch: rid:u32 player:u64 pass:str16, and nothing after the pass. A host does not
+    // decode a longer pass and ends the session, so one is never encoded.
+    if (f.payload.size() > kExecPlayerPassMaxBytes) return Errc::InvalidArgument;
+    out.push_back(static_cast<char>(0x06));
+    putU32(out, f.rid);
+    putU64(out, f.player);
+    if (!putStr16(out, f.payload)) return Errc::InvalidArgument;
     return out;
   }
   out.push_back(static_cast<char>(f.kind == K::Call        ? 0x01
@@ -295,6 +332,11 @@ std::optional<std::string> execGatewayRefusal(std::string_view gameApiUrl, std::
   if (scheme.empty() || !gateway) return "it is not an absolute URL";
   if (scheme != "ws" && scheme != "wss") return scheme + ": is not a WebSocket scheme";
   if (hasUserinfo(gatewayUrl)) return "it carries credentials";
+  // The same refusal graphql::whyNotFollow makes, by the same function (0.96.1): the estate
+  // check below compares the gateway's host as it is written, and a WebSocket stack may
+  // decode a percent sign or convert a name outside ASCII before it dials. The connect token
+  // rides in the query string to whatever is dialed.
+  if (auto why = graphql::whyHostNotPlain(gatewayUrl)) return why;
   const std::string apiScheme = schemeOf(gameApiUrl);
   const auto api = graphql::estateHostname(gameApiUrl);
   // The value is described and never shown: a URL that is not absolute can still carry
@@ -367,7 +409,10 @@ using Clock = std::chrono::steady_clock;
 using Kind = exec_wire::ClientFrame::Kind;
 
 /// A call, the server's own or one it makes for a player: the two frames a lost connection
-/// or a `Moved` reply sends again once.
+/// or a `Moved` reply sends again once. A vouch is not one of them, on purpose: a host
+/// before ck-exec 0.27.0 ends the session that sends it, and sending it again would end the
+/// next session too. The connection that follows has been shown no pass anyway, so the
+/// game server vouches again there.
 bool isCall(Kind kind) { return kind == Kind::Call || kind == Kind::CallAs; }
 
 class ExecConnection::Impl : public std::enable_shared_from_this<Impl> {
@@ -498,6 +543,65 @@ class ExecConnection::Impl : public std::enable_shared_from_this<Impl> {
     return ws_ && open_;
   }
 
+  /// For a log: what CrowdyJS's toJSON shows, and nothing that is a credential. The host is
+  /// the gateway's own name for itself; the endpoint's URL and token are not read.
+  std::string describe() const {
+    std::lock_guard lock(mu_);
+    std::string out = "ExecConnection{host=";
+    out += serverText(endpoint_.host, 255);
+    out += server_ ? ", server=true" : ", server=false";
+    out += (ws_ && open_) ? ", open=true" : ", open=false";
+    out += closed_ ? ", closed=true" : ", closed=false";
+    out += ", subscriptions=" + std::to_string(subs_.size()) + "}";
+    return out;
+  }
+
+  /// `text` with this connection's connect token taken out of it. What a transport or a
+  /// gateway says of a failed connection becomes lastFailure() and the reply of every
+  /// waiting call, which a game logs; the URL the transport was handed ends in the token,
+  /// and a transport's error may quote that URL.
+  ///
+  /// The token is found in every form a URL can carry it in: each of its bytes as it is,
+  /// or percent-encoded with hex digits of either case, in any mix. This SDK sends the
+  /// upper-case form; a proxy or a gateway that rewrites or logs the URL may hand back
+  /// lower-case digits (`%2f`), or encode a byte this SDK left alone.
+  std::string withoutTokenLocked(std::string text) const {
+    static constexpr std::string_view kPlaceholder = "[connect token]";
+    const std::string& token = endpoint_.token;
+    if (token.empty()) return text;
+    const auto hex = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    };
+    // Where a copy of the token that starts at `from` ends, or npos when none starts there.
+    const auto endOfToken = [&](std::size_t from) -> std::size_t {
+      std::size_t at = from;
+      for (const char byte : token) {
+        if (at < text.size() && text[at] == byte) {
+          at += 1;
+        } else if (at + 2 < text.size() && text[at] == '%' && hex(text[at + 1]) >= 0 && hex(text[at + 2]) >= 0 &&
+                   static_cast<char>(hex(text[at + 1]) * 16 + hex(text[at + 2])) == byte) {
+          at += 3;
+        } else {
+          return std::string::npos;
+        }
+      }
+      return at;
+    };
+    for (std::size_t at = 0; at < text.size();) {
+      const std::size_t end = endOfToken(at);
+      if (end == std::string::npos) {
+        at += 1;
+        continue;
+      }
+      text.replace(at, end - at, kPlaceholder);
+      at += kPlaceholder.size();  // past the placeholder: it is never read as a token
+    }
+    return text;
+  }
+
   std::optional<ExecReply> lastFailure() const {
     std::lock_guard lock(mu_);
     return lastFailure_;
@@ -551,14 +655,34 @@ class ExecConnection::Impl : public std::enable_shared_from_this<Impl> {
   /// connection as it answers an unknown frame, so one made there is refused here.
   void requestAs(exec_wire::ClientFrame frame, ExecReplyCallback done, long timeoutMs) {
     if (!server_) {
-      if (done) {
-        deliver({[done] {
-          done(ExecReply{ExecStatus::Denied,
-                         "callAs needs a server connection (ExecConnection::openAsServer or connectAsServer)"});
-        }});
-      }
+      refuse(std::move(done), "callAs needs a server connection (ExecConnection::openAsServer or connectAsServer)");
       return;
     }
+    request(std::move(frame), std::move(done), false, timeoutMs);
+  }
+
+  /// A player's pass, shown on a server connection. Only ever called by the game server
+  /// (ExecConnection::vouch): nothing in this class sends the frame by itself, because a
+  /// host before ck-exec 0.27.0 ends the session that sends it.
+  void vouch(std::uint64_t player, std::string pass, ExecReplyCallback done, long timeoutMs) {
+    if (!server_) {
+      refuse(std::move(done), "vouch needs a server connection (ExecConnection::openAsServer or connectAsServer)");
+      return;
+    }
+    // Refused here with the gateway's own code, so the caller reads one thing
+    // (ExecReply::passInvalid()). A host would end the session over the long one.
+    if (pass.empty()) {
+      refuse(std::move(done), std::string(kExecPassInvalidCode) + ": there is no pass to show; nothing was sent");
+      return;
+    }
+    if (pass.size() > kExecPlayerPassMaxBytes) {
+      refuse(std::move(done), std::string(kExecPassInvalidCode) + ": the pass is longer than " +
+                                  std::to_string(kExecPlayerPassMaxBytes) +
+                                  " bytes, which no player pass is; nothing was sent");
+      return;
+    }
+    exec_wire::ClientFrame frame{Kind::Vouch, 0, {}, {}, {}, std::move(pass)};
+    frame.player = player;
     request(std::move(frame), std::move(done), false, timeoutMs);
   }
 
@@ -593,6 +717,12 @@ class ExecConnection::Impl : public std::enable_shared_from_this<Impl> {
         fn();
       }
     }
+  }
+
+  /// A request refused here, with nothing sent: `Denied` and why, delivered as a reply is.
+  void refuse(ExecReplyCallback done, std::string why) {
+    if (!done) return;
+    deliver({[done = std::move(done), why = std::move(why)] { done(ExecReply{ExecStatus::Denied, why}); }});
   }
 
   void sendLocked(std::uint32_t rid) {
@@ -707,7 +837,11 @@ class ExecConnection::Impl : public std::enable_shared_from_this<Impl> {
         ws = transport_ ? transport_->createConnection(req) : nullptr;
         if (!ws) {
           dialing_ = false;
-          attemptFailedLocked(run, Errc::NotConnected, "no WebSocket transport");
+          attemptFailedLocked(run, Errc::NotConnected,
+                              transport_ ? "the WebSocket transport made no connection"
+                                         : "no WebSocket transport: this program runs with a libcurl that has no "
+                                           "WebSocket support (graphql::curlWebSocketTransportAvailable()), and "
+                                           "ClientConfig::webSocketTransport is not set");
         } else {
           gen = ++gen_;
           ws_ = ws;
@@ -867,14 +1001,17 @@ class ExecConnection::Impl : public std::enable_shared_from_this<Impl> {
       open_ = false;
       dialing_ = false;
       reconnectDue_ = false;
-      const std::string why = reason.empty() ? "the host ended the session: access ended" : reason;
+      // What the gateway said, without the connect token: for the listeners too, whose
+      // handler is where an application logs why a player's session ended.
+      const std::string said = withoutTokenLocked(reason);
+      const std::string why = said.empty() ? "the host ended the session: access ended" : said;
       lastFailure_ = ExecReply{ExecStatus::Denied, why};
       failAllLocked(run, why, ExecStatus::Denied);
       for (auto& w : waiters_) run.push_back([w] { w(Errc::Rejected); });
       waiters_.clear();
       for (const auto& entry : accessEndedListeners_) {
         const auto& l = entry.second;
-        run.push_back([l, reason] { l(reason); });
+        run.push_back([l, said] { l(said); });
       }
     }
     cv_.notify_all();
@@ -883,9 +1020,10 @@ class ExecConnection::Impl : public std::enable_shared_from_this<Impl> {
 
   /// The current connection is gone (or being left): requeue or fail what was in
   /// flight on it, and reconnect. A later event from it is ignored.
-  void loseLocked(std::vector<std::function<void()>>& run, ExecStatus status, const std::string& why,
+  void loseLocked(std::vector<std::function<void()>>& run, ExecStatus status, const std::string& said,
                   bool immediately) {
     {
+      const std::string why = withoutTokenLocked(said);
       const bool wasOpen = open_;
       ws_.reset();
       open_ = false;
@@ -1145,6 +1283,10 @@ void ExecConnection::callAsRaw(std::uint64_t player, std::string nodeType, std::
   impl_->requestAs(std::move(frame), std::move(done), timeoutMs);
 }
 
+void ExecConnection::vouch(std::uint64_t player, std::string pass, ExecReplyCallback done, long timeoutMs) {
+  impl_->vouch(player, std::move(pass), std::move(done), timeoutMs);
+}
+
 void ExecConnection::callAs(std::uint64_t player, std::string nodeType, std::string key, std::string method,
                             const graphql::JVal& args, ExecReplyCallback done, long timeoutMs) {
   std::string payload = graphql::Json::parse(args.dump()).toMsgpack();
@@ -1173,6 +1315,8 @@ std::uint64_t ExecConnection::onAccessEnded(std::function<void(std::string)> lis
 void ExecConnection::removeListener(std::uint64_t id) { impl_->removeListener(id); }
 
 std::string ExecConnection::host() const { return impl_->host(); }
+
+std::string ExecConnection::describe() const { return impl_->describe(); }
 
 bool ExecConnection::connected() const { return impl_->connected(); }
 
@@ -1444,6 +1588,23 @@ graphql::JVal activateVariables(const std::string& appId, int version) {
   return vars;
 }
 
+graphql::JVal callAsPolicyInput(const std::string& appId, bool requiresPass) {
+  graphql::JVal vars;
+  vars["input"]["appId"] = graphql::JVal(appId);
+  vars["input"]["requiresPass"] = graphql::JVal(requiresPass);
+  return vars;
+}
+
+graphql::JVal instancesVariables(const std::string& appId, const ExecInstancesFilter& filter) {
+  // A filter is sent only when it is set: a null would mean the same, and an older
+  // Application API has no such argument to give it to.
+  graphql::JVal vars = appVariables(appId);
+  if (filter.heldBack) vars["heldBack"] = graphql::JVal(*filter.heldBack);
+  if (!filter.nodeType.empty()) vars["nodeType"] = graphql::JVal(filter.nodeType);
+  if (filter.key) vars["key"] = graphql::JVal(*filter.key);
+  return vars;
+}
+
 graphql::JVal enabledVariables(const std::string& appId, bool enabled, const std::string& nodeType) {
   graphql::JVal vars = appVariables(appId);
   vars["enabled"] = graphql::JVal(enabled);
@@ -1464,12 +1625,21 @@ void ExecAPI::logsAsync(std::string appId, const ExecLogsQuery& query, graphql::
 }
 
 graphql::Json ExecAPI::instances(std::string appId) const {
-  return exec(gen::exec::kExecInstancesIsolatedDocument, "execInstances", appVariables(appId),
+  return instances(std::move(appId), ExecInstancesFilter{});
+}
+
+graphql::Json ExecAPI::instances(std::string appId, const ExecInstancesFilter& filter) const {
+  return exec(kExecInstancesDocument, "execInstances", instancesVariables(appId, filter),
               gen::exec::kExecInstancesOperationName);
 }
 
 void ExecAPI::instancesAsync(std::string appId, graphql::GraphQLCallback done) const {
-  execAsync(gen::exec::kExecInstancesIsolatedDocument, "execInstances", appVariables(appId),
+  instancesAsync(std::move(appId), ExecInstancesFilter{}, std::move(done));
+}
+
+void ExecAPI::instancesAsync(std::string appId, const ExecInstancesFilter& filter,
+                             graphql::GraphQLCallback done) const {
+  execAsync(kExecInstancesDocument, "execInstances", instancesVariables(appId, filter),
             gen::exec::kExecInstancesOperationName, std::move(done));
 }
 
@@ -1496,12 +1666,12 @@ void ExecAPI::endpointStatsAsync(std::string appId, std::string nodeType, int si
 }
 
 graphql::Json ExecAPI::status(std::string appId) const {
-  return exec(gen::exec::kExecAppStatusIsolatedDocument, "execAppStatus", appVariables(appId),
+  return exec(kExecAppStatusDocument, "execAppStatus", appVariables(appId),
               gen::exec::kExecAppStatusOperationName);
 }
 
 void ExecAPI::statusAsync(std::string appId, graphql::GraphQLCallback done) const {
-  execAsync(gen::exec::kExecAppStatusIsolatedDocument, "execAppStatus", appVariables(appId),
+  execAsync(kExecAppStatusDocument, "execAppStatus", appVariables(appId),
             gen::exec::kExecAppStatusOperationName, std::move(done));
 }
 
@@ -1538,6 +1708,51 @@ void ExecAPI::setEnabledAsync(std::string appId, bool enabled, std::string nodeT
                               graphql::GraphQLCallback done) const {
   execAsync(gen::exec::kExecSetEnabledIsolatedDocument, "execSetEnabled", enabledVariables(appId, enabled, nodeType),
             gen::exec::kExecSetEnabledOperationName, std::move(done));
+}
+
+graphql::Json ExecAPI::callAsPolicy(std::string appId) const {
+  return exec(kExecCallAsPolicyDocument, "execCallAsPolicy", appVariables(appId),
+              gen::exec::kExecCallAsPolicyOperationName);
+}
+
+void ExecAPI::callAsPolicyAsync(std::string appId, graphql::GraphQLCallback done) const {
+  execAsync(kExecCallAsPolicyDocument, "execCallAsPolicy", appVariables(appId),
+            gen::exec::kExecCallAsPolicyOperationName, std::move(done));
+}
+
+std::optional<ExecCallAsPolicy> ExecCallAsPolicy::of(const graphql::Json& answer) {
+  if (!answer.isObject() || !answer["requiresPass"].isBool()) return std::nullopt;
+  ExecCallAsPolicy policy;
+  policy.appId = answer["appId"].asBigIntString();
+  policy.requiresPass = answer["requiresPass"].asBool();
+  return policy;
+}
+
+std::optional<bool> ExecAPI::requiresPass(std::string appId) const {
+  const auto policy = ExecCallAsPolicy::of(callAsPolicy(std::move(appId)));
+  if (!policy) return std::nullopt;
+  return policy->requiresPass;
+}
+
+void ExecAPI::requiresPassAsync(std::string appId,
+                                std::function<void(graphql::GraphQLOutcome, std::optional<bool>)> done) const {
+  callAsPolicyAsync(std::move(appId), [done = std::move(done)](graphql::GraphQLOutcome out) mutable {
+    std::optional<bool> required;
+    if (out.ok()) {
+      if (const auto policy = ExecCallAsPolicy::of(out.data)) required = policy->requiresPass;
+    }
+    done(std::move(out), required);
+  });
+}
+
+graphql::Json ExecAPI::setCallAsPolicy(std::string appId, bool requiresPass) const {
+  return exec(kSetExecCallAsPolicyDocument, "setExecCallAsPolicy", callAsPolicyInput(appId, requiresPass),
+              gen::exec::kSetExecCallAsPolicyOperationName);
+}
+
+void ExecAPI::setCallAsPolicyAsync(std::string appId, bool requiresPass, graphql::GraphQLCallback done) const {
+  execAsync(kSetExecCallAsPolicyDocument, "setExecCallAsPolicy", callAsPolicyInput(appId, requiresPass),
+            gen::exec::kSetExecCallAsPolicyOperationName, std::move(done));
 }
 
 graphql::Json ExecAPI::restartType(std::string appId, std::string nodeType) const {

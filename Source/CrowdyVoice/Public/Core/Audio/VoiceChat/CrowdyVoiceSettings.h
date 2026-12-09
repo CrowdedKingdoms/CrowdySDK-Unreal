@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Core/Audio/VoiceChat/CrowdyChannelVoiceMode.h"
+#include "Core/Audio/VoiceChat/CrowdyVoiceBusSend.h"
 
 /** Voice chat requests that outlive one map, applied to the voice chat of each map that loads. */
 struct FCrowdyVoiceSettings
@@ -37,12 +38,15 @@ struct FCrowdyVoiceSettings
 	// Set by the game; unset follows each map's own voice distance.
 	TOptional<int32> DistanceChunks;
 	TSet<int64> MutedUsers;
+	TSet<int64> SpatialMutedUsers;
 	TMap<int64, float> UserVolumes;
 	TMap<int64, ECrowdyChannelVoiceMode> VoiceChannels;
 	// The user who joined VoiceChannels; channel voice is that account's, not the next one's on this game instance.
 	int64 ChannelsUserId = 0;
 	TSet<int64> MutedChannels;
 	TMap<int64, float> ChannelVolumes;
+	// Its holder reports each Bus to the garbage collector.
+	TMap<int64, FCrowdyVoiceBusSend> ChannelBusSends;
 	// Empty follows the OS default microphone.
 	FString InputDeviceId;
 	float PlaybackVolume = 1.0f;
@@ -60,6 +64,10 @@ struct FCrowdyVoiceSettings
 		{
 			VoiceChat.SetUserMuted(UserId, true);
 		}
+		for (const int64 UserId : SpatialMutedUsers)
+		{
+			VoiceChat.SetUserSpatialMuted(UserId, true);
+		}
 		for (const TPair<int64, float>& Volume : UserVolumes)
 		{
 			VoiceChat.SetUserVolume(Volume.Key, Volume.Value);
@@ -75,6 +83,10 @@ struct FCrowdyVoiceSettings
 		for (const TPair<int64, float>& Volume : ChannelVolumes)
 		{
 			VoiceChat.SetChannelVolume(Volume.Key, Volume.Value);
+		}
+		for (const TPair<int64, FCrowdyVoiceBusSend>& Send : ChannelBusSends)
+		{
+			VoiceChat.SetChannelBusSend(Send.Key, Send.Value.Bus, Send.Value.SendLevel, Send.Value.bOutputToBusOnly);
 		}
 		if (PlaybackVolume != 1.0f)
 		{

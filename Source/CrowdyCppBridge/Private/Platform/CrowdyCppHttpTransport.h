@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "Containers/UnrealString.h"
 #include "Templates/SharedPointer.h"
 
 class IHttpRequest;
@@ -65,6 +66,9 @@ namespace CrowdyCppTransport
 	// token included, before its completion runs, so a request ends this in that completion. Game thread only.
 	void BeginQuietHttpLog();
 	void EndQuietHttpLog();
+
+	// Whether the engine followed a redirect: the answer came from a URL other than the one asked.
+	bool WasRedirected(const FString& RequestedUrl, const FString& EffectiveUrl);
 
 	// The engine request the async transport sends for Request, configured but not started; asks for HTTP/2 while
 	// crowdy.net.http2 is on. Game thread only. The caller rejects a body larger than MAX_int32 first.

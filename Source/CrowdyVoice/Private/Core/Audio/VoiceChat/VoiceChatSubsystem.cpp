@@ -19,6 +19,7 @@
 #include "Messages/Communication/FClientAudioNotification.h"
 #include "Messages/Communication/FClientAudioPacketMessageRequest.h"
 #include "Network/CrowdyCpp/CrowdyCppReplicationSubsystem.h"
+#include "Sound/AudioBus.h"
 #include "Sound/SoundWaveProcedural.h"
 #include "Subsystem/CrowdyGameSession.h"
 
@@ -39,9 +40,9 @@ namespace
 /** The engine-free voice machinery of one world, plus the audio components behind it. */
 struct FCrowdyVoiceRuntime final : ICrowdyVoiceSpeakerOutput, ICrowdyVoiceFrameSink
 {
-	FCrowdyVoiceRuntime(UVoiceChatSubsystem& InOwner, const UCrowdyVoiceDeveloperSettings& Settings)
+	FCrowdyVoiceRuntime(UVoiceChatSubsystem& InOwner, const UCrowdyVoiceDeveloperSettings& Settings, TUniquePtr<ICrowdyVoiceMicDevice> MicDevice = nullptr)
 		: Owner(InOwner)
-		, Mic(MakeCrowdyVoiceEngineMicDevice(), *this)
+		, Mic(MicDevice ? MoveTemp(MicDevice) : MakeCrowdyVoiceEngineMicDevice(), *this)
 		, Feed(*this)
 		, Playback(*this, FMath::Clamp<int64>(Settings.PlayoutDelayMs, 40, 400), Settings.MaxSpeakers)
 		, Encoder(FMath::Clamp(Settings.BitrateBps, 6000, 64000))
@@ -99,6 +100,13 @@ struct FCrowdyVoiceRuntime final : ICrowdyVoiceSpeakerOutput, ICrowdyVoiceFrameS
 		bool bTalking = false;
 	};
 	TArray<FTalkingChange> TalkingChanges;
+
+	// Sent frames waiting for the local voice tap, FrameSamples each; read from the Broadcast pair so a listener that sends more moves nothing being read.
+	TArray<int16> LocalFrames;
+	TArray<bool> LocalFramesLast;
+	TArray<int16> BroadcastFrames;
+	TArray<bool> BroadcastFramesLast;
+	bool bBroadcastingFrames = false;
 };
 
 bool UVoiceChatSubsystem::ShouldCreateSubsystem(UObject* Outer) const
@@ -133,11 +141,21 @@ void UVoiceChatSubsystem::ReadSettings()
 {
 	const UCrowdyVoiceDeveloperSettings* Settings = GetDefault<UCrowdyVoiceDeveloperSettings>();
 	PlaybackMode = Settings->PlaybackMode;
+	RaisedAttenuationAsset = nullptr;
 	if (PlaybackMode != ECrowdyVoicePlaybackMode::Spatial)
 	{
 		return;
 	}
 	OcclusionCheckSeconds = 1.0f / static_cast<float>(FMath::Clamp(Settings->OcclusionChecksPerSecond, 1, 30));
+
+	const bool bRaisedAssetNamed = !Settings->RaisedVoiceAttenuation.IsNull();
+	RaisedAttenuationAsset = bRaisedAssetNamed ? Settings->RaisedVoiceAttenuation.LoadSynchronous() : nullptr;
+	UE_CLOG(bRaisedAssetNamed && !RaisedAttenuationAsset, LogCrowdyVoice, Warning, TEXT("Voice chat could not load its Raised Voice Attenuation %s, so a raised voice fades like any other."),
+		*Settings->RaisedVoiceAttenuation.ToString());
+	if (RaisedAttenuationAsset)
+	{
+		RaisedAttenuation = RaisedAttenuationAsset->Attenuation;
+	}
 
 	// Without a Channel Attenuation, panned but never quieter with distance; a speaker the world cannot place plays centred.
 	bDirectionalChannelVoice = Settings->bDirectionalChannelVoice;
@@ -198,6 +216,7 @@ void UVoiceChatSubsystem::Deinitialize()
 	OnMicStateChanged.Clear();
 	OnSpeakerTalking.Clear();
 	OnChannelSpeakerTalking.Clear();
+	OnLocalVoiceFrame.Clear();
 	LocateSpeaker = nullptr;
 	ResolveSpeakerUser = nullptr;
 
@@ -282,6 +301,8 @@ void UVoiceChatSubsystem::UpdateListenerAndStreams(const int64 NowMs)
 		Controller->GetAudioListenerPosition(ListenerLocation, Front, Right);
 	}
 
+	ReadListenerChunk();
+
 	// Who left without a goodbye: an id is new at each sign-in, so this would otherwise grow for the whole session.
 	if (NowMs >= NextInfoPruneMs)
 	{
@@ -311,7 +332,7 @@ void UVoiceChatSubsystem::UpdateListenerAndStreams(const int64 NowMs)
 		{
 			Pair.Value.Component->SetWorldLocation(Location);
 		}
-		else if (Info->ChannelId != 0 && bDirectionalChannelVoice)
+		else if (Info->ChannelId != 0 && bDirectionalChannelVoice && !Pair.Value.bBusOnly)
 		{
 			PlaceChannelStream(Pair.Value, *Info, NowMs, false);
 		}
@@ -335,6 +356,90 @@ bool UVoiceChatSubsystem::PlaceChannelStreamForTest(const FString& SpeakerKey, F
 		PlaceChannelStream(Stream, *Info, NowMs, bForce);
 	}
 	return IsValid(Stream.Component) && Stream.Component->bOverrideAttenuation && Stream.Component->AttenuationOverrides.bSpatialize;
+}
+
+void UVoiceChatSubsystem::StartPlaybackForTest()
+{
+	Runtime = MakePimpl<FCrowdyVoiceRuntime>(*this, *GetDefault<UCrowdyVoiceDeveloperSettings>());
+	Runtime->Playback.SetPlaying(true);
+}
+
+void UVoiceChatSubsystem::StartSendingForTest(TUniquePtr<ICrowdyVoiceMicDevice> MicDevice, UCrowdyGameSession* InSession, UCrowdySDKBridgeSubsystem* InBridge, const FString& SenderUuid)
+{
+	Runtime = MakePimpl<FCrowdyVoiceRuntime>(*this, *GetDefault<UCrowdyVoiceDeveloperSettings>(), MoveTemp(MicDevice));
+	Session = InSession;
+	Bridge = InBridge;
+	HandleOwnerUUIDUpdated(SenderUuid);
+}
+
+bool UVoiceChatSubsystem::WriteMicForTest(const TConstArrayView<float> Samples)
+{
+	FCrowdyVoiceCaptureSink* Sink = Runtime ? Runtime->Mic.GetSink() : nullptr;
+	if (!Sink)
+	{
+		return false;
+	}
+	Sink->Write(Samples.GetData(), Samples.Num(), 1, FCrowdyVoiceCaptureSink::OutputSampleRate);
+	return true;
+}
+
+void UVoiceChatSubsystem::PumpMicForTest(const int64 NowMs)
+{
+	if (!Runtime)
+	{
+		return;
+	}
+	Runtime->Mic.Pump(NowMs);
+	BroadcastChanges();
+}
+
+void UVoiceChatSubsystem::EndPlaybackForTest()
+{
+	if (Runtime)
+	{
+		Runtime->Playback.ForgetAll();
+	}
+	Runtime.Reset();
+}
+
+void UVoiceChatSubsystem::PushSpatialAudioForTest(const FString& SpeakerUuid, const TConstArrayView<uint8> Payload, const int64 NowMs)
+{
+	if (Runtime && TrackSpeaker(SpeakerUuid, NowMs))
+	{
+		Runtime->Playback.Push(SpeakerUuid, Payload, NowMs);
+	}
+}
+
+void UVoiceChatSubsystem::ReadListenerChunkForTest(UCrowdyGameSession* InSession)
+{
+	Session = InSession;
+	ReadListenerChunk();
+}
+
+void UVoiceChatSubsystem::UpdatePlaybackForTest(const int64 NowMs)
+{
+	if (Runtime)
+	{
+		Runtime->Playback.Update(NowMs, StreamTimeoutMs);
+	}
+}
+
+float UVoiceChatSubsystem::BusLevelForTest(const FString& SpeakerKey, const UAudioBus* Bus) const
+{
+	const FCrowdyVoiceSpeakerStream* Stream = SpeakerStreams.Find(SpeakerKey);
+	const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerKey);
+	if (!Stream || !Info || !Stream->Wave || !Stream->Wave->bEnableBusSends)
+	{
+		return 0.0f;
+	}
+	const FSoundSourceBusSendInfo* Send = Stream->Wave->BusSends.FindByPredicate([Bus](const FSoundSourceBusSendInfo& Each) { return Each.AudioBus == Bus; });
+	return Send ? Send->SendLevel * SpeakerVolume(*Info) : 0.0f;
+}
+
+bool UVoiceChatSubsystem::PlaysOutputForTest(const FString& SpeakerKey) const
+{
+	const FCrowdyVoiceSpeakerStream* Stream = SpeakerStreams.Find(SpeakerKey);
+	return Stream && Stream->Wave && Stream->Wave->bEnableBaseSubmix;
 }
 #endif
 
@@ -360,6 +465,70 @@ void UVoiceChatSubsystem::PlaceChannelStream(FCrowdyVoiceSpeakerStream& Stream, 
 		Stream.Component->Stop();
 	}
 	Stream.Component->AdjustAttenuation(bPlaced ? ChannelAttenuation : ChannelFlatAttenuation);
+}
+
+void UVoiceChatSubsystem::ReadListenerChunk()
+{
+	// The chunk this player's pawn stands in, read once a tick; with no pawn there is nothing to measure from, so no voice reads as raised.
+	const UCrowdyGameSession* GameSession = RaisedAttenuationAsset ? Session.Get() : nullptr;
+	bHasListenerChunk = GameSession && GameSession->TryGetLocalPlayerChunk(GetWorld(), ListenerChunk);
+}
+
+uint8 UVoiceChatSubsystem::SentDistance(const FClientAudioNotification& Notification) const
+{
+	// The packet's own distance is not carried to the listener, so it is inferred: the server delivers a packet only within it.
+	if (!bHasListenerChunk)
+	{
+		return 0;
+	}
+	const auto Apart = [](const int64 A, const int64 B) { return A > B ? static_cast<uint64>(A) - static_cast<uint64>(B) : static_cast<uint64>(B) - static_cast<uint64>(A); };
+	const uint64 Chunks = FMath::Max3(Apart(Notification.ChunkX, ListenerChunk.X), Apart(Notification.ChunkY, ListenerChunk.Y), Apart(Notification.ChunkZ, ListenerChunk.Z));
+	return static_cast<uint8>(FMath::Min<uint64>(Chunks, FCrowdyVoiceSettings::MaxDistanceChunks));
+}
+
+void UVoiceChatSubsystem::HearSpeakerDistance(const FString& SpeakerKey, FSpeakerInfo& Info, const uint8 RawDistance, const int64 NowMs)
+{
+	Info.Distance = FMath::Min<uint8>(RawDistance, static_cast<uint8>(FCrowdyVoiceSettings::MaxDistanceChunks));
+	if (!RaisedAttenuationAsset)
+	{
+		return;
+	}
+	const bool bPastMap = Info.Distance > MapDistanceChunks;
+	if (bPastMap)
+	{
+		Info.RaisedUntilMs = NowMs + RaisedHoldMs;
+	}
+	const bool bRaised = bPastMap || NowMs < Info.RaisedUntilMs;
+	if (bRaised == Info.bRaised)
+	{
+		return;
+	}
+	Info.bRaised = bRaised;
+	if (FCrowdyVoiceSpeakerStream* Stream = SpeakerStreams.Find(SpeakerKey))
+	{
+		RaiseStream(*Stream, SpeakerKey, IsRaised(Info));
+	}
+}
+
+void UVoiceChatSubsystem::RaiseStream(FCrowdyVoiceSpeakerStream& Stream, const FString& SpeakerKey, const bool bRaised)
+{
+	if (Stream.bRaised == bRaised)
+	{
+		return;
+	}
+	Stream.bRaised = bRaised;
+	UE_CLOG(CrowdyVoiceTrace::Voice(), LogCrowdyVoice, Log, TEXT("Voice chat plays speaker %s with the %s attenuation."),
+		*SpeakerKey, bRaised ? TEXT("raised voice") : TEXT("usual"));
+	if (!IsValid(Stream.Component))
+	{
+		return;
+	}
+	// A playing sound keeps the audible range it started with, so a raised one stops and the next voice frame plays it farther.
+	if (bRaised && Stream.Component->IsPlaying())
+	{
+		Stream.Component->Stop();
+	}
+	Stream.Component->AdjustAttenuation(bRaised ? RaisedAttenuation : AttenuationAsset ? AttenuationAsset->Attenuation : SpatialAttenuation);
 }
 
 bool UVoiceChatSubsystem::LocateSpeakerNow(const FSpeakerInfo& Info, FVector& OutLocation) const
@@ -388,6 +557,28 @@ void UVoiceChatSubsystem::SetUserMuted(const int64 UserId, const bool bMuted)
 	for (const TPair<FString, FSpeakerInfo>& Pair : SpeakerInfos)
 	{
 		if (Pair.Value.UserId == UserId && Runtime)
+		{
+			Runtime->Playback.Forget(Pair.Key);
+		}
+	}
+}
+
+void UVoiceChatSubsystem::SetUserSpatialMuted(const int64 UserId, const bool bMuted)
+{
+	if (UserId == 0)
+	{
+		return;
+	}
+	if (!bMuted)
+	{
+		SpatialMutedUsers.Remove(UserId);
+		return;
+	}
+
+	SpatialMutedUsers.Add(UserId);
+	for (const TPair<FString, FSpeakerInfo>& Pair : SpeakerInfos)
+	{
+		if (Pair.Value.UserId == UserId && Pair.Value.ChannelId == 0 && Runtime)
 		{
 			Runtime->Playback.Forget(Pair.Key);
 		}
@@ -496,6 +687,7 @@ void UVoiceChatSubsystem::SetInputDevice(const FString& DeviceId)
 	{
 		RestartAtMs = 0;
 	}
+	BroadcastChanges();
 }
 
 FString UVoiceChatSubsystem::GetInputDevice() const
@@ -601,6 +793,54 @@ float UVoiceChatSubsystem::GetChannelVolume(const int64 ChannelId) const
 	return Volume ? *Volume : 1.0f;
 }
 
+void UVoiceChatSubsystem::SetChannelBusSend(const int64 ChannelId, UAudioBus* Bus, const float SendLevel, const bool bOutputToBusOnly)
+{
+	if (ChannelId == 0)
+	{
+		return;
+	}
+	// The mixer holds a bus send level to 0..1.
+	const float Level = FMath::IsFinite(SendLevel) ? FMath::Clamp(SendLevel, 0.0f, 1.0f) : 1.0f;
+	const FCrowdyVoiceBusSend* Current = ChannelBusSends.Find(ChannelId);
+	const bool bUnchanged = Current
+		? Current->Bus == Bus && Current->SendLevel == Level && Current->bOutputToBusOnly == bOutputToBusOnly
+		: !Bus;
+	if (bUnchanged)
+	{
+		return;
+	}
+	if (Bus)
+	{
+		FCrowdyVoiceBusSend& Send = ChannelBusSends.Add(ChannelId);
+		Send.Bus = Bus;
+		Send.SendLevel = Level;
+		Send.bOutputToBusOnly = bOutputToBusOnly;
+	}
+	else
+	{
+		ChannelBusSends.Remove(ChannelId);
+	}
+
+	// A stream's routing is fixed when it opens, since the audio thread reads it while it plays.
+	for (const TPair<FString, FSpeakerInfo>& Pair : SpeakerInfos)
+	{
+		if (Pair.Value.ChannelId == ChannelId && Runtime)
+		{
+			Runtime->Playback.Reopen(Pair.Key);
+		}
+	}
+}
+
+void UVoiceChatSubsystem::RouteBusOnly(UAudioComponent& Component)
+{
+	// Unplaced and with no reverb send: a sound class's 2D reverb send would otherwise still reach the listener.
+	Component.bAllowSpatialization = true;
+	Component.bOverrideAttenuation = true;
+	Component.AttenuationOverrides.bAttenuate = false;
+	Component.AttenuationOverrides.bSpatialize = false;
+	Component.AttenuationOverrides.bEnableReverbSend = false;
+}
+
 bool UVoiceChatSubsystem::AdmitSpeaker(const FString& SpeakerKey, FSpeakerInfo& Info, const int64 NowMs)
 {
 	Info.LastSeenMs = NowMs;
@@ -620,7 +860,12 @@ bool UVoiceChatSubsystem::AdmitSpeaker(const FString& SpeakerKey, FSpeakerInfo& 
 		});
 	}
 
-	return AdmitsSpeaker(Info.UserId, MutedUsers, Info.bAnswered, NowMs - Info.FirstSeenMs);
+	const int64 SinceFirstSeenMs = NowMs - Info.FirstSeenMs;
+	if (!AdmitsSpeaker(Info.UserId, MutedUsers, Info.bAnswered, SinceFirstSeenMs))
+	{
+		return false;
+	}
+	return Info.ChannelId != 0 || AdmitsSpeaker(Info.UserId, SpatialMutedUsers, Info.bAnswered, SinceFirstSeenMs);
 }
 
 bool UVoiceChatSubsystem::AdmitsSpeaker(const int64 UserId, const TSet<int64>& Muted, const bool bAnswered, const int64 SinceFirstSeenMs)
@@ -729,7 +974,8 @@ void UVoiceChatSubsystem::HandleSpeakerUser(const FString& SpeakerKey, const int
 		}
 		Pair.Value.UserId = UserId;
 		Pair.Value.bAnswered = true;
-		if (MutedUsers.Contains(UserId) && Runtime)
+		const bool bSpatialMuted = Pair.Value.ChannelId == 0 && SpatialMutedUsers.Contains(UserId);
+		if ((MutedUsers.Contains(UserId) || bSpatialMuted) && Runtime)
 		{
 			Runtime->Playback.Forget(Pair.Key);
 		}
@@ -820,6 +1066,30 @@ void UVoiceChatSubsystem::SetDistance(const int32 Chunks)
 		TEXT("Voice chat distance %d is outside 0 to %d chunks; using %d."), Chunks, FCrowdyVoiceSettings::MaxDistanceChunks, DistanceChunks);
 }
 
+void UVoiceChatSubsystem::SetMapDistance(const int32 Chunks)
+{
+	MapDistanceChunks = FCrowdyVoiceSettings::ClampDistance(Chunks);
+	if (!RaisedAttenuationAsset)
+	{
+		return;
+	}
+	// A new map distance decides at once from each speaker's last packet, with no hold carried over.
+	for (TPair<FString, FSpeakerInfo>& Pair : SpeakerInfos)
+	{
+		FSpeakerInfo& Info = Pair.Value;
+		if (Info.ChannelId != 0)
+		{
+			continue;
+		}
+		Info.bRaised = Info.Distance > MapDistanceChunks;
+		Info.RaisedUntilMs = 0;
+		if (FCrowdyVoiceSpeakerStream* Stream = SpeakerStreams.Find(Pair.Key))
+		{
+			RaiseStream(*Stream, Pair.Key, IsRaised(Info));
+		}
+	}
+}
+
 bool UVoiceChatSubsystem::FeedVoicePcm(const TConstArrayView<int16> Samples)
 {
 	if (!Runtime || !Runtime->Encoder.IsValid())
@@ -901,6 +1171,11 @@ void UVoiceChatSubsystem::ConnectToSession()
 
 void UVoiceChatSubsystem::HandleAudio(const FClientAudioNotification& Notification)
 {
+	ReceiveSpatialAudio(Notification, CrowdyVoiceNowMs());
+}
+
+void UVoiceChatSubsystem::ReceiveSpatialAudio(const FClientAudioNotification& Notification, const int64 NowMs)
+{
 	if (!Runtime)
 	{
 		return;
@@ -915,7 +1190,6 @@ void UVoiceChatSubsystem::HandleAudio(const FClientAudioNotification& Notificati
 	++Stats.PacketsReceived;
 
 	const FString SpeakerKey = Notification.UUID.ToString();
-	const int64 NowMs = CrowdyVoiceNowMs();
 	FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, NowMs);
 	if (!Info)
 	{
@@ -932,6 +1206,7 @@ void UVoiceChatSubsystem::HandleAudio(const FClientAudioNotification& Notificati
 		++Stats.PacketsMuted;
 		return;
 	}
+	HearSpeakerDistance(SpeakerKey, *Info, SentDistance(Notification), NowMs);
 
 	// A speaker this client does not draw ranks farthest: its envelope chunk is the sender's own claim.
 	FVector Drawn;
@@ -943,13 +1218,21 @@ void UVoiceChatSubsystem::HandleAudio(const FClientAudioNotification& Notificati
 
 void UVoiceChatSubsystem::HandleChannelAudio(const FChannelAudioNotification& Notification)
 {
-	if (!Runtime || Notification.ChannelId == 0 || !Notification.UUID.IsSet())
+	if (Notification.UUID.IsSet())
+	{
+		ReceiveChannelAudio(Notification.ChannelId, Notification.UUID.ToString(), Notification.Payload, CrowdyVoiceNowMs());
+	}
+}
+
+void UVoiceChatSubsystem::ReceiveChannelAudio(const int64 ChannelId, const FString& SpeakerUuid, const TConstArrayView<uint8> Payload, const int64 NowMs)
+{
+	if (!Runtime || ChannelId == 0)
 	{
 		return;
 	}
 
 	// Membership is not consent: every player sits in the SDK's own channels, and any channel's leader may speak in it.
-	if (!VoiceChannels.Contains(Notification.ChannelId))
+	if (!VoiceChannels.Contains(ChannelId))
 	{
 		++Stats.ChannelPacketsIgnored;
 		return;
@@ -957,15 +1240,14 @@ void UVoiceChatSubsystem::HandleChannelAudio(const FChannelAudioNotification& No
 	++Stats.PacketsReceived;
 	++Stats.ChannelPacketsReceived;
 
-	if (MutedChannels.Contains(Notification.ChannelId))
+	if (MutedChannels.Contains(ChannelId))
 	{
 		++Stats.PacketsMuted;
 		return;
 	}
 
-	const FString SpeakerKey = ChannelStreamKey(Notification.ChannelId, Notification.UUID.ToString());
-	const int64 NowMs = CrowdyVoiceNowMs();
-	FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, NowMs, Notification.ChannelId);
+	const FString SpeakerKey = ChannelStreamKey(ChannelId, SpeakerUuid);
+	FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, NowMs, ChannelId);
 	if (!Info)
 	{
 		++PacketsUntracked;
@@ -977,7 +1259,7 @@ void UVoiceChatSubsystem::HandleChannelAudio(const FChannelAudioNotification& No
 		return;
 	}
 
-	Runtime->Playback.Push(SpeakerKey, Notification.Payload, NowMs, ChannelStreamRank(Info->UserId));
+	Runtime->Playback.Push(SpeakerKey, Payload, NowMs, ChannelStreamRank(Info->UserId));
 }
 
 void UVoiceChatSubsystem::HandleActorLeft(const FActorLeftNotification& Notification)
@@ -1021,6 +1303,12 @@ void UVoiceChatSubsystem::SendFrame(const TConstArrayView<int16> Frame, const bo
 		UE_CLOG(!bWarnedEncode, LogCrowdyVoice, Warning, TEXT("Voice chat could not encode a microphone frame and dropped it."));
 		bWarnedEncode = true;
 		return;
+	}
+
+	if (OnLocalVoiceFrame.IsBound())
+	{
+		Voice.LocalFrames.Append(Frame.GetData(), Frame.Num());
+		Voice.LocalFramesLast.Add(bLast);
 	}
 
 	// Each channel gets the same packet, so a listener on two of them hears two streams with one sequence.
@@ -1095,6 +1383,26 @@ void UVoiceChatSubsystem::BroadcastChanges()
 		Change.SpeakerKey.FindChar(TEXT(':'), Colon);
 		OnChannelSpeakerTalking.Broadcast(Change.ChannelId, Change.SpeakerKey.RightChop(Colon + 1), Change.bTalking);
 	}
+
+	// A listener may send more: the outer loop picks those frames up, so a nested broadcast leaves them to it.
+	FCrowdyVoiceRuntime& Voice = *Runtime;
+	if (Voice.bBroadcastingFrames)
+	{
+		return;
+	}
+	TGuardValue<bool> Broadcasting(Voice.bBroadcastingFrames, true);
+	while (!Voice.LocalFramesLast.IsEmpty())
+	{
+		Swap(Voice.LocalFrames, Voice.BroadcastFrames);
+		Swap(Voice.LocalFramesLast, Voice.BroadcastFramesLast);
+		for (int32 Index = 0; Index < Voice.BroadcastFramesLast.Num(); ++Index)
+		{
+			const TConstArrayView<int16> Frame(Voice.BroadcastFrames.GetData() + Index * FCrowdyVoiceMic::FrameSamples, FCrowdyVoiceMic::FrameSamples);
+			OnLocalVoiceFrame.Broadcast(Frame, Voice.BroadcastFramesLast[Index]);
+		}
+		Voice.BroadcastFrames.Reset();
+		Voice.BroadcastFramesLast.Reset();
+	}
 }
 
 void UVoiceChatSubsystem::OpenSpeakerStream(const FString& SpeakerKey, const int32 SampleRate)
@@ -1111,28 +1419,46 @@ void UVoiceChatSubsystem::OpenSpeakerStream(const FString& SpeakerKey, const int
 	Wave->SoundGroup = SOUNDGROUP_Voice;
 	Wave->bLooping = false;
 
+	const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerKey);
+	const bool bChannel = Info && Info->ChannelId != 0;
+	// After the component's volume, before attenuation: the bus hears what the usual output would, unplaced.
+	const FCrowdyVoiceBusSend* BusSend = bChannel ? ChannelBusSends.Find(Info->ChannelId) : nullptr;
+	const bool bBusOnly = BusSend && BusSend->bOutputToBusOnly;
+	if (BusSend)
+	{
+		FSoundSourceBusSendInfo& Send = Wave->BusSends.AddDefaulted_GetRef();
+		Send.AudioBus = BusSend->Bus;
+		Send.SendLevel = BusSend->SendLevel;
+		Wave->bEnableBusSends = true;
+		Wave->bEnableBaseSubmix = !bBusOnly;
+		Wave->bEnableSubmixSends = !bBusOnly;
+	}
+
 	// Registered with the world rather than attached to any actor, so it plays whatever happens to the pawn.
 	UAudioComponent* Component = UGameplayStatics::CreateSound2D(this, Wave, 1.0f, 1.0f, 0.0f, nullptr, false, false);
 	UE_CLOG(!Component && CrowdyVoiceTrace::Voice(), LogCrowdyVoice, Log,
 		TEXT("Voice chat has no audio device to play %s on."), *SpeakerKey);
 
-	const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerKey);
 	FVector Location;
-	const bool bChannel = Info && Info->ChannelId != 0;
+	const bool bRaised = Info && PlaybackMode == ECrowdyVoicePlaybackMode::Spatial && IsRaised(*Info);
 	if (Component && PlaybackMode == ECrowdyVoicePlaybackMode::Spatial && !bChannel)
 	{
 		Component->bAllowSpatialization = true;
 		Component->bIsUISound = false;
 		Component->AttenuationSettings = AttenuationAsset;
-		Component->bOverrideAttenuation = AttenuationAsset == nullptr;
-		Component->AttenuationOverrides = SpatialAttenuation;
+		Component->bOverrideAttenuation = AttenuationAsset == nullptr || bRaised;
+		Component->AttenuationOverrides = bRaised ? RaisedAttenuation : SpatialAttenuation;
 		Component->OcclusionCheckInterval = OcclusionCheckSeconds;
 		if (Info && LocateSpeakerNow(*Info, Location))
 		{
 			Component->SetWorldLocation(Location);
 		}
 	}
-	const bool bDirectionalChannel = Component && PlaybackMode == ECrowdyVoicePlaybackMode::Spatial && bChannel && bDirectionalChannelVoice;
+	if (Component && bBusOnly)
+	{
+		RouteBusOnly(*Component);
+	}
+	const bool bDirectionalChannel = Component && PlaybackMode == ECrowdyVoicePlaybackMode::Spatial && bChannel && bDirectionalChannelVoice && !bBusOnly;
 	if (bDirectionalChannel)
 	{
 		// Left a UI sound, as flat channel voice is, so a pause does not silence the room.
@@ -1145,6 +1471,8 @@ void UVoiceChatSubsystem::OpenSpeakerStream(const FString& SpeakerKey, const int
 	Stream.Wave = Wave;
 	Stream.Component = Component;
 	Stream.SampleRate = SampleRate;
+	Stream.bBusOnly = bBusOnly;
+	Stream.bRaised = bRaised;
 	if (bDirectionalChannel)
 	{
 		PlaceChannelStream(Stream, *Info, 0, true);
