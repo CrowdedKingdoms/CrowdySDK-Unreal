@@ -118,7 +118,21 @@ class IWebSocketTransport {
 /// Optional default transport backed by libcurl's WebSocket API. Returns null
 /// when CrowdyCPP was built without a compatible libcurl; injected transports
 /// remain fully supported in that build.
+///
+/// It also returns null when the build has the transport and THE LIBCURL THE PROGRAM RUNS
+/// WITH DOES NOT: older than 8.13, or built without `ws` and `wss`. That happens when a
+/// consumer links another libcurl than the one CrowdyCPP was built with. GraphQL
+/// subscriptions AND HUB CONNECTIONS (ExecAPI::connect, connectAsServer, call, callAs,
+/// vouch) then have no transport. The installed CMake package refuses such a libcurl at
+/// configure time, and CrowdyClient logs an error when it starts without a transport that
+/// its build has.
 std::shared_ptr<IWebSocketTransport> makeCurlWebSocketTransport();
+/// Whether makeCurlWebSocketTransport() answers a transport in this program, now: the
+/// build has it and the libcurl in use supports it. Check it at startup.
 bool curlWebSocketTransportAvailable() noexcept;
+/// Whether this build of CrowdyCPP carries the libcurl WebSocket transport at all
+/// (0.98.0). True with curlWebSocketTransportAvailable() false means the program is
+/// running with another libcurl than the SDK was built with.
+bool curlWebSocketTransportBuilt() noexcept;
 
 }  // namespace crowdy::graphql

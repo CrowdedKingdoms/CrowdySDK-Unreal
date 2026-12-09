@@ -270,7 +270,30 @@ struct GenericError {
   /// present where the keepalive named, and the realtime servers answer every keepalive
   /// there the same way, every few seconds. The connection reports that once, through
   /// Handlers::notPresent; a handler that reads every frame can tell the repeats by this.
+  ///
+  /// For a refusal that names its player (`named`), this is judged from that player's own
+  /// messages: true when every message the session sent for the player under `sequence` in
+  /// the last kKeepaliveAnswerWaitMs was a heartbeat, whatever else used the number.
   bool keepalive = false;
+  /// A fleet session only (0.98.0, realtime servers v0.52.0): the refusal arrived in its
+  /// 11-byte form, in a frame that verified, so it says what the refused message was sent
+  /// for (`playerGameTokenId`). False for a three-byte refusal, and ALWAYS false for a
+  /// refusal that did not verify: anyone who can send a datagram to the session's socket
+  /// can write any id into 11 bytes, so the session reads nothing from an unverified one
+  /// and handles it exactly as the three bytes it starts with. When this is true, the
+  /// realtime server signed the id.
+  bool named = false;
+  /// With `named`: the game token id the refused message carried in its tail, a carried
+  /// player's, or 0 when the message was the session's own (a carry, a release, its
+  /// capabilities, its own heartbeat). 0 without `named`, which says nothing: read `named`
+  /// first, or ask namesPlayer() and sessionsOwn().
+  std::int64_t playerGameTokenId = 0;
+
+  /// The refusal names a carried player's send (FleetHandlers::sendRefused or notPresent
+  /// follows for it).
+  bool namesPlayer() const { return named && playerGameTokenId != 0; }
+  /// The refusal names a message the fleet session sent under its own id.
+  bool sessionsOwn() const { return named && playerGameTokenId == 0; }
 };
 
 /// How long a keepalive's refusal may take to arrive, in milliseconds. A keepalive that has

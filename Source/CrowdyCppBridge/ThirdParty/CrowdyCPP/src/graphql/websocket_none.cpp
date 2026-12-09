@@ -8,4 +8,6 @@ std::shared_ptr<IWebSocketTransport> makeCurlWebSocketTransport() {
 
 bool curlWebSocketTransportAvailable() noexcept { return false; }
 
+bool curlWebSocketTransportBuilt() noexcept { return false; }
+
 }  // namespace crowdy::graphql

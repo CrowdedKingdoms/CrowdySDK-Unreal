@@ -116,6 +116,10 @@ inline constexpr std::string_view kExecPassRequiredCode = "PASS_REQUIRED";
 /// another player, app or organization, or not a pass): `Denied`, the message starting
 /// with this code and a colon (ExecReply::passInvalid()).
 inline constexpr std::string_view kExecPassInvalidCode = "PASS_INVALID";
+/// How a call to a hub whose own start failed is answered (ck-exec 0.28.0): `Unavailable`,
+/// with a message that starts with this code, a colon and a space
+/// (ExecReply::startFailed()). CrowdyJS `EXEC_START_FAILED`.
+inline constexpr std::string_view kExecStartFailedCode = "START_FAILED";
 /// The longest pass a gateway decodes, in bytes. A host ends the session of a vouch whose
 /// pass is longer, so ExecConnection::vouch refuses one without sending it.
 inline constexpr std::size_t kExecPlayerPassMaxBytes = 2048;
@@ -160,6 +164,14 @@ struct ExecReply {
   /// the same way, without sending anything, for a pass that is empty or longer than
   /// kExecPlayerPassMaxBytes. Showing the same pass again does not help: get a new one.
   bool passInvalid() const;
+  /// The call reached a hub whose own start failed (0.98.0, ck-exec 0.28.0): `Unavailable`,
+  /// with a message that starts `START_FAILED: `. The hub did not run the call. CALLING
+  /// AGAIN AT ONCE DOES NOT HELP: the platform holds the hub back and tries its start again
+  /// later (ExecAPI::instances with `heldBack` says since when, and when next). If your
+  /// code calls again on every `Unavailable`, or on every retryable() reply, exclude this
+  /// one. retryable() stays true for it, as for every `Unavailable`. True for nothing else:
+  /// another status, or `Unavailable` with any other message.
+  bool startFailed() const;
   /// How long to wait before calling again, when a rate-limit refusal or a PLATFORM_BUSY
   /// refusal of the connect call says (`retry in N ms`). A gateway's or the API's word, so
   /// it is never more than kMaxRetryAfterWaitMs (30 s), whatever the message says (0.95.0).
@@ -217,6 +229,34 @@ struct ExecLogsQuery {
   /// Only lines of this flow (a line's `flow`, 32 hex digits): one call through every hub
   /// and host. `ExecAPI::logs` only; mod logs take no flow.
   std::string flow;
+};
+
+/// What ExecAPI::callAsPolicy and setCallAsPolicy answer, read with a check (0.98.0). The
+/// two calls answer the JSON as it came, and `answer["requiresPass"].asBool()` is false for
+/// an answer that does not carry the field at all, which reads as "the pass is not
+/// required". of() does not guess: it answers a policy only when the answer states one.
+struct ExecCallAsPolicy {
+  std::string appId;
+  bool requiresPass = false;
+
+  /// The policy `answer` states, or nullopt when it states none: it is not an object, or
+  /// its `requiresPass` is missing or is not a boolean. A failed call in a
+  /// CROWDY_NO_EXCEPTIONS build answers an empty Json, which is nullopt here.
+  static std::optional<ExecCallAsPolicy> of(const graphql::Json& answer);
+};
+
+/// Which instances ExecAPI::instances lists (0.98.0, Application API v2.97.0). Left as it
+/// is: every instance of the app.
+struct ExecInstancesFilter {
+  /// `true`: only the instances the platform is holding back. `false`: only those it is
+  /// not. Unset: both.
+  std::optional<bool> heldBack;
+  /// Only instances of this node type: a type of the manifest, or a mod as `mod:<name>`.
+  /// Empty: every type.
+  std::string nodeType;
+  /// Only the instance with this key. Unset: every key. An empty string is a key of its
+  /// own (the root hub's, and a spoke's).
+  std::optional<std::string> key;
 };
 
 /// The close code a host ends a session with when the player's access ended: a suspension,
@@ -356,12 +396,20 @@ class ExecConnection {
   /// connect again only once they hold access again, with a fresh connect token
   /// (`ExecAPI::connect` mints one; the host refuses one minted before the cut for 90 s).
   /// The id removes it (`removeListener`).
+  /// The reason is the gateway's close reason with this connection's connect token taken
+  /// out of it (0.98.0), as lastFailure() has it; empty when the gateway gave none.
   std::uint64_t onAccessEnded(std::function<void(std::string reason)> listener);
   /// Stops the listener `onReconnect` or `onAccessEnded` returned. An unknown id does nothing.
   void removeListener(std::uint64_t id);
 
   std::string host() const;
   bool connected() const;
+  /// This connection in one line, for a log (0.98.0; CrowdyJS `ExecConnection.toJSON`):
+  /// the host it is on, whether it is a server's, whether it is open or closed, and how
+  /// many topics it subscribes to. NEVER THE CONNECT TOKEN, the gateway URL (which ends in
+  /// it) or a player's pass. Print this, and not ExecEndpoint, whose `token` is the
+  /// credential.
+  std::string describe() const;
   /// Why the last attempt to connect failed, or the open connection was lost: nullopt until
   /// then, and again once a connection opens. Since ck-exec 0.10.0 a gateway refuses a bad
   /// connect token with HTTP 401 and its reason before any WebSocket exists, which is `Denied`
@@ -804,8 +852,27 @@ class ExecAPI : public DomainBase {
   /// instance's node type is not in the app's active version (a deploy or a rollback dropped
   /// the type and stopped it; it keeps its saved state), null from a manager older than
   /// ck-exec 0.19; selecting it needs ck-api v2.58.0. Requires `view_compute_diagnostics`.
+  ///
+  /// SINCE 0.98.0 IT NEEDS APPLICATION API v2.97.0 (v2.85.0 before): it selects the fields
+  /// below, which an earlier Application API refuses with HTTP 400. Each instance also
+  /// says `heldBackSince`, `startFailures`, `nextStartAt` (when the platform next tries a
+  /// held-back instance's start), `erasuresWaiting`, `lastStartFuel`, `lastStartFuelLimit`,
+  /// `lastSnapshotFuel`, `lastSnapshotBytes` and `fuelPerCall`: null from hub servers before
+  /// ck-exec 0.28.0. `filter` narrows the list (ExecInstancesFilter).
   graphql::Json instances(std::string appId) const;
+  graphql::Json instances(std::string appId, const ExecInstancesFilter& filter) const;
   void instancesAsync(std::string appId, graphql::GraphQLCallback done) const;
+  void instancesAsync(std::string appId, const ExecInstancesFilter& filter,
+                      graphql::GraphQLCallback done) const;
+  /// The ExecInstances and ExecAppStatus documents, under the names 0.98.0 gave them: with
+  /// what Application API v2.97.0 added (the filter and nine fields of an instance;
+  /// `heldBack` of a status). Generated from operations/exec/Exec.graphql since 0.98.1.
+  /// ExecAppStatus is the bytes 0.98.0 wrote out here; ExecInstances differs from them in
+  /// white space only (the generator puts each argument on its own line).
+  static constexpr std::string_view kExecInstancesDocument =
+      gen::exec::kExecInstancesIsolatedDocument;
+  static constexpr std::string_view kExecAppStatusDocument =
+      gen::exec::kExecAppStatusIsolatedDocument;
   /// The app's versions, newest first (`execVersions`): `{ version, createdBy, createdAt,
   /// types, active, manifestJson }`. `manifestJson` is the deployed manifest (a type's spawn
   /// seed shown as `seed_bytes`; parse it with graphql::Json::parse), null when the version's
@@ -825,6 +892,13 @@ class ExecAPI : public DomainBase {
   /// orgMaxReservedMb, orgInstances, orgReservedMb }` (`execAppStatus`; the org fields are the
   /// ceiling an unfunded organization's apps share, null without one, ck-api v2.80.0). Requires
   /// `view_compute_diagnostics`.
+  ///
+  /// SINCE 0.98.0 IT NEEDS APPLICATION API v2.97.0 (v2.85.0 before): it also selects
+  /// `heldBack { count, erasuresWaiting, instances { instanceId, nodeType, key, reason,
+  /// since, startFailures, nextStartAt } }`, how many instances the platform holds back
+  /// and the first ten of them, which an earlier Application API refuses with HTTP 400.
+  /// activateVersion() and setEnabled() answer a status without `heldBack` and need what
+  /// they needed.
   graphql::Json status(std::string appId) const;
   void statusAsync(std::string appId, graphql::GraphQLCallback done) const;
   /// The organization's compute ceiling (`orgComputeCeiling`; 0.95.0, Application API
@@ -882,6 +956,14 @@ class ExecAPI : public DomainBase {
   /// On another error, read callAsPolicy() and call again. Answers `{ appId, requiresPass }`.
   graphql::Json setCallAsPolicy(std::string appId, bool requiresPass) const;
   void setCallAsPolicyAsync(std::string appId, bool requiresPass, graphql::GraphQLCallback done) const;
+  /// callAsPolicy(), read with a check (0.98.0): whether the app requires the player's
+  /// pass, or nullopt when the answer did not say. A missing field is never "off". Read
+  /// setCallAsPolicy()'s answer the same way with ExecCallAsPolicy::of. A refusal throws as
+  /// callAsPolicy() does (nullopt in a CROWDY_NO_EXCEPTIONS build); the async form hands
+  /// over the outcome, and nullopt with any outcome that is not a stated policy.
+  std::optional<bool> requiresPass(std::string appId) const;
+  void requiresPassAsync(std::string appId,
+                         std::function<void(graphql::GraphQLOutcome, std::optional<bool>)> done) const;
   /// Move one node type's running instances to the app's active version
   /// (`execRestartType`): each is persisted and stopped, and starts again on the
   /// active version at its next call. A deploy changes what NEW instances run, and stops

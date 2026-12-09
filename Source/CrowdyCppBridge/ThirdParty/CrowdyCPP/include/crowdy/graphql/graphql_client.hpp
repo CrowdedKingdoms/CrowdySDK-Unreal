@@ -54,6 +54,13 @@ struct RequestOptions {
   /// The `= {}` keeps `RequestOptions{token}`, which callers wrote while this struct had
   /// one member, free of -Wmissing-field-initializers.
   std::string endpoint = {};
+  /// Send this request with this Bearer token in place of the client's own, which is left
+  /// as it is (0.98.0; CrowdyJS `GraphQLRequestOptions.bearer`). Empty: the client's own.
+  /// For a server that holds its players' app tokens and reads for one of them
+  /// (FleetSessionsAPI::readPlayer): one request, no second client. Nothing is stored, the
+  /// client's AuthState is not touched, and a WRONG_DATACENTER refusal that is followed
+  /// sends the request again with this same token. Keep it out of logs, as any token.
+  std::string bearer = {};
 };
 
 /// Non-throwing result of an operation, the async twin of request(). ok() means
@@ -72,6 +79,25 @@ struct GraphQLOutcome {
 };
 
 using GraphQLCallback = std::function<void(GraphQLOutcome)>;
+
+/// What a request's failure says when the endpoint answered with an HTTP redirect (0.98.0;
+/// CrowdyJS `REDIRECT_NOT_FOLLOWED`). THE SDK FOLLOWS NO REDIRECT ON ANY TRANSPORT: the
+/// Application API answers a request itself and names another address only in a refusal
+/// the client reads (WRONG_DATACENTER, followed inside the estate), so a redirect comes
+/// from something between the client and the API, and following it would send the
+/// request's body and its Bearer token to wherever it names. A 3xx is therefore a failure
+/// of kind GraphQLErrorKind::Http with the 3xx as `httpStatus` and this text as `body` and
+/// `errorMessage`. It never names where the redirect pointed, and what the answer carried
+/// is not read: a 3xx with a GraphQL body is not a refusal to act on.
+///
+/// The default transports follow none (http_curl.cpp, websocket_curl.cpp). A TRANSPORT YOU
+/// SUPPLY (IHttpTransport, IAsyncHttpTransport, IWebSocketTransport) MUST NOT FOLLOW ONE
+/// EITHER: hand the 3xx back as the response it is. The client cannot see a redirect that
+/// a transport followed by itself: it sees only the last answer.
+inline constexpr std::string_view kRedirectNotFollowed =
+    "the endpoint answered with a redirect, which the SDK does not follow: a request and its "
+    "Bearer token go only to the address the client was given or one the Application API "
+    "named. Check the URL the client was given (its scheme, host and path).";
 
 /// Whether a failed request got no answer from the Application API at all (0.96.0): it
 /// failed on the network, it timed out, what came back was not GraphQL (a body that does

@@ -29,7 +29,9 @@ struct KitRuntimeOptions {
   long budgetWindowMs = 10000;
   /// Times a call is sent again when it did not run (`Busy`, `RateLimited`), or, when it
   /// carries an action id, after an unknown outcome (`DeadlineExceeded`, `Unavailable`,
-  /// `Moved`).
+  /// `Moved`). A hub whose start failed (`Unavailable`, `START_FAILED: `;
+  /// ExecReply::startFailed(), 0.98.0) is never called again: the platform holds it back,
+  /// and calling again starts nothing.
   int retries = 2;
   /// The player's id (decimal), to match `changed` messages.
   std::string playerId;

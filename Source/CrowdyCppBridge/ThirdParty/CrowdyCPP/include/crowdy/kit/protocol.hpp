@@ -129,6 +129,12 @@ struct KitReply {
   std::string code() const { return refusal ? refusal->code : std::string(); }
   graphql::Json value() const { return graphql::Json::fromMsgpack(payload); }
   std::string message() const { return ok() ? std::string() : payload; }
+  /// The hub's own start failed and the platform holds it back (0.98.0, ck-exec 0.28.0;
+  /// domains::ExecReply::startFailed). The call did not run, and the runtime did not send
+  /// it again: tell the player, and try later.
+  bool startFailed() const {
+    return status == domains::ExecStatus::Unavailable && payload.rfind("START_FAILED: ", 0) == 0;
+  }
 
   static KitReply from(domains::ExecReply reply);
   /// A refusal the kit makes itself, before anything is sent (a subscription past the cap).

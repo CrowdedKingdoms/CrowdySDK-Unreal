@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -11,6 +14,7 @@
 #include "crowdy/domains/domain_base.hpp"
 #include "crowdy/domains/types.hpp"
 #include "crowdy/generated/operations.hpp"
+#include "crowdy/graphql/schema_floor.hpp"
 
 /// World-data domains (Game API): chunks, voxels, actors, avatars, per-user
 /// app state, host election, and teleport. Durable storage — realtime edits
@@ -324,10 +328,124 @@ class VoxelsAPI : public DomainBase {
   /// them. They are generated from operations/voxels/ since 0.96.1 (0.96.0 wrote them out
   /// here while the published schema did not carry `voxelUpdateCount` and
   /// `deleteVoxelUpdates`).
+  ///
+  /// 0.98.0 wrote kVoxelUpdateCountDocument out here again, with `newestCreatedAt`
+  /// (Application API v2.97.0), while the published schema did not carry the field. Since
+  /// 0.98.1 it is the generated document again, the same bytes.
   static constexpr std::string_view kVoxelUpdateCountDocument =
       gen::voxels::kVoxelUpdateCountDocument;
   static constexpr std::string_view kDeleteVoxelUpdatesDocument =
       gen::voxels::kDeleteVoxelUpdatesDocument;
+
+  /// The three stored-edits reads as they are sent first: with `completeThrough`
+  /// (Application API v2.97.0). Generated from operations/voxels/ since 0.98.1, the same
+  /// bytes 0.98.0 wrote out here. Against an Application API that does not have the field,
+  /// the fallback documents below are sent in their place (listByDistance()).
+  static constexpr std::string_view kListVoxelUpdatesByDistanceDocument =
+      gen::voxels::kListVoxelUpdatesByDistanceDocument;
+  static constexpr std::string_view kListVoxelUpdatesByDistanceCellsDocument =
+      gen::voxels::kListVoxelUpdatesByDistanceCellsDocument;
+  static constexpr std::string_view kListVoxelUpdatesByDistanceCellsTimedDocument =
+      gen::voxels::kListVoxelUpdatesByDistanceCellsTimedDocument;
+
+  /// The same three reads without `completeThrough`: what is sent in their place, for the
+  /// rest of the client's lifetime, once an Application API has refused the field (one
+  /// before v2.97.0). They are 0.98.0's generated documents, byte for byte, written here
+  /// because operations/ holds one document for each operation name. ChunkStore's catch-up
+  /// sends the timed one always: it does not read `completeThrough`.
+  static constexpr std::string_view kListVoxelUpdatesByDistanceFallbackDocument =
+      R"gql(query ListVoxelUpdatesByDistance($input: ListVoxelUpdatesByDistanceInput!) {
+  listVoxelUpdatesByDistance(input: $input) {
+    centerCoordinate {
+      x
+      y
+      z
+    }
+    limit
+    skip
+    chunks {
+      coordinates {
+        x
+        y
+        z
+      }
+      voxels {
+        voxelUpdateId
+        appId
+        location {
+          x
+          y
+          z
+        }
+        voxelType
+        state
+        createdBy
+        createdAt
+      }
+    }
+  }
+})gql";
+  static constexpr std::string_view kListVoxelUpdatesByDistanceCellsFallbackDocument =
+      R"gql(query ListVoxelUpdatesByDistanceCells($input: ListVoxelUpdatesByDistanceInput!) {
+  listVoxelUpdatesByDistance(input: $input) {
+    limit
+    skip
+    chunks {
+      coordinates {
+        x
+        y
+        z
+      }
+      voxels {
+        location {
+          x
+          y
+          z
+        }
+        voxelType
+        state
+      }
+    }
+  }
+})gql";
+  static constexpr std::string_view kListVoxelUpdatesByDistanceCellsTimedFallbackDocument =
+      R"gql(query ListVoxelUpdatesByDistanceCellsTimed($input: ListVoxelUpdatesByDistanceInput!) {
+  listVoxelUpdatesByDistance(input: $input) {
+    limit
+    skip
+    chunks {
+      coordinates {
+        x
+        y
+        z
+      }
+      voxels {
+        location {
+          x
+          y
+          z
+        }
+        voxelType
+        state
+        createdAt
+      }
+    }
+  }
+})gql";
+
+  /// The `completeThrough` of a page listByDistance() and its region forms answered, or
+  /// nullopt when the Application API did not answer it (one before v2.97.0). Pass it as
+  /// the next read's `since`, with no margin of your own.
+  static std::optional<std::string> completeThroughOf(const graphql::Json& page) {
+    const graphql::Json through = page["completeThrough"];
+    if (!through.isString()) return std::nullopt;
+    return through.asString();
+  }
+  /// False once an Application API refused `completeThrough` as a field it does not have
+  /// (one before v2.97.0): from then on this client asks without it, for its lifetime.
+  bool completeThroughServed() const noexcept {
+    return completeThroughServed_->load(std::memory_order_relaxed);
+  }
 
   graphql::Json list(const graphql::JVal& input) const {
     graphql::JVal vars;
@@ -341,16 +459,44 @@ class VoxelsAPI : public DomainBase {
     execUnwrapAsync(gen::voxels::kListVoxelsDocument, vars, {}, std::move(cb));
   }
 
+  /// An app's recorded voxel edits around a chunk or in a box of chunks, grouped per chunk
+  /// and paged over chunks (`listVoxelUpdatesByDistance`).
+  ///
+  /// KEEPING A REGION CURRENT WITH `since` (0.98.0, Application API v2.97.0). Read the
+  /// region once without `since`. From then on pass the `completeThrough` of the last read
+  /// as `since` (completeThroughOf(page)), and add no margin of your own. `completeThrough`
+  /// is the time before which every edit of the region was readable when the read began,
+  /// so nothing dated earlier can still appear. The next read returns again the edits dated
+  /// at or after it, which you already hold. For a read of several pages, send every page
+  /// with the same `since` and keep the FIRST page's `completeThrough`. It moves on while
+  /// nobody edits, so a read of an unchanged region returns nothing.
+  ///
+  /// AGAINST AN APPLICATION API BEFORE v2.97.0 THE READ WORKS AS IT DID, and
+  /// `completeThrough` is null (completeThroughOf() answers nullopt). The first read asks
+  /// for the field; an older API refuses a field it does not have (HTTP 400, every error
+  /// GRAPHQL_VALIDATION_FAILED for that field), and this client then asks again without
+  /// it, once, with the same operation name and input, and asks without it for the rest of
+  /// its lifetime (completeThroughServed()). There, pass the newest `createdAt` you have
+  /// read, less a few seconds: an edit's `createdAt` is taken before the edit becomes
+  /// readable. Any other refusal is yours to see: the read is sent once for it, and
+  /// nothing is remembered. This is CrowdyJS's rule (`voxels.listByDistance`).
+  ///
+  /// A read with `since` reports a new edit, an edit written again and a reverted edit. It
+  /// cannot report an edit that is no longer there: edits a whole-chunk write replaced
+  /// (read chunks().byDistance with its `since`) and edits remove() took out (read the
+  /// region again after a removal).
   graphql::Json listByDistance(const graphql::JVal& input) const {
     graphql::JVal vars;
     vars["input"] = input;
-    return execUnwrap(gen::voxels::kListVoxelUpdatesByDistanceDocument, vars);
+    return storedEdits(kListVoxelUpdatesByDistanceDocument,
+                       kListVoxelUpdatesByDistanceFallbackDocument, vars);
   }
 
   void listByDistanceAsync(const graphql::JVal& input, graphql::GraphQLCallback cb) const {
     graphql::JVal vars;
     vars["input"] = input;
-    execUnwrapAsync(gen::voxels::kListVoxelUpdatesByDistanceDocument, vars, {}, std::move(cb));
+    storedEditsAsync(kListVoxelUpdatesByDistanceDocument,
+                     kListVoxelUpdatesByDistanceFallbackDocument, std::move(vars), std::move(cb));
   }
 
   /// listByDistance over a ChunkRegion: the recorded edits of its chunks, grouped per chunk and
@@ -368,19 +514,21 @@ class VoxelsAPI : public DomainBase {
   /// listInRegion() selecting only what rebuilds a cell: each chunk's `coordinates`, and each
   /// edit's `location`, `voxelType` and `state` (operation ListVoxelUpdatesByDistanceCells).
   /// The log keeps one row per position, the latest write, so a chunk's answer is bounded by
-  /// the positions ever edited in it, not by its history.
+  /// the positions ever edited in it, not by its history. It answers `completeThrough` as
+  /// listByDistance() does, with the same fallback.
   graphql::Json listInRegionCells(std::string_view appId, const ChunkRegion& area) const {
     graphql::JVal vars;
     vars["input"] = area.toInput(appId);
-    return execUnwrap(gen::voxels::kListVoxelUpdatesByDistanceCellsDocument, vars);
+    return storedEdits(kListVoxelUpdatesByDistanceCellsDocument,
+                       kListVoxelUpdatesByDistanceCellsFallbackDocument, vars);
   }
 
   void listInRegionCellsAsync(std::string_view appId, const ChunkRegion& area,
                               graphql::GraphQLCallback cb) const {
     graphql::JVal vars;
     vars["input"] = area.toInput(appId);
-    execUnwrapAsync(gen::voxels::kListVoxelUpdatesByDistanceCellsDocument, vars, {},
-                    std::move(cb));
+    storedEditsAsync(kListVoxelUpdatesByDistanceCellsDocument,
+                     kListVoxelUpdatesByDistanceCellsFallbackDocument, std::move(vars), std::move(cb));
   }
 
   /// listInRegionCells() with each edit's `createdAt`, the server time of its latest write,
@@ -388,18 +536,25 @@ class VoxelsAPI : public DomainBase {
   graphql::Json listInRegionCellsTimed(std::string_view appId, const ChunkRegion& area) const {
     graphql::JVal vars;
     vars["input"] = area.toInput(appId);
-    return execUnwrap(gen::voxels::kListVoxelUpdatesByDistanceCellsTimedDocument, vars);
+    return storedEdits(kListVoxelUpdatesByDistanceCellsTimedDocument,
+                       kListVoxelUpdatesByDistanceCellsTimedFallbackDocument, vars);
   }
 
   void listInRegionCellsTimedAsync(std::string_view appId, const ChunkRegion& area,
                                    graphql::GraphQLCallback cb) const {
     graphql::JVal vars;
     vars["input"] = area.toInput(appId);
-    execUnwrapAsync(gen::voxels::kListVoxelUpdatesByDistanceCellsTimedDocument, vars, {},
-                    std::move(cb));
+    storedEditsAsync(kListVoxelUpdatesByDistanceCellsTimedDocument,
+                     kListVoxelUpdatesByDistanceCellsTimedFallbackDocument, std::move(vars),
+                     std::move(cb));
   }
 
   /// Durable single-voxel update (requires update_voxel_data permission).
+  ///
+  /// From Application API v2.97.0 an edit that cannot be recorded within 5 seconds is
+  /// refused PLATFORM_BUSY and NOTHING IS WRITTEN: graphql::platformBusyOf(errors) reads
+  /// it, with the wait the API names. Send the edit again after that wait. The SDK never
+  /// sends a write again by itself.
   graphql::Json update(const graphql::JVal& input) const {
     graphql::JVal vars;
     vars["input"] = input;
@@ -438,6 +593,10 @@ class VoxelsAPI : public DomainBase {
 
   /// Moderation: revert a region/user's voxel edits. Accepts idempotencyKey
   /// inside the input.
+  ///
+  /// From Application API v2.97.0 a rollback too large to be recorded in time is refused
+  /// PLATFORM_BUSY and changes nothing (graphql::platformBusyOf): roll back a shorter
+  /// window.
   graphql::Json rollback(const graphql::JVal& input) const {
     graphql::JVal vars;
     vars["input"] = input;
@@ -450,16 +609,20 @@ class VoxelsAPI : public DomainBase {
     execUnwrapAsync(gen::voxels::kRollbackVoxelUpdatesDocument, vars, {}, std::move(cb));
   }
 
-  /// Count an app's recorded voxel edits and the chunks that hold them (`voxelUpdateCount`;
-  /// 0.96.0, Application API v2.95.0): every edit of the app, or those in a box of chunks,
-  /// those made in a time window, or both. One edit is counted for each voxel position that
-  /// holds one. Read-only. Requires `manage_apps` on the app: call it with an app token of
-  /// an account that holds it, as rollback().
+  /// Count an app's recorded voxel edits and the chunks that hold them, and answer how
+  /// recent the newest is (`voxelUpdateCount`; 0.96.0): every edit of the app, or those in a
+  /// box of chunks, those made in a time window, or both. One edit is counted for each voxel
+  /// position that holds one. Read-only. Requires `manage_apps` on the app: call it with an
+  /// app token of an account that holds it, as rollback().
+  ///
+  /// SINCE 0.98.0 IT NEEDS APPLICATION API v2.97.0 (v2.95.0 before): it selects
+  /// `newestCreatedAt`, the newest `createdAt` among the edits it counted (null when none
+  /// match), which an earlier Application API refuses with HTTP 400.
   ///
   /// `selection` is the VoxelUpdateSelectionInput: `appId`, an optional box (`lowChunk` and
   /// `highChunk`, both inclusive, of any size) and an optional time window (`from`, `to`,
-  /// both inclusive, on each edit's createdAt). The answer has `edits` (a decimal string)
-  /// and `chunks`.
+  /// both inclusive, on each edit's createdAt). The answer has `edits` (a decimal string),
+  /// `chunks` and `newestCreatedAt`.
   graphql::Json count(const graphql::JVal& selection) const {
     graphql::JVal vars;
     vars["input"] = selection;
@@ -545,6 +708,80 @@ class VoxelsAPI : public DomainBase {
     total.edits = std::to_string(edits);
     return total;
   }
+
+ private:
+  /// One selected root field's value, as execUnwrap answers it.
+  static graphql::Json unwrapped(const graphql::Json& data) {
+    if (data.isObject() && data.size() == 1) {
+      graphql::Json single;
+      data.forEachMember([&](std::string_view, graphql::Json v) { single = v; });
+      return single;
+    }
+    return data;
+  }
+
+  /// A stored-edits read: `with` selects `completeThrough` and `without` is the same
+  /// operation less that field. Asks with the field until an Application API has refused it
+  /// for that field alone, then without it, for this client's lifetime.
+  graphql::Json storedEdits(std::string_view with, std::string_view without,
+                            const graphql::JVal& vars) const {
+    if (completeThroughServed_->load(std::memory_order_relaxed)) {
+      graphql::GraphQLOutcome out = gql_->requestOutcome(with, vars);
+      if (out.ok()) return unwrapped(out.data);
+      // Only the one refusal that says this API has no such field. Anything else is the
+      // caller's to see: the read is not sent twice for it.
+      if (!graphql::refusedOnlyForUnknownField(out, "VoxelUpdatesByDistanceResponse", "completeThrough")) {
+#ifndef CROWDY_NO_EXCEPTIONS
+        graphql::throwOutcome(out);
+#else
+        return {};
+#endif
+      }
+      completeThroughServed_->store(false, std::memory_order_relaxed);
+    }
+    return execUnwrap(without, vars);
+  }
+
+  void storedEditsAsync(std::string_view with, std::string_view without, graphql::JVal vars,
+                        graphql::GraphQLCallback cb) const {
+    if (!completeThroughServed_->load(std::memory_order_relaxed)) {
+      execUnwrapAsync(without, vars, {}, std::move(cb));
+      return;
+    }
+    // What the completion keeps must not own the client (a transport keeps the completion
+    // of a request in flight, and the client keeps the transport): the client is held
+    // weakly, and the second request is made only while this API object is alive.
+    auto scope = asyncScope_;
+    std::weak_ptr<graphql::GraphQLClient> weak = gql_;
+    auto served = completeThroughServed_;
+    gql_->requestAsync(
+        with, vars, {},
+        [scope, weak, served, without = std::string(without), vars,
+         cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+          scope->run([&] {
+            if (!out.ok() &&
+                graphql::refusedOnlyForUnknownField(out, "VoxelUpdatesByDistanceResponse", "completeThrough")) {
+              served->store(false, std::memory_order_relaxed);
+              if (const auto client = weak.lock()) {
+                client->requestAsync(without, vars, {},
+                                     [scope, cb = std::move(cb)](graphql::GraphQLOutcome again) mutable {
+                                       scope->run([&] {
+                                         if (again.ok()) again.data = unwrapped(again.data);
+                                         cb(std::move(again));
+                                       });
+                                     });
+                return;
+              }
+            }
+            if (out.ok()) out.data = unwrapped(out.data);
+            cb(std::move(out));
+          });
+        });
+  }
+
+  /// Shared with the completions of the async reads, which can outlive this object.
+  std::shared_ptr<std::atomic<bool>> completeThroughServed_ =
+      std::make_shared<std::atomic<bool>>(true);
 };
 
 /// client.actors() — durable actor records (realtime presence is UDP-side).

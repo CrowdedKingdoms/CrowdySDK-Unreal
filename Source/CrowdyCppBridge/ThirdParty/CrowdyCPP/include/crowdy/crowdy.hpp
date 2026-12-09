@@ -10,6 +10,7 @@
 ///   crowdy::kit                 — Game Kit (the starter hubs' clients, social helpers, wire codecs)
 
 #include "crowdy/client.hpp"
+#include "crowdy/version.hpp"
 #include "crowdy/domains/admin.hpp"
 #include "crowdy/game_session.hpp"
 #include "crowdy/generated/enums.hpp"

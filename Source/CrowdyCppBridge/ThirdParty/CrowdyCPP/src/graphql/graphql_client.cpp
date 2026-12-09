@@ -33,6 +33,17 @@ GraphQLOutcome interpret(int httpStatus, const std::string& body, std::size_t ma
   GraphQLOutcome out;
   out.httpStatus = httpStatus;
 
+  // A redirect the transport did not follow, as no transport may (kRedirectNotFollowed).
+  // What it carried is not read: its body is not the Application API's answer, and a
+  // refusal in it must not move the client.
+  if (httpStatus >= 300 && httpStatus < 400) {
+    out.status = Errc::Rejected;
+    out.kind = GraphQLErrorKind::Http;
+    out.body = std::string(kRedirectNotFollowed);
+    out.errorMessage = out.body;
+    return out;
+  }
+
   // GraphQL servers return errors with 200 or 4xx; try to parse either way.
   Json parsed = Json::parse(body);
   if (!parsed.ok()) {
@@ -307,7 +318,9 @@ HttpRequest GraphQLClient::buildHttpRequest(std::string_view document, const JVa
   req.cancel = options.cancel;
   req.headers.emplace_back("Content-Type", "application/json");
   req.headers.emplace_back("Accept", "application/json");
-  const std::string token = auth_->token();
+  // One request may carry another token than the client's own (RequestOptions::bearer):
+  // the client's is neither read nor changed for it.
+  const std::string token = options.bearer.empty() ? auth_->token() : options.bearer;
   if (!token.empty()) req.headers.emplace_back("Authorization", "Bearer " + token);
   return req;
 }

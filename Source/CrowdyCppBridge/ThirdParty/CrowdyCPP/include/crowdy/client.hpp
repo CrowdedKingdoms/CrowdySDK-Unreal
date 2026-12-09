@@ -1,5 +1,7 @@
 #pragma once
 
+#include "crowdy/version.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
