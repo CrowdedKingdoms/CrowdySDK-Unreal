@@ -182,6 +182,7 @@ namespace
 		void MuteVoiceChat() { Calls.Add(TEXT("mute")); }
 		void StartVoiceChat() { Calls.Add(TEXT("start")); }
 		void SetUserMuted(const int64 UserId, const bool bMuted) { Calls.Add(FString::Printf(TEXT("mute user %lld %d"), UserId, bMuted ? 1 : 0)); }
+		void SetUserSpatialMuted(const int64 UserId, const bool bMuted) { Calls.Add(FString::Printf(TEXT("spatial mute user %lld %d"), UserId, bMuted ? 1 : 0)); }
 		void SetUserVolume(const int64 UserId, const float Volume) { Calls.Add(FString::Printf(TEXT("volume user %lld %.2f"), UserId, Volume)); }
 		void SetChannelVoice(const int64 ChannelId, const bool bOn, const ECrowdyChannelVoiceMode Mode)
 		{
@@ -773,10 +774,12 @@ bool FCrowdyVoiceMutedUsersTest::RunTest(const FString& Parameters)
 
 	FCrowdyVoiceSettings Settings;
 	Settings.MutedUsers.Add(7);
+	Settings.SpatialMutedUsers.Add(9);
 	Settings.UserVolumes.Add(8, 0.5f);
 	FCrowdyVoiceTestVoiceChat NextMap;
 	Settings.ApplyTo(NextMap, 1);
 	TestTrue(TEXT("a mute carries to the next map"), NextMap.Calls.Contains(TEXT("mute user 7 1")));
+	TestTrue(TEXT("and so does a spatial mute"), NextMap.Calls.Contains(TEXT("spatial mute user 9 1")));
 	TestTrue(TEXT("and so does a volume"), NextMap.Calls.Contains(TEXT("volume user 8 0.50")));
 	return true;
 }
@@ -1276,6 +1279,125 @@ bool FCrowdyVoiceChannelBusSendTest::RunTest(const FString& Parameters)
 	FCrowdyVoiceTestVoiceChat NextMap;
 	Settings.ApplyTo(NextMap, 1);
 	TestTrue(TEXT("a bus send carries to the next map"), NextMap.Calls.Contains(FString::Printf(TEXT("bus send 812 %s 0.50 1"), *Bus->GetName())));
+	return true;
+}
+
+// A spatial mute drops a user's spatial voice before it is decoded, while the same user's channel voice plays on.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceSpatialMuteTest,
+	"CrowdySDK.CrowdyVoice.SpatialMuteKeepsChannelVoice", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceSpatialMuteTest::RunTest(const FString& Parameters)
+{
+	const FString Uuid = FString::Printf(TEXT("%032X"), 46);
+	const FString Channel = UVoiceChatSubsystem::ChannelStreamKey(812, Uuid);
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	VoiceChat->ResolveSpeakerUser = [](const FGuid&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
+	VoiceChat->SetMapDistance(1);
+	VoiceChat->StartPlaybackForTest();
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+		VoiceChat->ResolveSpeakerUser = nullptr;
+	};
+	VoiceChat->SetChannelVoice(812, true, ECrowdyChannelVoiceMode::Listen);
+
+	FClientAudioNotification Notification;
+	Notification.UUID = FCrowdyActorId::FromStringOrUnset(Uuid);
+	Notification.ChunkX = 10;
+	Notification.ChunkY = 20;
+	const FString Spatial = Notification.UUID.ToString();
+	// The talker is in the listener's chunk and on the channel at once; frames 50 apart, so none is late.
+	const auto Receive = [&](const int32 Frame)
+	{
+		const int64 SentMs = Frame * 20;
+		Notification.Payload = Talker.PacketAt(*this, Frame);
+		VoiceChat->ReceiveChannelAudioForTest(812, Uuid, Notification.Payload, SentMs);
+		VoiceChat->HandleAudioForTest(Notification, SentMs);
+		return SentMs;
+	};
+
+	VoiceChat->UpdatePlaybackForTest(Receive(0) + DueMs);
+	TestTrue(TEXT("CONTROL: the talker's spatial voice plays"), VoiceChat->PlaysOutputForTest(Spatial));
+	TestTrue(TEXT("CONTROL: and so does their channel voice"), VoiceChat->PlaysOutputForTest(Channel));
+
+	VoiceChat->SetUserSpatialMuted(77, true);
+	TestTrue(TEXT("muting leaves their open channel stream playing"), VoiceChat->PlaysOutputForTest(Channel));
+	TestTrue(TEXT("the user reads as spatially muted"), VoiceChat->IsUserSpatialMuted(77));
+	TestFalse(TEXT("and not as muted everywhere"), VoiceChat->IsUserMuted(77));
+	const int64 MutedBefore = VoiceChat->GetStats().PacketsMuted;
+	VoiceChat->UpdatePlaybackForTest(Receive(50) + DueMs);
+	TestFalse(TEXT("a spatial mute stops their spatial voice"), VoiceChat->PlaysOutputForTest(Spatial));
+	TestEqual(TEXT("dropping it before decode"), VoiceChat->GetStats().PacketsMuted, MutedBefore + 1);
+	TestTrue(TEXT("while their channel voice plays on"), VoiceChat->PlaysOutputForTest(Channel));
+
+	VoiceChat->SetUserSpatialMuted(77, false);
+	VoiceChat->UpdatePlaybackForTest(Receive(100) + DueMs);
+	TestTrue(TEXT("unmuting brings their spatial voice back"), VoiceChat->PlaysOutputForTest(Spatial));
+
+	VoiceChat->SetUserMuted(77, true);
+	VoiceChat->UpdatePlaybackForTest(Receive(150) + DueMs);
+	TestFalse(TEXT("a full mute still stops their spatial voice"), VoiceChat->PlaysOutputForTest(Spatial));
+	TestFalse(TEXT("and their channel voice"), VoiceChat->PlaysOutputForTest(Channel));
+	return true;
+}
+
+// With anyone spatially muted, an unknown nearby speaker waits for their user; a channel speaker never does.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceSpatialMuteUnknownSpeakerTest,
+	"CrowdySDK.CrowdyVoice.SpatialMuteHoldsAnUnknownSpeaker", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceSpatialMuteUnknownSpeakerTest::RunTest(const FString& Parameters)
+{
+	const FString Uuid = FString::Printf(TEXT("%032X"), 47);
+	FCrowdyVoiceTestTalker Talker;
+	// Past the longest playout delay the settings allow.
+	constexpr int64 DueMs = 500;
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	TMap<FGuid, TFunction<void(int64)>> Pending;
+	VoiceChat->ResolveSpeakerUser = [&Pending](const FGuid& SpeakerId, TFunction<void(int64)> OnResolved) { Pending.Add(SpeakerId, MoveTemp(OnResolved)); };
+	VoiceChat->SetMapDistance(1);
+	VoiceChat->StartPlaybackForTest();
+	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+		VoiceChat->ResolveSpeakerUser = nullptr;
+	};
+	VoiceChat->SetUserSpatialMuted(88, true);
+
+	const FString Waiting = FString::Printf(TEXT("%032X"), 48);
+	TestFalse(TEXT("with someone spatially muted, an unknown nearby speaker waits for the lookup"), VoiceChat->AdmitSpeakerForTest(Waiting, 0));
+	TestTrue(TEXT("an unknown channel speaker plays at once"),
+		VoiceChat->AdmitSpeakerForTest(UVoiceChatSubsystem::ChannelStreamKey(812, FString::Printf(TEXT("%032X"), 49)), 0, 812));
+
+	FClientAudioNotification Notification;
+	Notification.UUID = FCrowdyActorId::FromStringOrUnset(Uuid);
+	Notification.ChunkX = 10;
+	Notification.ChunkY = 20;
+	const FString Spatial = Notification.UUID.ToString();
+	const auto Receive = [&](const int32 Frame)
+	{
+		const int64 SentMs = Frame * 20;
+		Notification.Payload = Talker.PacketAt(*this, Frame);
+		VoiceChat->HandleAudioForTest(Notification, SentMs);
+		return SentMs;
+	};
+	Receive(0);
+	// A lookup slower than the hold lets the speaker play until it answers.
+	const int32 PastHold = static_cast<int32>(UVoiceChatSubsystem::UserLookupHoldMs / 20) + 1;
+	VoiceChat->UpdatePlaybackForTest(Receive(PastHold) + DueMs);
+	TestTrue(TEXT("CONTROL: an unknown speaker plays once the hold passes"), VoiceChat->PlaysOutputForTest(Spatial));
+
+	TFunction<void(int64)>* Answer = Pending.Find(VoiceChat->TrackedSpeakerIdForTest(Spatial));
+	TestNotNull(TEXT("CONTROL: their user was asked for"), Answer);
+	if (Answer)
+	{
+		(*Answer)(88);
+	}
+	TestFalse(TEXT("a late answer naming a spatially muted user stops their spatial voice"), VoiceChat->PlaysOutputForTest(Spatial));
 	return true;
 }
 

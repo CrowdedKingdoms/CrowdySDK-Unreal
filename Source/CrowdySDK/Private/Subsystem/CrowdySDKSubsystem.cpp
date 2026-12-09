@@ -895,6 +895,32 @@ bool UCrowdySDKSubsystem::IsVoiceSpeakerMuted(const int64 UserId) const
 	return VoiceSettings.MutedUsers.Contains(UserId);
 }
 
+void UCrowdySDKSubsystem::SetVoiceSpeakerSpatialMuted(const int64 UserId, const bool bMuted)
+{
+	if (UserId == 0)
+	{
+		UE_LOG(LogCrowdySDK, Warning, TEXT("Set Voice Speaker Spatial Muted needs a user id; 0 is no user. Get Voice Speaker User Id answers 0 until the speaker's user is known."));
+		return;
+	}
+	if (bMuted)
+	{
+		VoiceSettings.SpatialMutedUsers.Add(UserId);
+	}
+	else
+	{
+		VoiceSettings.SpatialMutedUsers.Remove(UserId);
+	}
+	if (UVoiceChatSubsystem* VoiceChat = BoundVoiceChat.Get())
+	{
+		VoiceChat->SetUserSpatialMuted(UserId, bMuted);
+	}
+}
+
+bool UCrowdySDKSubsystem::IsVoiceSpeakerSpatialMuted(const int64 UserId) const
+{
+	return VoiceSettings.SpatialMutedUsers.Contains(UserId);
+}
+
 void UCrowdySDKSubsystem::SetVoiceSpeakerVolume(const int64 UserId, const float Volume)
 {
 	if (UserId == 0)

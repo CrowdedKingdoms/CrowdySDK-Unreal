@@ -181,6 +181,10 @@ public:
 	void SetUserMuted(int64 UserId, bool bMuted);
 	bool IsUserMuted(int64 UserId) const { return MutedUsers.Contains(UserId); }
 
+	/** As SetUserMuted, for the user's spatial voice only; their channel voice still plays. */
+	void SetUserSpatialMuted(int64 UserId, bool bMuted);
+	bool IsUserSpatialMuted(int64 UserId) const { return SpatialMutedUsers.Contains(UserId); }
+
 	/** 1 is as received, 0 silent, up to 4. */
 	void SetUserVolume(int64 UserId, float Volume);
 	float GetUserVolume(int64 UserId) const;
@@ -339,6 +343,7 @@ private:
 
 	TMap<FString, FSpeakerInfo> SpeakerInfos;
 	TSet<int64> MutedUsers;
+	TSet<int64> SpatialMutedUsers;
 	TMap<int64, float> UserVolumes;
 	TMap<int64, ECrowdyChannelVoiceMode> VoiceChannels;
 	TSet<int64> MutedChannels;

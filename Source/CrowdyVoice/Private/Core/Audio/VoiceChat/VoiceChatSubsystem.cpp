@@ -563,6 +563,28 @@ void UVoiceChatSubsystem::SetUserMuted(const int64 UserId, const bool bMuted)
 	}
 }
 
+void UVoiceChatSubsystem::SetUserSpatialMuted(const int64 UserId, const bool bMuted)
+{
+	if (UserId == 0)
+	{
+		return;
+	}
+	if (!bMuted)
+	{
+		SpatialMutedUsers.Remove(UserId);
+		return;
+	}
+
+	SpatialMutedUsers.Add(UserId);
+	for (const TPair<FString, FSpeakerInfo>& Pair : SpeakerInfos)
+	{
+		if (Pair.Value.UserId == UserId && Pair.Value.ChannelId == 0 && Runtime)
+		{
+			Runtime->Playback.Forget(Pair.Key);
+		}
+	}
+}
+
 void UVoiceChatSubsystem::SetUserVolume(const int64 UserId, const float Volume)
 {
 	if (UserId == 0)
@@ -838,7 +860,12 @@ bool UVoiceChatSubsystem::AdmitSpeaker(const FString& SpeakerKey, FSpeakerInfo& 
 		});
 	}
 
-	return AdmitsSpeaker(Info.UserId, MutedUsers, Info.bAnswered, NowMs - Info.FirstSeenMs);
+	const int64 SinceFirstSeenMs = NowMs - Info.FirstSeenMs;
+	if (!AdmitsSpeaker(Info.UserId, MutedUsers, Info.bAnswered, SinceFirstSeenMs))
+	{
+		return false;
+	}
+	return Info.ChannelId != 0 || AdmitsSpeaker(Info.UserId, SpatialMutedUsers, Info.bAnswered, SinceFirstSeenMs);
 }
 
 bool UVoiceChatSubsystem::AdmitsSpeaker(const int64 UserId, const TSet<int64>& Muted, const bool bAnswered, const int64 SinceFirstSeenMs)
@@ -947,7 +974,8 @@ void UVoiceChatSubsystem::HandleSpeakerUser(const FString& SpeakerKey, const int
 		}
 		Pair.Value.UserId = UserId;
 		Pair.Value.bAnswered = true;
-		if (MutedUsers.Contains(UserId) && Runtime)
+		const bool bSpatialMuted = Pair.Value.ChannelId == 0 && SpatialMutedUsers.Contains(UserId);
+		if ((MutedUsers.Contains(UserId) || bSpatialMuted) && Runtime)
 		{
 			Runtime->Playback.Forget(Pair.Key);
 		}
