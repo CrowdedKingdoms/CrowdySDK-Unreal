@@ -27,7 +27,7 @@ Every release has the same subsections, in this order:
 A subsection with nothing to say is written as "None." so you never have to guess whether
 something was left out.
 
-## Unreleased (after 2.32.0)
+## 2.33.0
 
 **Verdict.** Nothing breaks on the hosted tiers and nothing is deprecated. New: a channel's received voice can be copied to an Audio Bus, so world speakers can play it, C++ can hear the player's own outgoing voice locally, a raised voice (a shout) can fade with an attenuation of its own, and one player's spatial voice can be muted while their channel voice plays. CrowdyCPP 0.98.1 raises the Application API sign-in needs to v2.96.0.
 
@@ -46,7 +46,7 @@ something was left out.
 **Do this, in order**
 
 1. Nothing is required.
-2. To play a channel through world speakers: create an Audio Bus asset, then a Source Bus asset whose **Audio Bus** is that bus. Put an Audio Component on each speaker with **Sound** set to the Source Bus and the attenuation you want, and start it playing.
+2. To play a channel through world speakers: create an Audio Bus asset, then a Source Bus asset whose **Audio Bus Return** is that bus. Put an Audio Component on each speaker with **Sound** set to the Source Bus and the attenuation you want, and start it playing.
 3. Call **Set Voice Channel Bus Send** with the channel id and the Audio Bus once, for example where you call **Start Channel Voice**. Turn **Output To Bus Only** on if listeners should hear the channel only from the speakers.
 4. If your game captures the microphone itself and pushes it through `FeedVoicePcm` only so the player hears their own voice locally, bind `OnLocalVoiceFrame` on the map's `UVoiceChatSubsystem` instead, queue each frame on a 48000 Hz mono `USoundWaveProcedural`, and let **Start Voice Chat** and **Stop Voice Chat** own the microphone again.
 5. To let a shout carry: make a **Sound Attenuation** asset with a longer falloff than your **Attenuation**, set it as **Raised Voice Attenuation**, and have the shout call **Set Voice Chat Distance** with more chunks than the map's **Voice Distance**, then **Reset Voice Chat Distance** when it ends. The listener's SDK makes the switch, so listeners need this version; the sender's does not matter.

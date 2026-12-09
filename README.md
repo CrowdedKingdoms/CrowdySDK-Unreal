@@ -5,16 +5,15 @@ games with large numbers of concurrent players. It connects your project to the 
 platform and gives you a small C++ and Blueprint surface for real-time replication, server-owned
 gameplay state, voice, teams, channels, and avatars.
 
-**Current version: 2.32.0** (Unreal Engine 5.8).
+**Current version: 2.33.0** (Unreal Engine 5.8).
 
 **Upgrading? Read [MIGRATION.md](MIGRATION.md): every release from 2.24.0 lists what changed and the exact steps to migrate.**
 
-**New in 2.32.0:** the game session tells you when the server stops placing the local player where they stand
-because they have no access there (On Presence Changed, Is Present Here, Get Not Present Chunk; needs realtime
-servers v0.51.0), and the Crowdy SDK subsystem says why a realtime connection was refused (On Connect Failed, Get
-Last Connect Failure) and waits the time the platform names, at most 30 seconds, before connecting again. Crowdy
-Studio shows the organization's compute ceiling and can delete managed players from the command line. A keepalive
-refused for lack of access no longer fires On Send Refused. CrowdyCPP 0.95.0. Nothing breaks; follow MIGRATION.md.
+**New in 2.33.0:** a channel's voice can play through speakers placed in the world (Set Voice Channel Bus Send), C++
+can hear the player's own sent voice locally (OnLocalVoiceFrame), a shout that reaches farther than the map's Voice
+Distance can play with an attenuation of its own (Raised Voice Attenuation), and one player's nearby voice can be
+muted while their channel voice plays (Set Voice Speaker Spatial Muted). CrowdyCPP 0.98.1: sign-in needs Application
+API v2.96.0, which every hosted tier runs. Nothing breaks; follow MIGRATION.md.
 
 **Earlier releases:** each one's notes are on this repository's
 [releases page](https://github.com/CrowdedKingdoms/CrowdySDK-Unreal/releases), in the
