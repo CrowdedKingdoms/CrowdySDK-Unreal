@@ -91,21 +91,21 @@ public:
 	void UpdateAvatarAppState(int64 AvatarId, const FString& State,
 	                          FOnAppStateSuccess OnSuccess, FOnAvatarError OnError);
 
-	/** Serializes any USTRUCT to a base64 string for use as avatar state. Connect any struct pin to State. */
+	/** Serializes State to a base64 string for use as avatar state. Avatar state may hold only numbers, booleans, enums, strings and structs of those; a Date Time or Timespan counts as a number, and a flags enum is refused. Any other type returns an empty string. */
 	UFUNCTION(BlueprintCallable, CustomThunk,
 		meta=(CustomStructureParam="State"),
 		Category="Crowdy SDK|Avatars|State", DisplayName="Serialize Struct to Avatar State")
 	static FString SerializeToAvatarState(const int32& State);
 	DECLARE_FUNCTION(execSerializeToAvatarState);
 
-	/** Deserializes a base64 avatar state string back into a USTRUCT. Returns false, leaving OutStruct unchanged, if the state does not decode into exactly this type. */
+	/** Deserializes a base64 avatar state string into OutStruct. Avatar state may hold only numbers, booleans, enums, strings and structs of those; a Date Time or Timespan counts as a number, and a flags enum is refused. Returns false, leaving OutStruct unchanged, for any other type or a state that does not decode into exactly this type. An enum value this build does not declare reads as the enum's None value if it has one, otherwise its MAX value. */
 	UFUNCTION(BlueprintCallable, CustomThunk,
 		meta=(CustomStructureParam="OutStruct"),
 		Category="Crowdy SDK|Avatars|State", DisplayName="Deserialize Avatar State to Struct")
 	static bool DeserializeFromAvatarState(const FString& State, int32& OutStruct);
 	DECLARE_FUNCTION(execDeserializeFromAvatarState);
 
-	/** Fetches this app's per-avatar state and deserializes it into OutState (any USTRUCT). Branch on bSuccess; with no state yet it is true and OutState is the type's default; a state that does not decode is a failure. */
+	/** Fetches this app's per-avatar state and deserializes it into OutState. Avatar state may hold only numbers, booleans, enums, strings and structs of those; a Date Time or Timespan counts as a number, and a flags enum is refused. Any other type is a failure. Branch on bSuccess; with no state yet it is true and OutState is the type's default; a state that does not decode is a failure. An enum value this build does not declare reads as the enum's None value if it has one, otherwise its MAX value. */
 	UFUNCTION(BlueprintCallable, CustomThunk,
 		meta=(Latent, LatentInfo="LatentInfo", CustomStructureParam="OutState", WorldContext="WorldContextObject"),
 		Category="Crowdy SDK|Avatars|State", DisplayName="Get Avatar App State As")
@@ -113,7 +113,7 @@ public:
 	                         bool& bSuccess, FCrowdyAvatarError& OutError);
 	DECLARE_FUNCTION(execGetAvatarAppStateAs);
 
-	/** Serializes any USTRUCT and sets it as this app's per-avatar state. Branch on bSuccess. */
+	/** Serializes State and sets it as this app's per-avatar state. Avatar state may hold only numbers, booleans, enums, strings and structs of those; a Date Time or Timespan counts as a number, and a flags enum is refused. Any other type is a failure and nothing is sent. Branch on bSuccess. */
 	UFUNCTION(BlueprintCallable, CustomThunk,
 		meta=(Latent, LatentInfo="LatentInfo", CustomStructureParam="State", WorldContext="WorldContextObject"),
 		Category="Crowdy SDK|Avatars|State", DisplayName="Set Avatar App State As")

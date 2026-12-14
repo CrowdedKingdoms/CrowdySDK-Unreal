@@ -14,29 +14,29 @@ struct FVoxelIDData
 	GENERATED_BODY()
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	int64 Cx;
+	int64 Cx = 0;
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	int64 Cy;
+	int64 Cy = 0;
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	int64 Cz;
-    
-	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	int32 Vx;
+	int64 Cz = 0;
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	int32 Vy;
+	int32 Vx = 0;
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	int32 Vz;
+	int32 Vy = 0;
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	EVoxelType VoxelType;
+	int32 Vz = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
+	EVoxelType VoxelType = EVoxelType::AIR;
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
 	FVoxelState VoxelState;
 
 	UPROPERTY(BlueprintReadWrite, Category="Voxel IDData")
-	EVoxelSystemType VoxelSystemType; 
+	EVoxelSystemType VoxelSystemType = EVoxelSystemType::Classic;
 };

@@ -16,13 +16,13 @@ struct FPlacedObjectState
 	FString ObjectID;
 
 	UPROPERTY(BlueprintReadWrite, Category = "Voxel State | Game Objects")
-	FVector Location;
+	FVector Location = FVector::ZeroVector;
 
 	UPROPERTY(BlueprintReadWrite, Category = "Voxel State | Game Objects")
-	FRotator Rotation;
+	FRotator Rotation = FRotator::ZeroRotator;
 
 	UPROPERTY(BlueprintReadWrite, Category = "Voxel State | Game Objects")
-	FVector Scale;
+	FVector Scale = FVector::OneVector;
 
 	FString ToString() const
 	{
