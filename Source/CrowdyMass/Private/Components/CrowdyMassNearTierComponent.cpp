@@ -6,6 +6,7 @@
 #include "Assets/CrowdyMassAnimSet.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Engine/World.h"
 #include "Fragments/CrowdyMassAnimFragments.h"
@@ -505,7 +506,7 @@ void UCrowdyMassNearTierComponent::ApplyMeshTransformFromBoundEntity(const FMass
 	const FMassRepresentationSubsystemSharedFragment* SharedFragment =
 		EntityManager.GetSharedFragmentDataPtr<FMassRepresentationSubsystemSharedFragment>(BoundEntity);
 	UMassRepresentationSubsystem* RepresentationSubsystem =
-		SharedFragment ? SharedFragment->RepresentationSubsystem : nullptr;
+		SharedFragment ? CrowdyMassEngineCompat::GetRepresentationSubsystem(*SharedFragment) : nullptr;
 	if (!Representation || !RepresentationSubsystem)
 	{
 		return;

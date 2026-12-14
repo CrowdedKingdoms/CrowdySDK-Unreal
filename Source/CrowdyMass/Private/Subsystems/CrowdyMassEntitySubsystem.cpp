@@ -8,6 +8,7 @@
 #include "Components/CrowdyMassEntityTraitsComponent.h"
 #include "Components/InstancedSkinnedMeshComponent.h"
 #include "CoreGlobals.h"
+#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Fragments/CrowdyMassAnimFragments.h"
 #include "Data/CrowdyEntityTypes.h"
@@ -237,7 +238,7 @@ void LogSkinnedMeshShadowDiagnostics(UWorld* World)
 			*GetNameSafe(TransformProvider ? TransformProvider->GetClass() : nullptr),
 			TransformProvider && TransformProvider->IsEnabled() ? 1 : 0,
 			TransformProvider && TransformProvider->IsCompiling() ? 1 : 0,
-			TransformProvider ? TransformProvider->GetUniqueAnimationCount() : 0u,
+			CrowdyMassEngineCompat::GetUniqueAnimationCount(TransformProvider, SkinnedAsset),
 			bHasAnimationMinScreenSize ? *FString::Printf(TEXT("%.3f"), AnimationMinScreenSize) : TEXT("Unavailable"),
 			Component->CastShadow ? 1 : 0,
 			Component->bCastDynamicShadow ? 1 : 0,
@@ -288,7 +289,7 @@ void RecreateSkinnedMeshRenderState(UWorld* World)
 			TransformProvider &&
 			TransformProvider->IsEnabled() &&
 			!TransformProvider->IsCompiling() &&
-			TransformProvider->GetUniqueAnimationCount() > 0 &&
+			CrowdyMassEngineCompat::GetUniqueAnimationCount(TransformProvider, Component->GetSkinnedAsset()) > 0 &&
 			Component->GetInstanceCount() > 0;
 
 		if (bProviderReady)
@@ -307,7 +308,7 @@ void RecreateSkinnedMeshRenderState(UWorld* World)
 			*GetNameSafe(TransformProvider ? TransformProvider->GetClass() : nullptr),
 			TransformProvider && TransformProvider->IsEnabled() ? 1 : 0,
 			TransformProvider && TransformProvider->IsCompiling() ? 1 : 0,
-			TransformProvider ? TransformProvider->GetUniqueAnimationCount() : 0u,
+			CrowdyMassEngineCompat::GetUniqueAnimationCount(TransformProvider, Component->GetSkinnedAsset()),
 			bProviderReady ? 1 : 0);
 	}
 
@@ -375,7 +376,7 @@ void ForceSkinnedMeshAlwaysAnimate(UWorld* World)
 			*GetNameSafe(TransformProvider ? TransformProvider->GetClass() : nullptr),
 			TransformProvider && TransformProvider->IsEnabled() ? 1 : 0,
 			TransformProvider && TransformProvider->IsCompiling() ? 1 : 0,
-			TransformProvider ? TransformProvider->GetUniqueAnimationCount() : 0u,
+			CrowdyMassEngineCompat::GetUniqueAnimationCount(TransformProvider, Component->GetSkinnedAsset()),
 			bHadPreviousAnimationMinScreenSize ? *FString::Printf(TEXT("%.3f"), PreviousAnimationMinScreenSize) : TEXT("Unavailable"),
 			bHasCurrentAnimationMinScreenSize ? *FString::Printf(TEXT("%.3f"), CurrentAnimationMinScreenSize) : TEXT("Unavailable"));
 	}
