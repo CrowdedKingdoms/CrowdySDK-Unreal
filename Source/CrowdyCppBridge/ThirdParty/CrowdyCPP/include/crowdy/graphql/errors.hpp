@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -54,6 +55,28 @@ struct MissingLegalDocument {
   std::string version;
   std::string appId;  ///< the app whose own document it is; empty for a platform document
 };
+
+/// The longest a sign-in ticket is: what the Application API takes as `queueTicket`.
+inline constexpr std::size_t kQueueTicketMaxChars = 512;
+
+/// Whether a string can be sent as a sign-in ticket: 1 to kQueueTicketMaxChars characters.
+/// The one check: the refusal's reader, the two sign-ins and PortalAPI::signInQueue all ask
+/// it, so none of them sends what the Application API would refuse at validation. It reads
+/// nothing inside the string.
+inline constexpr bool isQueueTicket(std::string_view ticket) noexcept {
+  return !ticket.empty() && ticket.size() <= kQueueTicketMaxChars;
+}
+
+/// Whether a string is what a line's name looks like: an upper-case letter, then upper-case
+/// letters and `_`, 32 characters at most. A game may show a line's name, so nothing else is
+/// passed on.
+inline constexpr bool isSignInLineName(std::string_view line) noexcept {
+  if (line.empty() || line.size() > 32 || line.front() < 'A' || line.front() > 'Z') return false;
+  for (const char c : line) {
+    if (!((c >= 'A' && c <= 'Z') || c == '_')) return false;
+  }
+  return true;
+}
 
 /// One entry of a GraphQL `errors` array.
 struct GraphQLErrorDetail {
@@ -114,8 +137,26 @@ struct GraphQLErrorDetail {
   std::string blockedUntil;
   /// extensions.reason on APP_PAUSED (why the app's runtime gate is not ACTIVE), on
   /// ASSERTION_REJECTED (the check that failed), on MINECRAFT_VERIFICATION_FAILED and on
-  /// PARENTAL_CONSENT_UNAVAILABLE (why a parent cannot be asked); empty elsewhere.
+  /// PARENTAL_CONSENT_UNAVAILABLE (why a parent cannot be asked); empty elsewhere. On a
+  /// PLATFORM_BUSY refusal of signInWithMinecraft, "mojang" when the Minecraft account check
+  /// is what holds the sign-in.
   std::string reason;
+  /// extensions.queue on a PLATFORM_BUSY refusal of a managed player's sign-in (0.99.0,
+  /// Application API v2.99.0): its place in the sign-in line. `queueTicket` is the ticket to
+  /// send back as `queueTicket`, kept byte for byte, and empty when the answer carried none
+  /// or one that is not a string of 1 to kQueueTicketMaxChars characters. Read them with
+  /// signInQueueOf().
+  std::string queueTicket;
+  /// extensions.queue.place: how many sign-ins are ahead. Absent when not a number.
+  std::optional<std::int64_t> queuePlace;
+  /// extensions.queue.estimatedWaitMs: the wait until the sign-in's turn, estimated then.
+  std::optional<std::int64_t> queueEstimatedWaitMs;
+  /// extensions.queue.line: which line holds the sign-in. Kept only when it is a short
+  /// upper-case word (isSignInLineName()); empty otherwise.
+  std::string queueLine;
+  /// extensions.newChallenge on a PLATFORM_BUSY refusal of signInWithMinecraft: whether the
+  /// next try needs a new server id. Absent when the server did not say.
+  std::optional<bool> newChallenge;
   /// extensions.country on TERRITORY_NOT_SUPPORTED: the country refused (ISO 3166-1
   /// alpha-2), the one declared or asserted or the network's. Empty elsewhere.
   std::string country;
@@ -411,6 +452,69 @@ inline std::optional<PlatformBusy> platformBusyOf(const std::vector<GraphQLError
   const GraphQLErrorDetail* e = errorWithCode(errors, kPlatformBusyCode);
   if (!e) return std::nullopt;
   return PlatformBusy{e->retryAfterMs};
+}
+
+/// The lines a sign-in can wait in (SignInQueueRefusal::line).
+/// The line for everyone signing in to the environment: the platform is admitting sign-ins
+/// as fast as it can.
+inline constexpr std::string_view kSignInLineTier = "TIER";
+/// The organization's own line: it is at its sign-ins a minute.
+inline constexpr std::string_view kSignInLineOrganization = "ORGANIZATION";
+/// The check of a Minecraft account: Minecraft's own sign-in service is slow.
+inline constexpr std::string_view kSignInLineMojang = "MOJANG";
+
+/// A sign-in the platform could not take yet, and its place in the sign-in line
+/// (signInQueueOf(); 0.99.0, Application API v2.99.0).
+struct SignInQueueRefusal {
+  /// The sign-in's ticket: an opaque string of 1 to kQueueTicketMaxChars characters. Send it
+  /// as `queueTicket` with the next try of the SAME sign-in (the same organization, app and
+  /// player). It is no credential and names nobody.
+  std::string ticket;
+  /// How many sign-ins are ahead of this one.
+  std::int64_t place = 0;
+  /// The wait until its turn, in milliseconds, estimated when the refusal was made.
+  std::int64_t estimatedWaitMs = 0;
+  /// Which line holds the sign-in: kSignInLineTier, kSignInLineOrganization,
+  /// kSignInLineMojang, another short upper-case word as the API sent it, or empty when the
+  /// API does not say. An API that sends no line names only the Minecraft account check
+  /// (extensions.reason "mojang"), which reads as kSignInLineMojang.
+  std::string line;
+  /// When to try again, as the API sent it (absent when it named no wait): from 200 ms to
+  /// about 33 seconds. Wait crowdy::retryWaitMs() of it and at least 200 ms. retryWaitMs()
+  /// stops at 30 seconds, so the longest hints are waited up to 3 seconds short; a try that
+  /// comes back early keeps its place.
+  std::optional<std::int64_t> retryAfterMs;
+  /// signInWithMinecraft only: true when the next try needs a new server id from
+  /// PortalAPI::minecraftChallenge(), false when the server id already sent is still good,
+  /// absent for every other sign-in.
+  std::optional<bool> newChallenge;
+};
+
+/// A sign-in that was told to wait in the sign-in line: a PLATFORM_BUSY refusal of
+/// exchangeManagedPlayerAssertion, signInWithMinecraft or an organization's own
+/// mintManagedPlayerToken whose extensions.queue carries a ticket. Show the player `place`
+/// and `estimatedWaitMs`, wait `retryAfterMs`, and send the sign-in again with `ticket` as
+/// its `queueTicket`; domains::SignInLine does that for you.
+///
+/// Nothing for every other error, and for a PLATFORM_BUSY with no place: a line that is
+/// full or switched off answers that, and platformBusyOf() still reads its wait. A refusal
+/// whose ticket could not be sent back (not a string of 1 to kQueueTicketMaxChars
+/// characters) reads as one with no place.
+inline std::optional<SignInQueueRefusal> signInQueueOf(
+    const std::vector<GraphQLErrorDetail>& errors) {
+  const GraphQLErrorDetail* e = errorWithCode(errors, kPlatformBusyCode);
+  if (!e || !isQueueTicket(e->queueTicket)) return std::nullopt;
+  SignInQueueRefusal refusal;
+  refusal.ticket = e->queueTicket;
+  refusal.place = e->queuePlace && *e->queuePlace > 0 ? *e->queuePlace : 0;
+  refusal.estimatedWaitMs =
+      e->queueEstimatedWaitMs && *e->queueEstimatedWaitMs > 0 ? *e->queueEstimatedWaitMs : 0;
+  refusal.line = isSignInLineName(e->queueLine)
+                     ? e->queueLine
+                     : e->reason == "mojang" ? std::string(kSignInLineMojang) : std::string();
+  refusal.retryAfterMs = e->retryAfterMs;
+  refusal.newChallenge = e->newChallenge;
+  return refusal;
 }
 
 /// True when an input-log read failed in a way worth repeating with the SAME cursor

@@ -32,6 +32,9 @@
 /// earlier API refuses the selection.
 namespace crowdy::domains {
 
+/// The most tickets one PortalAPI::signInQueue() call reads.
+inline constexpr std::size_t kSignInQueueMaxTickets = 1'000;
+
 /// PKCE material for the cross-origin portal flow. Keep the verifier secret
 /// on the game side; only the challenge travels to the Overworld.
 struct PkcePair {
@@ -72,6 +75,11 @@ struct MinecraftSignInParams {
   /// Every document AuthAPI::playerLegalDocuments() and appRequiredDocuments(appId) name, at
   /// those versions, as the player accepted them in the game.
   std::vector<AcceptedLegalDocument> acceptedDocuments;
+  /// The ticket a refused try of this sign-in was handed (graphql::signInQueueOf(); 0.99.0,
+  /// Application API v2.99.0). Empty on the first try. It is sent only when it can be a
+  /// ticket, so a sign-in without one sends what 0.98.1 sent. The last
+  /// member, so a program that fills the struct by position builds as before.
+  std::string queueTicket;
 };
 
 /// The refresh selection, with and without the current replication server.
@@ -371,29 +379,45 @@ class PortalAPI : public DomainBase {
   /// while the organization has not accepted the current Org-Managed Players Addendum.
   AppTokenResponse exchangeManagedPlayerAssertion(std::string_view appId,
                                                   std::string_view assertion) const {
-    graphql::JVal vars;
-    vars["input"]["appId"] = appId;
-    vars["input"]["assertion"] = assertion;
-    auto r = AppTokenResponse::fromJson(execUnwrap(kExchangeManagedPlayerAssertion, vars));
-    if (!r.token.empty()) auth_->setToken(r.token);
-    return r;
+    return exchangeManagedPlayerAssertion(appId, assertion, {}, graphql::RequestOptions{});
+  }
+
+  /// exchangeManagedPlayerAssertion() with the ticket a refused try of this sign-in was
+  /// handed (graphql::signInQueueOf(errors)->ticket; 0.99.0, Application API v2.99.0) and
+  /// request options (a CancelToken). Leave the ticket empty on the first try. It is sent
+  /// only when it can be a ticket (graphql::isQueueTicket()), so a sign-in without one sends
+  /// what 0.98.1 sent.
+  ///
+  /// An Application API before v2.99.0 has no `queueTicket` field and refuses a request
+  /// that carries it, in a text that repeats the request, the assertion included. That
+  /// refusal is dropped, and the sign-in is sent once more without the ticket.
+  AppTokenResponse exchangeManagedPlayerAssertion(std::string_view appId,
+                                                  std::string_view assertion,
+                                                  std::string_view queueTicket,
+                                                  const graphql::RequestOptions& options = {}) const {
+    return signedIn(signInOutcome(
+        kExchangeManagedPlayerAssertion, {},
+        [&](bool withTicket) { return exchangeVars(appId, assertion, withTicket ? queueTicket : std::string_view{}); },
+        queueTicket, options));
   }
 
   void exchangeManagedPlayerAssertionAsync(
       std::string_view appId, std::string_view assertion,
       std::function<void(graphql::GraphQLOutcome, AppTokenResponse)> cb) const {
-    graphql::JVal vars;
-    vars["input"]["appId"] = appId;
-    vars["input"]["assertion"] = assertion;
-    execUnwrapAsync(kExchangeManagedPlayerAssertion, vars, {},
-                    [auth = auth_, cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
-                      AppTokenResponse r{};
-                      if (out.ok()) {
-                        r = AppTokenResponse::fromJson(out.data);
-                        if (!r.token.empty()) auth->setToken(r.token);
-                      }
-                      cb(std::move(out), r);
-                    });
+    exchangeManagedPlayerAssertionAsync(appId, assertion, {}, std::move(cb));
+  }
+
+  /// The async twin of the form above: `queueTicket` and request options.
+  void exchangeManagedPlayerAssertionAsync(
+      std::string_view appId, std::string_view assertion, std::string_view queueTicket,
+      std::function<void(graphql::GraphQLOutcome, AppTokenResponse)> cb,
+      const graphql::RequestOptions& options = {}) const {
+    signInAsync(kExchangeManagedPlayerAssertion, {},
+                [app = std::string(appId), signed_ = std::string(assertion),
+                 ticket = std::string(queueTicket)](bool withTicket) {
+                  return exchangeVars(app, signed_, withTicket ? std::string_view(ticket) : std::string_view{});
+                },
+                queueTicket, options, std::move(cb));
   }
 
   // ----- Minecraft sign-in (ck-api v2.60.0) ------------------------------------
@@ -437,27 +461,111 @@ class PortalAPI : public DomainBase {
   /// AGE_REQUIREMENT_NOT_MET (it names no age, and since ck-api v2.61.0 the same Minecraft
   /// account is then refused for 24 hours whatever it sends), LEGAL_ACCEPTANCE_REQUIRED (with
   /// the missing documents) and ORG_LEGAL_ACCEPTANCE_REQUIRED. Public; rate-limited per address.
-  AppTokenResponse signInWithMinecraft(const MinecraftSignInParams& input) const {
-    auto r = AppTokenResponse::fromJson(execUnwrap(
+  AppTokenResponse signInWithMinecraft(const MinecraftSignInParams& input,
+                                       const graphql::RequestOptions& options = {}) const {
+    return signedIn(signInOutcome(
         gen::portal::documentFor(gen::portal::kSignInWithMinecraftOperationName),
-        minecraftVars(input), gen::portal::kSignInWithMinecraftOperationName));
-    if (!r.token.empty()) auth_->setToken(r.token);
-    return r;
+        gen::portal::kSignInWithMinecraftOperationName,
+        [&](bool withTicket) { return minecraftVars(input, withTicket); }, input.queueTicket, options));
   }
 
   void signInWithMinecraftAsync(
       const MinecraftSignInParams& input,
-      std::function<void(graphql::GraphQLOutcome, AppTokenResponse)> cb) const {
-    execUnwrapAsync(gen::portal::documentFor(gen::portal::kSignInWithMinecraftOperationName),
-                    minecraftVars(input), gen::portal::kSignInWithMinecraftOperationName,
-                    [auth = auth_, cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
-                      AppTokenResponse r{};
-                      if (out.ok()) {
-                        r = AppTokenResponse::fromJson(out.data);
-                        if (!r.token.empty()) auth->setToken(r.token);
-                      }
-                      cb(std::move(out), r);
-                    });
+      std::function<void(graphql::GraphQLOutcome, AppTokenResponse)> cb,
+      const graphql::RequestOptions& options = {}) const {
+    signInAsync(gen::portal::documentFor(gen::portal::kSignInWithMinecraftOperationName),
+                gen::portal::kSignInWithMinecraftOperationName,
+                [input](bool withTicket) { return minecraftVars(input, withTicket); },
+                input.queueTicket, options, std::move(cb));
+  }
+
+  /// What one signInQueue() call answers for each ticket.
+  using SignInQueueCallback =
+      std::function<void(graphql::GraphQLOutcome, std::vector<SignInQueuePlace>)>;
+
+  /// Where sign-ins stand in the sign-in line (`signInQueue`; 0.99.0, Application API
+  /// v2.99.0): for each ticket a refused sign-in was handed (graphql::signInQueueOf()), how
+  /// many are ahead, the wait estimated now, and whether to try. It tries no sign-in, so it
+  /// costs the platform far less than one: a game server that holds many waiting players
+  /// reads all their places with one call a second, shows each player theirs, and sends the
+  /// sign-in only for those that are `ready`.
+  ///
+  /// The answer is in the order of `tickets`, one place for each. `ready`: try the sign-in
+  /// now, with the ticket. `expired`: try it without the ticket. An entry that cannot be a
+  /// ticket (empty, or longer than graphql::kQueueTicketMaxChars) is answered as an expired
+  /// one without being sent, and the rest are sent in their order, so a player who holds no
+  /// ticket is safe in the list. A string the platform does not know answers as an expired
+  /// one too. While the line is switched off, every ticket answers `ready`.
+  ///
+  /// The answer is checked: a list of another length, or an entry that is not a place, is
+  /// refused whole (blocking as a graphql::CrowdyProtocolError, async as an outcome of kind
+  /// Protocol), because a caller pairs places with players by position. The text names a
+  /// position and a length, never a ticket.
+  ///
+  /// It needs no credential. An address that reads far more than once a second is refused
+  /// RATE_LIMITED with a `retryAfterMs`. Send only tickets the platform handed your own
+  /// sign-ins.
+  ///
+  /// More than kSignInQueueMaxTickets tickets is refused before any request: blocking as a
+  /// graphql::CrowdyError with code "INVALID_ARGUMENT" (an empty result in a
+  /// CROWDY_NO_EXCEPTIONS build), async as an outcome with status Errc::InvalidArgument.
+  /// The message names the count and no ticket.
+  std::vector<SignInQueuePlace> signInQueue(const std::vector<std::string>& tickets,
+                                            const graphql::RequestOptions& options = {}) const {
+    if (tickets.size() > kSignInQueueMaxTickets) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      throw graphql::CrowdyError("INVALID_ARGUMENT", tooManyTickets(tickets.size()));
+#else
+      return {};
+#endif
+    }
+    SignInQueueAsk ask(tickets);
+    if (ask.sent.empty()) return std::move(ask.places);
+    graphql::GraphQLOutcome out = gql_->requestOutcome(
+        gen::portal::documentFor(gen::portal::kSignInQueueOperationName), ask.vars(),
+        gen::portal::kSignInQueueOperationName, options);
+    if (out.ok()) ask.read(out);
+    if (!out.ok()) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      graphql::throwOutcome(out);
+#else
+      return {};
+#endif
+    }
+    return std::move(ask.places);
+  }
+
+  void signInQueueAsync(const std::vector<std::string>& tickets, SignInQueueCallback cb,
+                        const graphql::RequestOptions& options = {}) const {
+    if (tickets.size() > kSignInQueueMaxTickets) {
+      graphql::GraphQLOutcome refused;
+      refused.status = Errc::InvalidArgument;
+      refused.kind = graphql::GraphQLErrorKind::Protocol;
+      refused.errorMessage = tooManyTickets(tickets.size());
+      deliverAsync(std::move(refused),
+                   [cb = std::move(cb)](graphql::GraphQLOutcome out) mutable { cb(std::move(out), {}); });
+      return;
+    }
+    auto ask = std::make_shared<SignInQueueAsk>(tickets);
+    if (ask->sent.empty()) {
+      graphql::GraphQLOutcome answered;
+      answered.status = Status{};
+      deliverAsync(std::move(answered), [ask, cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+        cb(std::move(out), std::move(ask->places));
+      });
+      return;
+    }
+    auto scope = asyncScope_;
+    gql_->requestAsync(gen::portal::documentFor(gen::portal::kSignInQueueOperationName), ask->vars(),
+                       gen::portal::kSignInQueueOperationName, options,
+                       [scope, ask, cb = std::move(cb)](graphql::GraphQLOutcome out) mutable {
+                         scope->run([&] {
+                           if (out.ok()) ask->read(out);
+                           std::vector<SignInQueuePlace> places;
+                           if (out.ok()) places = std::move(ask->places);
+                           cb(std::move(out), std::move(places));
+                         });
+                       });
   }
 
   /// A begun portal entry: send the player to `url`; keep `verifier` (and
@@ -645,7 +753,211 @@ class PortalAPI : public DomainBase {
   }
 
  private:
-  static graphql::JVal minecraftVars(const MinecraftSignInParams& input) {
+  static graphql::JVal exchangeVars(std::string_view appId, std::string_view assertion,
+                                    std::string_view queueTicket) {
+    graphql::JVal vars;
+    vars["input"]["appId"] = appId;
+    vars["input"]["assertion"] = assertion;
+    // Only with a ticket: an Application API before v2.99.0 refuses the field.
+    if (!queueTicket.empty()) vars["input"]["queueTicket"] = queueTicket;
+    return vars;
+  }
+
+  /// Whether an outcome is an Application API saying it has no `queueTicket` field (one
+  /// before v2.99.0): HTTP 400, or BAD_USER_INPUT, naming the field as not defined. Only a
+  /// sign-in that carried a ticket asks.
+  static bool queueTicketFieldRefused(const graphql::GraphQLOutcome& out) {
+    static constexpr std::string_view kPlain = "queueTicket\" is not defined by type";
+    static constexpr std::string_view kInJson = "queueTicket\\\" is not defined by type";
+    if (out.kind == graphql::GraphQLErrorKind::Http) {
+      return out.httpStatus == 400 && (out.body.find(kInJson) != std::string::npos ||
+                                       out.body.find(kPlain) != std::string::npos);
+    }
+    if (out.kind == graphql::GraphQLErrorKind::GraphQL) {
+      for (const auto& error : out.errors) {
+        if ((error.code == "BAD_USER_INPUT" || error.code == "GRAPHQL_VALIDATION_FAILED") &&
+            error.message.find(kPlain) != std::string::npos) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// One sign-in, sent with its ticket when it has one that can be a ticket. A refusal that
+  /// says the API has no such field is dropped here, never thrown or kept, and the sign-in
+  /// is sent once more without the ticket: it is then the request 0.98.1 sent.
+  template <typename Vars>
+  graphql::GraphQLOutcome signInOutcome(std::string_view document, std::string_view operationName,
+                                        const Vars& vars, std::string_view queueTicket,
+                                        const graphql::RequestOptions& options) const {
+    const bool carries = graphql::isQueueTicket(queueTicket);
+    graphql::GraphQLOutcome out = gql_->requestOutcome(document, vars(carries), operationName, options);
+    if (carries && queueTicketFieldRefused(out)) {
+      out = gql_->requestOutcome(document, vars(false), operationName, options);
+    }
+    return out;
+  }
+
+  /// A sign-in's outcome as its app token, stored as adoptAppToken() does.
+  AppTokenResponse signedIn(const graphql::GraphQLOutcome& out) const {
+    if (!out.ok()) {
+#ifndef CROWDY_NO_EXCEPTIONS
+      graphql::throwOutcome(out);
+#else
+      return {};
+#endif
+    }
+    auto r = AppTokenResponse::fromJson(onlyField(out.data));
+    if (!r.token.empty()) auth_->setToken(r.token);
+    return r;
+  }
+
+  /// `data`'s single member: a sign-in selects one root field.
+  static graphql::Json onlyField(const graphql::Json& data) {
+    if (data.isObject() && data.size() == 1) {
+      graphql::Json single;
+      data.forEachMember([&](std::string_view, graphql::Json v) { single = v; });
+      return single;
+    }
+    return data;
+  }
+
+  /// The async twin of signInOutcome() and signedIn(). Everything the second send needs is
+  /// held by the completion, and the GraphQL client weakly, as a refresh holds it.
+  void signInAsync(std::string_view document, std::string_view operationName,
+                   std::function<graphql::JVal(bool)> vars, std::string_view queueTicket,
+                   const graphql::RequestOptions& options,
+                   std::function<void(graphql::GraphQLOutcome, AppTokenResponse)> cb) const {
+    const bool carries = graphql::isQueueTicket(queueTicket);
+    auto scope = asyncScope_;
+    auto finish = [scope, auth = auth_, cancel = options.cancel, cb = std::move(cb)](
+                      graphql::GraphQLOutcome out) mutable {
+      scope->run([&] {
+        if (cancel && cancel->cancelled()) {
+          graphql::GraphQLOutcome cancelled;
+          cancelled.status = Errc::Cancelled;
+          cancelled.kind = graphql::GraphQLErrorKind::Cancelled;
+          cancelled.errorMessage = "request cancelled";
+          cb(std::move(cancelled), AppTokenResponse{});
+          return;
+        }
+        AppTokenResponse r{};
+        if (out.ok()) {
+          r = AppTokenResponse::fromJson(onlyField(out.data));
+          if (!r.token.empty()) auth->setToken(r.token);
+        }
+        cb(std::move(out), r);
+      });
+    };
+    if (!carries) {
+      gql_->requestAsync(document, vars(false), operationName, options, std::move(finish));
+      return;
+    }
+    // Made before the completion takes `vars`: the order of a call's arguments is not fixed.
+    const graphql::JVal withTicket = vars(true);
+    gql_->requestAsync(
+        document, withTicket, operationName, options,
+        [weak = std::weak_ptr<graphql::GraphQLClient>(gql_), document = std::string(document),
+         operationName = std::string(operationName), vars = std::move(vars), options,
+         finish = std::move(finish)](graphql::GraphQLOutcome out) mutable {
+          if (options.cancel && options.cancel->cancelled()) {
+            finish(std::move(out));
+            return;
+          }
+          if (queueTicketFieldRefused(out)) {
+            if (auto gql = weak.lock()) {
+              gql->requestAsync(document, vars(false), operationName, options, std::move(finish));
+              return;
+            }
+          }
+          finish(std::move(out));
+        });
+  }
+
+  static std::string tooManyTickets(std::size_t count) {
+    return "signInQueue reads at most " + std::to_string(kSignInQueueMaxTickets) +
+           " tickets a call, and was given " + std::to_string(count);
+  }
+
+  /// One signInQueue() call: the list as it was when the call was made, what of it is sent,
+  /// and the answer checked against it.
+  struct SignInQueueAsk {
+    /// One place for each entry asked about: an entry that cannot be a ticket is answered
+    /// here as an expired one, and the rest are filled from the API's answer.
+    std::vector<SignInQueuePlace> places;
+    /// The entries that can be tickets, in their order, and where each stood in the list.
+    std::vector<std::string> sent;
+    std::vector<std::size_t> sentAt;
+
+    explicit SignInQueueAsk(const std::vector<std::string>& tickets) {
+      SignInQueuePlace none;
+      none.expired = true;
+      places.assign(tickets.size(), none);
+      for (std::size_t i = 0; i < tickets.size(); ++i) {
+        if (graphql::isQueueTicket(tickets[i])) {
+          sent.push_back(tickets[i]);
+          sentAt.push_back(i);
+        }
+      }
+    }
+
+    graphql::JVal vars() const {
+      graphql::JArray values;
+      values.reserve(sent.size());
+      for (const auto& ticket : sent) values.emplace_back(ticket);
+      graphql::JVal out;
+      out["tickets"] = graphql::JVal(std::move(values));
+      return out;
+    }
+
+    /// Fill `places` from an answer, or turn `out` into a protocol failure when the answer
+    /// is not one place for each ticket sent.
+    void read(graphql::GraphQLOutcome& out) {
+      const graphql::Json answered = out.data["signInQueue"];
+      auto refuse = [&](std::string why) {
+        out.status = Errc::Malformed;
+        out.kind = graphql::GraphQLErrorKind::Protocol;
+        out.errorMessage = std::move(why);
+      };
+      if (!answered.isArray() || answered.size() != sent.size()) {
+        refuse("signInQueue was asked about " + std::to_string(sent.size()) + " tickets and was answered " +
+               (answered.isArray() ? std::to_string(answered.size()) + " places" : std::string("no list")) +
+               ": no place is used");
+        return;
+      }
+      std::size_t position = 0;
+      bool bad = false;
+      answered.forEach([&](graphql::Json entry) {
+        if (bad) return;
+        const graphql::Json place = entry["place"];
+        const graphql::Json wait = entry["estimatedWaitMs"];
+        const graphql::Json ready = entry["ready"];
+        const graphql::Json expired = entry["expired"];
+        const auto count = [](const graphql::Json& value) {
+          if (!value.isNumber()) return false;
+          const double asked = value.asDouble();
+          return asked >= 0 && asked <= 9.0e18;
+        };
+        if (!entry.isObject() || !count(place) || !count(wait) || !ready.isBool() || !expired.isBool()) {
+          bad = true;
+          refuse("signInQueue's answer " + std::to_string(position) + " of " + std::to_string(sent.size()) +
+                 " (the ticket at index " + std::to_string(sentAt[position]) + ", " +
+                 std::to_string(sent[position].size()) + " characters) is not a place: no place is used");
+          return;
+        }
+        SignInQueuePlace at;
+        at.place = place.asInt64();
+        at.estimatedWaitMs = wait.asInt64();
+        at.ready = ready.asBool();
+        at.expired = expired.asBool();
+        places[sentAt[position]] = at;
+        ++position;
+      });
+    }
+  };
+
+  static graphql::JVal minecraftVars(const MinecraftSignInParams& input, bool withTicket = false) {
     graphql::JVal vars;
     graphql::JVal& body = vars["input"];
     body["appId"] = input.appId;
@@ -662,6 +974,8 @@ class PortalAPI : public DomainBase {
            {"version", graphql::JVal(document.version)}}));
     }
     body["acceptedDocuments"] = graphql::JVal(std::move(documents));
+    // Only with a ticket that can be one: an Application API before v2.99.0 refuses the field.
+    if (withTicket && graphql::isQueueTicket(input.queueTicket)) body["queueTicket"] = input.queueTicket;
     return vars;
   }
 
