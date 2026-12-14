@@ -429,4 +429,31 @@ bool FCrowdyEntityRemoteSpawnNotSwallowedByStandInTest::RunTest(const FString& P
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoxelCoordinatesRefuseNonPositiveChunkSizeTest,
+	"CrowdySDK.Utils.VoxelCoordinatesRefuseNonPositiveChunkSize", CrowdyHelperFunctionsTestFlags)
+bool FCrowdyVoxelCoordinatesRefuseNonPositiveChunkSizeTest::RunTest(const FString& Parameters)
+{
+	constexpr int32 BadSizes[] = { 0, -1600 };
+	for (const int32 ChunkSize : BadSizes)
+	{
+		int32 VoxelX = 7;
+		int32 VoxelY = 7;
+		int32 VoxelZ = 7;
+		UHelperFunctions::GetVoxelCoordinatesAtWorldLocation(FVector(1700.0, -100.0, 0.0), VoxelX, VoxelY, VoxelZ, ChunkSize);
+		TestEqual(TEXT("a non-positive chunk size yields voxel X 0"), VoxelX, 0);
+		TestEqual(TEXT("a non-positive chunk size yields voxel Y 0"), VoxelY, 0);
+		TestEqual(TEXT("a non-positive chunk size yields voxel Z 0"), VoxelZ, 0);
+	}
+
+	int32 VoxelX = 0;
+	int32 VoxelY = 0;
+	int32 VoxelZ = 0;
+	UHelperFunctions::GetVoxelCoordinatesAtWorldLocation(FVector(1700.0, -100.0, 0.0), VoxelX, VoxelY, VoxelZ, 1600);
+	TestEqual(TEXT("a positive chunk size still wraps X into the chunk"), VoxelX, 1);
+	TestEqual(TEXT("a positive chunk size still wraps a negative Y into the chunk"), VoxelY, 15);
+	TestEqual(TEXT("a positive chunk size keeps Z"), VoxelZ, 0);
+
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

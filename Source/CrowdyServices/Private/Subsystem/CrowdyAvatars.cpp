@@ -19,6 +19,9 @@ namespace
 	constexpr ECrowdyCppApiDomain AvatarsDomain = ECrowdyCppApiDomain::Avatars;
 
 	constexpr const TCHAR* AvatarsLogName = TEXT("CrowdyAvatars");
+
+	constexpr const TCHAR* PlainStateRule =
+		TEXT("Avatar state may hold only numbers, booleans, enums, strings and structs of those.");
 }
 
 bool CrowdyAvatarAppState::ReadAnswer(const FCrowdyCppJsonResult& Result, int64 AppId, int64 AvatarId,
@@ -409,9 +412,122 @@ TSharedPtr<FJsonObject> UCrowdyAvatars::BuildAppStateVariables(int64 AppId, int6
 
 namespace AvatarStateSerialization
 {
+	// Nesting deeper than any real save struct is refused rather than walked.
+	constexpr int32 MaxStructDepth = 16;
+
+	// Enum values are the only names read: an unknown one reads as None, so only that enum falls back; an oversized one fails.
+	class FStateReader final : public FMemoryReader
+	{
+	public:
+		using FMemoryReader::FMemoryReader;
+		using FMemoryReader::operator<<;
+
+		virtual FArchive& operator<<(FName& Name) override
+		{
+			FString Text;
+			*this << Text;
+			if (Text.Len() >= NAME_SIZE)
+			{
+				Name = FName();
+				SetError();
+				return *this;
+			}
+			Name = FName(*Text, FNAME_Find);
+			return *this;
+		}
+	};
+
+	// A flags enum travels as "A | B", a name no reading process has, so its value would silently read back as zero.
+	static bool IsFlagsEnum(const FProperty* Prop)
+	{
+		const UEnum* Enum = nullptr;
+		if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop))
+		{
+			Enum = EnumProp->GetEnum();
+		}
+		else if (const FByteProperty* ByteProp = CastField<FByteProperty>(Prop))
+		{
+			Enum = ByteProp->Enum;
+		}
+		return Enum && Enum->HasAnyEnumFlags(EEnumFlags::Flags);
+	}
+
+	// A date and a time span are one tick count each, read and written by their own serializer.
+	static bool IsTickCount(const UScriptStruct* Struct)
+	{
+		static const UScriptStruct* const TimespanStruct =
+			FindObject<UScriptStruct>(nullptr, TEXT("/Script/CoreUObject.Timespan"), EFindObjectFlags::ExactClass);
+		return Struct == TBaseStructure<FDateTime>::Get() || Struct == TimespanStruct;
+	}
+
+	// True when Prop holds one number, boolean, enum, string, or struct of those; otherwise OutRefused is the member that does not.
+	static bool IsPlainType(const FProperty* Prop, int32 Depth, const FProperty*& OutRefused)
+	{
+		OutRefused = Prop;
+		if (Prop->ArrayDim != 1 || Depth > MaxStructDepth || IsFlagsEnum(Prop))
+		{
+			return false;
+		}
+
+		if (Prop->IsA<FNumericProperty>() || Prop->IsA<FBoolProperty>() || Prop->IsA<FEnumProperty>()
+			|| Prop->IsA<FStrProperty>())
+		{
+			return true;
+		}
+
+		const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
+		if (!StructProp || !StructProp->Struct)
+		{
+			return false;
+		}
+
+		if (IsTickCount(StructProp->Struct))
+		{
+			return true;
+		}
+
+		// A native serializer reads more than the reflected members; only a plain-old-data one is bounded by them.
+		const EStructFlags Flags = StructProp->Struct->StructFlags;
+		if ((Flags & STRUCT_SerializeNative) && !(Flags & STRUCT_IsPlainOldData))
+		{
+			return false;
+		}
+
+		for (TFieldIterator<FProperty> It(StructProp->Struct); It; ++It)
+		{
+			if (!IsPlainType(*It, Depth + 1, OutRefused))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static bool IsSupported(const FProperty* Prop)
+	{
+		if (!Prop)
+		{
+			return false;
+		}
+
+		const FProperty* Refused = nullptr;
+		if (IsPlainType(Prop, 0, Refused))
+		{
+			return true;
+		}
+
+		const TCHAR* Detail = Refused->ArrayDim > 1 ? TEXT(" (a fixed-size array)")
+			: IsFlagsEnum(Refused) ? TEXT(" (a flags enum)") : TEXT("");
+		UE_LOG(LogCrowdyServices, Warning, TEXT("[%s] Avatar state refused: %s is %s%s. %s"), AvatarsLogName,
+			*Refused->GetAuthoredName(), *Refused->GetCPPType(), Detail, PlainStateRule);
+		return false;
+	}
+
 	static void ToBytes(FProperty* Prop, void* Data, TArray<uint8>& OutBytes)
 	{
 		FMemoryWriter Writer(OutBytes, true);
+		// A struct inside the state is written member by member too, never as tagged properties.
+		Writer.SetWantBinaryPropertySerialization(true);
 		if (const FStructProperty* SP = CastField<FStructProperty>(Prop))
 			SP->Struct->SerializeBin(Writer, Data);
 		else if (CastField<FStrProperty>(Prop))
@@ -420,20 +536,30 @@ namespace AvatarStateSerialization
 			Writer.Serialize(Data, Prop->GetSize()); // bool, int32, int64, float, double, etc.
 	}
 
-	static FString ToBase64(FProperty* Prop, void* Data)
+	// The caller has already checked Prop with IsSupported.
+	static FString EncodeState(FProperty* Prop, void* Data)
 	{
-		if (!Prop || !Data) return {};
 		TArray<uint8> Bytes;
 		ToBytes(Prop, Data, Bytes);
 		return FBase64::Encode(Bytes);
 	}
 
+	static FString ToBase64(FProperty* Prop, void* Data)
+	{
+		if (!Data || !IsSupported(Prop))
+		{
+			return {};
+		}
+		return EncodeState(Prop, Data);
+	}
+
 	static bool FromBytes(const TArray<uint8>& Bytes, FProperty* Prop, void* Data)
 	{
 		if (Bytes.Num() == 0 || !Prop || !Data) return false;
-		FMemoryReader Reader(Bytes, true);
-		// Avatar state is server-stored but client-written, so these bytes are wire input. Bounding the archive
-		// stops a forged length prefix asking for an allocation far larger than the blob that declared it.
+		FStateReader Reader(Bytes, true);
+		// A struct inside the state is read member by member too, so these bytes never reach the tagged-property parser.
+		Reader.SetWantBinaryPropertySerialization(true);
+		// These bytes are wire input: a string's declared length may not exceed the blob that carries it.
 		Reader.ArMaxSerializeSize = Bytes.Num();
 		if (const FStructProperty* SP = CastField<FStructProperty>(Prop))
 			SP->Struct->SerializeBin(Reader, Data);
@@ -445,9 +571,9 @@ namespace AvatarStateSerialization
 		return !Reader.IsError() && Reader.AtEnd();
 	}
 
-	static bool FromBase64(const FString& Base64, FProperty* Prop, void* Data)
+	// The caller has already checked Prop with IsSupported.
+	static bool ReadBase64(const FString& Base64, FProperty* Prop, void* Data)
 	{
-		if (Base64.IsEmpty() || !Prop || !Data) return false;
 		TArray<uint8> Bytes;
 		if (!FBase64::Decode(Base64, Bytes) || Bytes.Num() == 0) return false;
 
@@ -462,6 +588,15 @@ namespace AvatarStateSerialization
 		Prop->DestroyValue(Scratch);
 		FMemory::Free(Scratch);
 		return bRead;
+	}
+
+	static bool FromBase64(const FString& Base64, FProperty* Prop, void* Data)
+	{
+		if (Base64.IsEmpty() || !Data || !IsSupported(Prop))
+		{
+			return false;
+		}
+		return ReadBase64(Base64, Prop, Data);
 	}
 }
 
@@ -493,7 +628,7 @@ DEFINE_FUNCTION(UCrowdyAvatars::execDeserializeFromAvatarState)
 
 bool CrowdyAvatarAppState::WriteState(const FString& RawState, FProperty* Prop, void* Data)
 {
-	if (!Prop || !Data)
+	if (!Data || !AvatarStateSerialization::IsSupported(Prop))
 	{
 		return false;
 	}
@@ -506,7 +641,7 @@ bool CrowdyAvatarAppState::WriteState(const FString& RawState, FProperty* Prop, 
 		return true;
 	}
 
-	return AvatarStateSerialization::FromBase64(RawState, Prop, Data);
+	return AvatarStateSerialization::ReadBase64(RawState, Prop, Data);
 }
 
 namespace
@@ -552,7 +687,8 @@ namespace
 			{
 				bSuccess = false;
 				Error.Code = ECrowdyAvatarErrorCode::ServerError;
-				Error.Message = TEXT("The avatar's saved state could not be read into the connected struct.");
+				Error.Message = FString::Printf(
+					TEXT("The avatar's saved state could not be read into the connected struct. %s"), PlainStateRule);
 			}
 			if (OutbSuccess) *OutbSuccess = bSuccess;
 			if (!bSuccess && OutError) *OutError = Error;
@@ -707,12 +843,22 @@ DEFINE_FUNCTION(UCrowdyAvatars::execSetAvatarAppStateAs)
 			return; // Already in flight for this node; see the matching guard on the read.
 		}
 
-		const FString SerializedState = AvatarStateSerialization::ToBase64(StateProp, StateData);
+		const bool bSupported = StateData && AvatarStateSerialization::IsSupported(StateProp);
 
 		TSharedRef<FAppStateLatentResult> Result = MakeShared<FAppStateLatentResult>();
 		LatentActions.AddNewAction(
 			Z_Param_LatentInfo.CallbackTarget, Z_Param_LatentInfo.UUID,
 			new FSetAppStateLatentAction(Z_Param_LatentInfo, Result, bSuccessAddr, ErrorAddr));
+
+		// A type outside the rule is never sent: its empty string would clear the saved state on the server.
+		if (!bSupported)
+		{
+			FCrowdyAvatarError Refused;
+			Refused.Code = ECrowdyAvatarErrorCode::Unknown;
+			Refused.Message = FString::Printf(TEXT("The connected state was not sent. %s"), PlainStateRule);
+			FailLatentResult(Result, Refused);
+			return;
+		}
 
 		FCrowdyCppClient* Client = ResolveApiClient(P_THIS->GetGameInstance(), AvatarsLogName);
 		if (!Client)
@@ -721,6 +867,7 @@ DEFINE_FUNCTION(UCrowdyAvatars::execSetAvatarAppStateAs)
 			return;
 		}
 
+		const FString SerializedState = AvatarStateSerialization::EncodeState(StateProp, StateData);
 		Client->RunOp(AvatarsDomain, TEXT("UpdateAvatarAppState"),
 			WrapInput(UCrowdyAvatars::BuildAppStateVariables(P_THIS->GetAppId(), Z_Param_AvatarId, SerializedState)),
 			[Result](FCrowdyCppJsonResult Response)

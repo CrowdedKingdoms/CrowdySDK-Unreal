@@ -10,13 +10,13 @@ struct FGameEventNotificationBP
 	GENERATED_BODY()
 
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Messages")
-	int64 ChunkX;
-	
+	int64 ChunkX = 0;
+
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Messages")
-	int64 ChunkY;
-	
+	int64 ChunkY = 0;
+
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Messages")
-	int64 ChunkZ;
+	int64 ChunkZ = 0;
 	
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Messages")
 	FString UUID;
@@ -25,5 +25,5 @@ struct FGameEventNotificationBP
 	FInstancedStruct Event;
 	
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Messages")
-	int64 Timestamp;
+	int64 Timestamp = 0;
 };
