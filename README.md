@@ -5,15 +5,15 @@ games with large numbers of concurrent players. It connects your project to the 
 platform and gives you a small C++ and Blueprint surface for real-time replication, server-owned
 gameplay state, voice, teams, channels, and avatars.
 
-**Current version: 2.33.0** (Unreal Engine 5.8).
+**Current version: 2.34.0** (Unreal Engine 5.8 and 5.9).
 
 **Upgrading? Read [MIGRATION.md](MIGRATION.md): every release from 2.24.0 lists what changed and the exact steps to migrate.**
 
-**New in 2.33.0:** a channel's voice can play through speakers placed in the world (Set Voice Channel Bus Send), C++
-can hear the player's own sent voice locally (OnLocalVoiceFrame), a shout that reaches farther than the map's Voice
-Distance can play with an attenuation of its own (Raised Voice Attenuation), and one player's nearby voice can be
-muted while their channel voice plays (Set Voice Speaker Spatial Muted). CrowdyCPP 0.98.1: sign-in needs Application
-API v2.96.0, which every hosted tier runs. Nothing breaks; follow MIGRATION.md.
+**New in 2.34.0:** Unreal Engine 5.9 support, with crowds animating on 5.9 as on 5.8. 2.34.0 is the last release
+that supports Unreal Engine 5.8; later releases require 5.9 or newer, so move to 5.9 before you take the next one.
+Avatar app state now accepts only numbers, booleans, plain (non-flags) enums, strings, Date Time, Timespan and structs made of those;
+anything else is refused with a warning. A saved sign-in belongs to the backend it was made on. A Make Placed Object
+State node with Scale unconnected now outputs (1, 1, 1). CrowdyCPP 0.99.0. Follow MIGRATION.md.
 
 **Earlier releases:** each one's notes are on this repository's
 [releases page](https://github.com/CrowdedKingdoms/CrowdySDK-Unreal/releases), in the
@@ -78,11 +78,17 @@ The SDK replicates state on two planes, and everything else follows from the spl
 
 ## Requirements
 
-- Unreal Engine 5.8.
+- Unreal Engine 5.8 or 5.9.
 - A C++ project (Visual Studio 2022, Desktop C++ workload). Gameplay can be driven entirely from
   Blueprint, but the plugin itself compiles as C++.
 - A Crowded Kingdoms account and app. Sign up and reach the team on
   [Discord](https://discord.gg/crowdedkingdoms).
+
+| SDK version | Unreal Engine |
+|---|---|
+| later than 2.34.0 | 5.9 or newer |
+| 2.34.0 | 5.8, 5.9 |
+| 2.24.0 to 2.33.0 | 5.8 |
 
 ## Installation
 

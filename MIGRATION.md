@@ -27,6 +27,54 @@ Every release has the same subsections, in this order:
 A subsection with nothing to say is written as "None." so you never have to guess whether
 something was left out.
 
+## 2.34.0
+
+**Verdict.** Unreal Engine 5.9 support, and the last release that supports Unreal Engine 5.8; support for 5.8 is deprecated. Two changes can break a project: avatar app state now accepts only plain types and refuses the rest, and a **Make Placed Object State** node with **Scale** left unconnected now outputs (1, 1, 1) instead of (0, 0, 0). Avatar state holding a nested struct of your own, once saved by this release, cannot be read by a build on 2.33.0 or older. Later releases require Unreal Engine 5.9 or newer, so move your project to 5.9 before you take the next release.
+
+**Requires.** Unreal Engine 5.8 or 5.9. This is the last release that supports 5.8. Nothing to deploy or regenerate. A project that moves to 5.9 rebuilds against 5.9 as for any engine upgrade.
+
+**What changed**
+
+| Old | New | Kind |
+|---|---|---|
+| The plugin supported Unreal Engine 5.8 only. | The plugin supports Unreal Engine 5.8 and 5.9. Crowds on the Mass backend animate on 5.9 as on 5.8. On 5.9, a crowd animation pass that runs while the engine's representation subsystem is briefly missing (during a map change) skips that frame. | Addition. |
+| None. | On 5.9 only, your own C++ Mass code can add `FMassRepresentationAnimationBlendSpaceLayersFragment` and `FMassRepresentationAnimationManualLayersFragment` to SDK crowd entities, and they animate. The SDK adds neither itself. | Addition. |
+| CrowdyCPP 0.98.1. | CrowdyCPP 0.99.0, vendored in the plugin. Nothing in a game changes. A game module that includes a CrowdyCPP header itself (such as `crowdy/crowdy.hpp`) should wrap the include in `THIRD_PARTY_INCLUDES_START` and `THIRD_PARTY_INCLUDES_END`, because `crowdy.hpp` now also includes a header with locals that hide members. | Dependency. |
+| The editor logged 23 "is not initialized properly" errors at start for SDK structs. `FPlacedObjectState` **Scale** defaulted to (0, 0, 0). | No errors at start. `FPlacedObjectState` **Scale** defaults to (1, 1, 1). A **Make Placed Object State** node with **Scale** left unconnected outputs (1, 1, 1). A C++ `FPlacedObjectState{}` has a scale of one too. Every other new default equals the old zero value. | Breaking. |
+| A saved sign-in was restored whichever backend you had selected. | A saved sign-in remembers the backend (discovery address) it was made on. After you pick another backend in Crowdy Studio's **Backend** selector (or change **Discovery URL (Custom)** while the backend is Custom), a session saved for the old backend is not offered or restored, and the player signs in again. There is one saved sign-in, not one per backend: signing in on the new backend replaces it, so switching back then also needs a new sign-in. A trailing slash or letter case in the address is not a different backend. A session saved by an older SDK carries no backend: it is accepted on whichever backend is selected until the next sign-in or restore saves it again, which stamps it with that backend. Crowdy Studio's saved sign-in behaves the same. | Behaviour. |
+| **Get Voxel Coordinates At World Location** with a **Chunk Size** of 0 crashed, and a negative one gave meaningless coordinates. **Get Chunk Coordinate At Location** with a session chunk size of 0 or less returned meaningless coordinates. | The first returns (0, 0, 0) and logs a warning. The second logs a warning and does not write its outputs, so a Blueprint pin keeps whatever it held and a C++ caller's variables are unchanged. | Fix. |
+| Avatar app state took any struct the serializer could walk, and a forged state could crash a client or exhaust its memory. | **Serialize Struct to Avatar State**, **Deserialize Avatar State to Struct**, **Get Avatar App State As** and **Set Avatar App State As** accept only numbers, booleans, enums (not `UENUM(Flags)` enums), strings, Date Time, Timespan, and structs made of those, one element each. Anything else is refused in both directions with a warning that names the member: for example arrays, sets, maps, names, text, object references, Gameplay Tags, fixed-size arrays and native structs that are not plain data. Set fails and sends nothing. Get and Deserialize fail and leave the output unchanged. **Serialize returns an empty string; do not send it with Update Avatar App State, because an empty state clears the saved one.** A nested struct is now stored member by member, so a build on 2.33.0 or older cannot read a state that holds a nested struct of your own once this release saves it. An enum value your build does not declare reads as the enum's `None` value if the enum declares one, otherwise its MAX value. | Breaking. |
+
+**Do this, in order**
+
+1. Pick the engine. To stay on 5.8, take this release and plan the move to 5.9 before the next one. To move to 5.9, upgrade the project to Unreal Engine 5.9, put this plugin at `Plugins/CrowdySDK`, and rebuild.
+2. If a game module includes a CrowdyCPP header itself, wrap the include in `THIRD_PARTY_INCLUDES_START` and `THIRD_PARTY_INCLUDES_END`.
+3. Look at every struct you pass to the four avatar app state nodes. If a member is anything but a number, boolean, plain enum, string, Date Time, Timespan or a struct of those, move it out of the avatar state struct: keep it in a Server Object, a Crowdy State property or your own save, or encode it as a string or numbers. Change a flags enum to a plain enum or an integer.
+4. If you serialize avatar state with **Serialize Struct to Avatar State** and send it with **Update Avatar App State**, check the string is not empty before you send it.
+5. If an avatar state holding a nested struct of your own was saved by SDK 2.33.0 or older, it no longer reads: **Get Avatar App State As** and **Deserialize Avatar State to Struct** fail on it, wherever you stored the string. Save that state again with this version, from your own data or from the struct's defaults, once every client build you still support is on 2.34.0, because older builds cannot read the new form. A state with no nested struct of your own reads as before, in both directions.
+6. If you use **Make Placed Object State**, or `FPlacedObjectState{}` in C++, and rely on a **Scale** of (0, 0, 0) when it is not set, set (0, 0, 0) yourself.
+7. If you call **Get Voxel Coordinates At World Location** with a **Chunk Size** that can be 0 or less, handle the (0, 0, 0) result and the warning. If the session chunk size can be 0 or less when you call **Get Chunk Coordinate At Location**, do not use its outputs from that call.
+
+**CoreRedirects.** None.
+
+**Blueprint assets**
+
+Re-save none. Find the Blueprints a change touches with a recursive `grep -a`, and check each search with a control string that every Blueprint graph holds, so an empty answer means none and not a broken search:
+
+```
+grep -r -a -l --include=*.uasset --include=*.umap -e "SerializeToAvatarState" -e "DeserializeFromAvatarState" -e "GetAvatarAppStateAs" -e "SetAvatarAppStateAs" Content Plugins
+grep -r -a -l --include=*.uasset --include=*.umap "PlacedObjectState" Content Plugins
+grep -r -a -l --include=*.uasset "K2Node_" Content | head -1
+```
+
+Open each Blueprint the first search lists and check the struct on its pin against steps 3 to 5. Open each one the second lists and check **Scale** on its **Make Placed Object State** node against step 6.
+
+**Behaviour changes.** On 5.9, a crowd animation pass during a map change can skip a frame. A saved sign-in made on another backend is skipped, not restored, so a player who switched backend signs in again. A saved sign-in made by an older SDK is accepted on any backend until it is next saved, then stamped. Avatar state that holds a refused type logs a warning that names the member and does not read or write; Serialize returns an empty string. `FPlacedObjectState` scale defaults to one. The two chunk helpers log a warning instead of crashing or returning meaningless coordinates.
+
+**Verify.** The editor starts with no "is not initialized properly" errors for SDK structs in its log. On 5.9, a crowd on the Mass backend animates. Save an avatar app state with **Set Avatar App State As** and read it back with **Get Avatar App State As**: **Success** is true on both and the value is the one you saved. Pass a struct with an array member to **Set Avatar App State As**: it fails, sends nothing, and the log warning names the member. Sign in once on your usual backend, then pick another backend in Crowdy Studio, restart and call **Restore Session**: it reports no saved session. Switch back and sign in again. **Get Voxel Coordinates At World Location** with a **Chunk Size** of 0 returns (0, 0, 0) and logs a warning.
+
+**Removed in the next release.** Support for Unreal Engine 5.8, deprecated in this release. The next release requires Unreal Engine 5.9 or newer.
+
 ## 2.33.0
 
 **Verdict.** Nothing breaks on the hosted tiers and nothing is deprecated. New: a channel's received voice can be copied to an Audio Bus, so world speakers can play it, C++ can hear the player's own outgoing voice locally, a raised voice (a shout) can fade with an attenuation of its own, and one player's spatial voice can be muted while their channel voice plays. CrowdyCPP 0.98.1 raises the Application API sign-in needs to v2.96.0.
