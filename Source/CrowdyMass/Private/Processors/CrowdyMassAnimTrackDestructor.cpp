@@ -1,5 +1,6 @@
 #include "Processors/CrowdyMassAnimTrackDestructor.h"
 
+#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
@@ -189,7 +190,7 @@ void UCrowdyMassAnimTrackDestructor::Execute(FMassEntityManager& EntityManager, 
 		const int32 NumEntities = Context.GetNumEntities();
 		Observed += NumEntities;
 
-		UMassRepresentationSubsystem* RepresentationSubsystem = Context.GetMutableSharedFragment<FMassRepresentationSubsystemSharedFragment>().RepresentationSubsystem;
+		UMassRepresentationSubsystem* RepresentationSubsystem = CrowdyMassEngineCompat::GetRepresentationSubsystem(Context.GetMutableSharedFragment<FMassRepresentationSubsystemSharedFragment>());
 		if (!RepresentationSubsystem)
 		{
 			NoSubsystem += NumEntities;

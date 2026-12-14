@@ -1568,7 +1568,7 @@ void UCrowdyEventRouter::HandleDelivery(const FCrowdyDelivery& Delivery)
         *InboundEvent.Payload->GetScriptStruct()->GetName(),
         *InboundEvent.SenderID.ToString(),
         *InboundEvent.TargetID.ToString(),
-        InboundEvent.Target);
+        static_cast<int32>(InboundEvent.Target));
 
     DispatchEvent(InboundEvent);
 }

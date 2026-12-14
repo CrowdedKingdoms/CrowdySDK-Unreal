@@ -2,6 +2,7 @@
 
 #include "Animation/AnimSequenceTransformProviderData.h"
 #include "Assets/CrowdyMassAnimSet.h"
+#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Dev/CrowdyMassGateStateEntity.h"
 #include "Dev/CrowdyMassGateWireState.h"
@@ -926,7 +927,7 @@ bool UCrowdyMassGateHarness::ValidatePoseBankSlots(FString& OutObserved, bool& b
 	const FMassRepresentationSubsystemSharedFragment* RepresentationFragment =
 		EntityManager->GetSharedFragmentDataPtr<FMassRepresentationSubsystemSharedFragment>(Entity);
 	UMassRepresentationSubsystem* RepresentationSubsystem =
-		RepresentationFragment ? RepresentationFragment->RepresentationSubsystem : nullptr;
+		RepresentationFragment ? CrowdyMassEngineCompat::GetRepresentationSubsystem(*RepresentationFragment) : nullptr;
 	const FMassRepresentationFragment* Representation = EntityManager->GetFragmentDataPtr<FMassRepresentationFragment>(Entity);
 	if (!RepresentationSubsystem || !Representation)
 	{

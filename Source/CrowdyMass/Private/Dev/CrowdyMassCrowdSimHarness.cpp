@@ -1547,7 +1547,7 @@ void UCrowdyMassCrowdSimHarness::Status()
 					TEXT("  the uplink is saturated, not the SDK: %lld of %lld updates (%.1f%%) could not be handed to the network in the last %.0f s. The link is carrying %.1f Mbit/s of the %.1f asked of it, so it holds about %d of the %d simulated players. Lower the population, or run the generator somewhere with more upstream (a VM in the server's region)."),
 					DeferredThisInterval, OfferedThisInterval, (1.0 - DeliveredFraction) * 100.0, ReportSeconds,
 					DeliveredMegabitsPerSecond, OfferedMegabitsPerSecond,
-					FMath::FloorToInt(Bots.Num() * DeliveredFraction), Bots.Num());
+					FMath::FloorToInt32(Bots.Num() * DeliveredFraction), Bots.Num());
 			}
 
 			// Only claimed while it is still happening. The effect on an observer is not "fewer

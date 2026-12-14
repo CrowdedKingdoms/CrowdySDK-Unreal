@@ -287,7 +287,7 @@ bool FCrowdyAvatarAppStateNoStateGivesBlueprintDefaultsTest::RunTest(const FStri
 
 	// A latent node's output is a struct-typed slot; a host struct holding one stands in for the Blueprint frame.
 	TStrongObjectPtr<UScriptStruct> Host(NewObject<UScriptStruct>(GetTransientPackage()));
-	FStructProperty* Slot = new FStructProperty(Host.Get(), TEXT("Out"), RF_NoFlags);
+	FStructProperty* Slot = new FStructProperty(Host.Get(), TEXT("Out"));
 	Slot->Struct = Progress.Get();
 	Host->AddCppProperty(Slot);
 	Host->Bind();
