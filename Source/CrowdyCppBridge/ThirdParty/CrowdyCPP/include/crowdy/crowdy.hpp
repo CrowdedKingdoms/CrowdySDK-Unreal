@@ -12,6 +12,7 @@
 #include "crowdy/client.hpp"
 #include "crowdy/version.hpp"
 #include "crowdy/domains/admin.hpp"
+#include "crowdy/domains/sign_in_line.hpp"
 #include "crowdy/game_session.hpp"
 #include "crowdy/generated/enums.hpp"
 #ifndef CROWDY_NO_EXCEPTIONS

@@ -3,7 +3,7 @@
 // Inputs: operations/**/*.graphql and schema.gql (synced from the published
 // SDL at https://docs.crowdedkingdoms.com/schema/application-api.graphql).
 // schema.gql sha256: 53c9bf577370fc3d313926c8b4cd10eefac61cb60d5a1f7e3370a26d855f520a
-// operations sha256: f325ee990404d033b2817787e7d466fa06d8bc825c49a8e26e5f261bfb246cfd
+// operations sha256: 1d2eb22d0198f4539b5a019d6c38a160d06400eb601ec88397963e615efd4128
 
 #pragma once
 
