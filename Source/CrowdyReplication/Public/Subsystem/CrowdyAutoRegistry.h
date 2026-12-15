@@ -37,6 +37,9 @@ public:
 	 */
 	void RegisterLoadedPayloadTypes();
 
+	/** Registers each struct type listed in Carried Struct Types as an event payload type, skipping with a warning any that fails to load or that the wire cannot carry. */
+	void RegisterCarriedStructTypes();
+
 	/**
 	 * Send-side routing/serialization metadata for a CrowdyEvent function, or null
 	 * if the function was not discovered. O(1).

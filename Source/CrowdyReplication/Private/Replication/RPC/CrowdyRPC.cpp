@@ -11,6 +11,7 @@
 #include "Replication/Subsystems/CrowdyEntitySubsystem.h"
 #include "Replication/Subsystems/CrowdyEventRouter.h"
 #include "Utils/CrowdyBakedRegistry.h"
+#include "Utils/CrowdyPodCopyPlan.h"
 #include "Utils/UCrowdyClassRegistry.h"
 #include "Components/ActorComponent.h"
 #include "Engine/BlueprintGeneratedClass.h"
@@ -29,9 +30,6 @@
 #include "UObject/UObjectGlobals.h"    // FindObject / LoadObject
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
-#include "Serialization/StructuredArchive.h"
-#include "Serialization/StructuredArchiveAdapters.h"
-#include "Serialization/StructuredArchiveSlots.h" // FArray / FStream for the bounded container codecs
 #include "HAL/CriticalSection.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/ScopeLock.h"
@@ -336,21 +334,15 @@ namespace
 		return false;
 	}
 
-	// Upper bound on the element count the array decoder will accept from an untrusted peer. A
-	// forged or corrupt count cannot be allowed to drive an unbounded allocation, so a count past
-	// this (or negative) sets the archive error and the whole call is dropped. Far above any count
-	// that fits the transport budgets, so it never rejects a legitimate array.
-	constexpr int32 CrowdyRpcMaxArrayElements = 65536;
-
 	// Finds an object or class by path. Find-only by default so untrusted input cannot trigger a
 	// disk load; crowdy.rpc.allowObjectLoad opts into loading an asset that is not yet resident.
 	UObject* ResolveObjectByPath(const FString& Path)
 	{
-		if (Path.IsEmpty())
+		FSoftObjectPath SoftPath;
+		if (!CrowdyWirePlan::MakeSoftPath(Path, SoftPath) || SoftPath.IsNull())
 		{
 			return nullptr;
 		}
-		const FSoftObjectPath SoftPath(Path);
 		if (UObject* Found = SoftPath.ResolveObject())
 		{
 			return Found;
@@ -457,7 +449,7 @@ namespace
 			FSoftObjectPath SoftPath;
 			if (Tag == ECrowdyObjectRefTag::Path)
 			{
-				SoftPath = FSoftObjectPath(PathString);
+				CrowdyWirePlan::MakeSoftPath(PathString, SoftPath);
 			}
 			else if (Tag == ECrowdyObjectRefTag::Entity)
 			{
@@ -538,13 +530,14 @@ namespace
 	// guards FScriptArrayHelper::EmptyAndAddValues, which asserts on a negative count.
 	void DecodeObjectArray(FArrayProperty* ArrayProp, void* ValuePtr, FArchive& Ar)
 	{
+		// Every element takes at least its one tag byte, so no honest count exceeds the bytes left.
 		int32 Num = 0;
 		Ar << Num;
-		if (Num < 0 || Num > CrowdyRpcMaxArrayElements)
+		if (Num < 0 || Num > CrowdyWirePlan::MaxCount || Num > Ar.TotalSize() - Ar.Tell())
 		{
 			UE_LOG(LogCrowdyRPC, Warning,
 				TEXT("DecodeObjectArray: element count %d is out of range (0..%d); dropping call."),
-				Num, CrowdyRpcMaxArrayElements);
+				Num, CrowdyWirePlan::MaxCount);
 			Ar.SetError();
 			return;
 		}
@@ -557,176 +550,78 @@ namespace
 		}
 	}
 
-	// True when a parameter reaches a container THROUGH a struct: a struct that transitively holds a
-	// TArray/TSet/TMap, or a container whose element/key/value is such a struct. A direct container
-	// parameter is bounded by the codecs below and is NOT flagged here; only the struct-buried form is,
-	// because once a struct's SerializeItem owns the read the nested element count cannot be bounded.
-	bool ParamBuriesContainerInStruct(const FProperty* Prop)
+	// The wire plan for a function's parameters, in frame order. An object reference, alone or in an array,
+	// is left out of it: it rides the identity codec above.
+	FCrowdyWirePlanRef FindParamPlan(const UFunction* Fn)
 	{
-		if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
-		{
-			return FCrowdyRPC::StructTransitivelyContainsContainer(StructProp->Struct);
-		}
-		if (const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
-		{
-			return ParamBuriesContainerInStruct(ArrayProp->Inner);
-		}
-		if (const FSetProperty* SetProp = CastField<FSetProperty>(Prop))
-		{
-			return ParamBuriesContainerInStruct(SetProp->ElementProp);
-		}
-		if (const FMapProperty* MapProp = CastField<FMapProperty>(Prop))
-		{
-			return ParamBuriesContainerInStruct(MapProp->KeyProp) || ParamBuriesContainerInStruct(MapProp->ValueProp);
-		}
-		return false;
-	}
-
-	// Clamps an untrusted element/pair count read from the blob against what the remaining bytes can hold,
-	// capped at CrowdyRpcMaxArrayElements. A legitimate container cannot carry more elements than the packet
-	// has bytes, so this is the natural ceiling; a forged count trips it and the caller drops the call before
-	// any allocation. Ar is the bounded reader whose TotalSize is the blob length.
-	bool IsContainerCountInRange(FArchive& Ar, int32 Count)
-	{
-		const int64 Remaining = Ar.TotalSize() - Ar.Tell();
-		return Count >= 0 && Count <= CrowdyRpcMaxArrayElements && Count <= Remaining;
-	}
-
-	// Reverses the engine's non-object array encode with the element count bounded BEFORE allocation.
-	// FArrayProperty::SerializeItem (the unchanged encode path) reads the untrusted int32 count and
-	// EmptyAndAddValues() it before the short read is caught, so a forged count drives a multi-GB
-	// allocation from a tiny packet. This mirrors that load path exactly (EnterArray reads the same count
-	// the encode wrote) but clamps it first. Object arrays go through DecodeObjectArray; an array whose
-	// element buries a container is rejected at registration, so Inner is a bounded leaf or container-free
-	// struct here.
-	void DecodeBoundedArray(FArrayProperty* ArrayProp, void* ValuePtr, FArchive& Ar)
-	{
-		FStructuredArchiveFromArchive Adapter(Ar);
-		int32 Num = 0;
-		FStructuredArchive::FArray Array = Adapter.GetSlot().EnterArray(Num);
-
-		if (!IsContainerCountInRange(Ar, Num))
-		{
-			UE_LOG(LogCrowdyRPC, Warning,
-				TEXT("DecodeBoundedArray: element count %d exceeds the %d-element cap or the remaining bytes; dropping call."),
-				Num, CrowdyRpcMaxArrayElements);
-			Ar.SetError();
-			return;
-		}
-
-		FScriptArrayHelper Helper(ArrayProp, ValuePtr);
-		Helper.EmptyAndAddValues(Num);
-		for (int32 Index = 0; Index < Num && !Ar.IsError(); ++Index)
-		{
-			ArrayProp->Inner->SerializeItem(Array.EnterElement(), Helper.GetRawPtr(Index));
-		}
-	}
-
-	// Writes a TSet as [int32 count][elements]. RPC always sends a full snapshot (never a delta against a
-	// default), so this replaces the engine's delta format, whose allocating element count sits mid-stream
-	// after a remove block and so cannot be bounded by peeking a leading count. The count is a raw int32 the
-	// decoder can clamp before allocating; the elements ride a structured stream so each serializes through
-	// its own property.
-	void EncodeSetSnapshot(const FSetProperty* SetProp, const void* ValuePtr, FArchive& Ar)
-	{
-		FScriptSetHelper Helper(SetProp, ValuePtr);
-		int32 Num = Helper.Num();
-		Ar << Num;
-
-		FStructuredArchiveFromArchive Adapter(Ar);
-		FStructuredArchive::FStream Stream = Adapter.GetSlot().EnterStream();
-		for (FScriptSetHelper::FIterator It(Helper); It; ++It)
-		{
-			SetProp->ElementProp->SerializeItem(Stream.EnterElement(), Helper.GetElementPtr(It));
-		}
-	}
-
-	// Reverses EncodeSetSnapshot with the element count bounded before any allocation. Mirrors the engine's
-	// empty-set load (EmptyElements, then per element AddDefaultValue_Invalid_NeedsRehash + SerializeItem +
-	// Rehash) but reads its own bounded count instead of the delta format's mid-stream one.
-	void DecodeSetSnapshot(FSetProperty* SetProp, void* ValuePtr, FArchive& Ar)
-	{
-		int32 Num = 0;
-		Ar << Num;
-		if (!IsContainerCountInRange(Ar, Num))
-		{
-			UE_LOG(LogCrowdyRPC, Warning,
-				TEXT("DecodeSetSnapshot: element count %d exceeds the %d-element cap or the remaining bytes; dropping call."),
-				Num, CrowdyRpcMaxArrayElements);
-			Ar.SetError();
-			return;
-		}
-
-		FScriptSetHelper Helper(SetProp, ValuePtr);
-		Helper.EmptyElements(Num);
-
-		FStructuredArchiveFromArchive Adapter(Ar);
-		FStructuredArchive::FStream Stream = Adapter.GetSlot().EnterStream();
-		for (int32 Index = 0; Index < Num; ++Index)
-		{
-			const int32 ElementIndex = Helper.AddDefaultValue_Invalid_NeedsRehash();
-			// GetElementPtr (public, checked) is safe here: the freshly-added element is a valid sparse
-			// index (only its hash is stale until Rehash), so the IsValidIndex check passes. The engine's
-			// own set load uses the private GetElementPtrWithoutCheck, which is not reachable from here.
-			SetProp->ElementProp->SerializeItem(Stream.EnterElement(), Helper.GetElementPtr(ElementIndex));
-			if (Ar.IsError())
+		return CrowdyWirePlan::FindForProperties(Fn, 0, ECrowdyWireForm::Rpc,
+			[Fn](TArray<const FProperty*>& OutProperties)
 			{
-				return;
-			}
-		}
-		Helper.Rehash();
+				for (TFieldIterator<FProperty> It(Fn); It; ++It)
+				{
+					if (!It->HasAnyPropertyFlags(CPF_Parm) || FCrowdyRPC::IsTrueOutputParam(*It))
+					{
+						continue;
+					}
+					OutProperties.Add(IsObjectProperty(*It) || IsObjectArray(*It) ? nullptr : *It);
+				}
+			});
 	}
 
-	// Writes a TMap as [int32 pair-count][key,value pairs]. Same rationale as EncodeSetSnapshot: the engine's
-	// delta format buries the allocating pair count after a KeysToRemove block, so RPC uses an explicit
-	// leading count the decoder can clamp. Each pair is two stream elements (key then value).
-	void EncodeMapSnapshot(const FMapProperty* MapProp, const void* ValuePtr, FArchive& Ar)
+	// Reads one parameter through its plan ops, or through the identity codec when it has none.
+	bool DecodeParam(const FCrowdyWirePlan& Plan, const TPair<int32, int32>& Root, FProperty* Prop, void* ValuePtr,
+		FArchive& Reader, const TArray<uint8>& Blob)
 	{
-		FScriptMapHelper Helper(MapProp, ValuePtr);
-		int32 Num = Helper.Num();
-		Ar << Num;
-
-		FStructuredArchiveFromArchive Adapter(Ar);
-		FStructuredArchive::FStream Stream = Adapter.GetSlot().EnterStream();
-		for (FScriptMapHelper::FIterator It(Helper); It; ++It)
+		if (Root.Key != INDEX_NONE)
 		{
-			MapProp->KeyProp->SerializeItem(Stream.EnterElement(), Helper.GetKeyPtr(It));
-			MapProp->ValueProp->SerializeItem(Stream.EnterElement(), Helper.GetValuePtr(It));
+			return CrowdyWirePlan::ReadAt(Plan, Root.Key, Root.Value, Blob, Reader, ValuePtr) == ECrowdyWireRead::Ok;
 		}
+
+		if (FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
+		{
+			DecodeObjectArray(ArrayProp, ValuePtr, Reader);
+			return !Reader.IsError();
+		}
+
+		DecodeObjectValue(Prop, ValuePtr, Reader);
+		return !Reader.IsError();
 	}
 
-	// Reverses EncodeMapSnapshot with the pair count bounded before any allocation. Mirrors the engine's
-	// empty-map load (EmptyValues, then per pair AddDefaultValue_Invalid_NeedsRehash + key/value SerializeItem
-	// + Rehash) but reads its own bounded count.
-	void DecodeMapSnapshot(FMapProperty* MapProp, void* ValuePtr, FArchive& Ar)
+	// A struct member's stable key: a Blueprint struct's variable id, which survives a rename, else the
+	// 32-digit id its generated name ends in, else the member's name.
+	FString StructMemberKey(const UScriptStruct* Struct, const FName MemberName)
 	{
-		int32 Num = 0;
-		Ar << Num;
-		if (!IsContainerCountInRange(Ar, Num))
+		const FGuid VarGuid = Struct->FindPropertyGuidFromName(MemberName);
+		if (VarGuid.IsValid())
 		{
-			UE_LOG(LogCrowdyRPC, Warning,
-				TEXT("DecodeMapSnapshot: pair count %d exceeds the %d-element cap or the remaining bytes; dropping call."),
-				Num, CrowdyRpcMaxArrayElements);
-			Ar.SetError();
-			return;
+			return VarGuid.ToString(EGuidFormats::Digits);
 		}
 
-		FScriptMapHelper Helper(MapProp, ValuePtr);
-		Helper.EmptyValues(Num);
+		const FString Name = MemberName.ToString();
+		const FString Suffix = Name.Right(32);
+		FGuid Parsed;
+		const bool bGeneratedName = Name.Len() > 33 && Name[Name.Len() - 33] == TEXT('_')
+			&& FGuid::ParseExact(Suffix, EGuidFormats::Digits, Parsed);
+		return bGeneratedName ? Suffix : Name;
+	}
 
-		FStructuredArchiveFromArchive Adapter(Ar);
-		FStructuredArchive::FStream Stream = Adapter.GetSlot().EnterStream();
-		for (int32 Index = 0; Index < Num; ++Index)
+	// Appends a struct's members to its canonical spelling, so a member change to a struct that travels by
+	// its fields changes every id built from it.
+	void AppendStructMembers(FString& Out, const UScriptStruct* Struct, const int32 Depth)
+	{
+		Out += TEXT("{");
+		for (TFieldIterator<FProperty> It(Struct); It; ++It)
 		{
-			const int32 PairIndex = Helper.AddDefaultValue_Invalid_NeedsRehash();
-			MapProp->KeyProp->SerializeItem(Stream.EnterElement(), Helper.GetKeyPtr(PairIndex));
-			MapProp->ValueProp->SerializeItem(Stream.EnterElement(), Helper.GetValuePtr(PairIndex));
-			if (Ar.IsError())
+			if (It->IsEditorOnlyProperty())
 			{
-				return;
+				continue;
 			}
+			Out += StructMemberKey(Struct, It->GetFName());
+			Out += TEXT(":");
+			Out += FCrowdyRPC::CanonicalParamType(*It, Depth + 1);
+			Out += TEXT(";");
 		}
-		Helper.Rehash();
+		Out += TEXT("}");
 	}
 }
 
@@ -741,14 +636,30 @@ UFunction* FCrowdyRPC::ResolveFunction(UClass* Class, const TCHAR* ImplName)
 	return Fn;
 }
 
-FString FCrowdyRPC::CanonicalParamType(const FProperty* Prop)
+FString FCrowdyRPC::CanonicalParamType(const FProperty* Prop, const int32 Depth)
 {
 	// Structs and enums hash by path so an identically named type in another module
 	// never aliases; plain numeric/string/bool properties hash by their field class
-	// name (e.g. "IntProperty", "StrProperty").
+	// name (e.g. "IntProperty", "StrProperty"). A struct that travels as its fields adds them.
 	if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
 	{
-		return StructProp->Struct ? StructProp->Struct->GetPathName() : TEXT("struct");
+		if (!StructProp->Struct)
+		{
+			return TEXT("struct");
+		}
+
+		FString Spelling = StructProp->Struct->GetPathName();
+		if (Depth < CrowdyWirePlan::MaxDepth && CrowdyWirePlan::TravelsAsFields(StructProp->Struct))
+		{
+			AppendStructMembers(Spelling, StructProp->Struct, Depth);
+		}
+		return Spelling;
+	}
+
+	// Text travels as its display string, so it hashes apart from the history form it once had.
+	if (CastField<FTextProperty>(Prop))
+	{
+		return TEXT("TextProperty(Str)");
 	}
 	if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop))
 	{
@@ -764,16 +675,16 @@ FString FCrowdyRPC::CanonicalParamType(const FProperty* Prop)
 	// element type would not change the FunctionID and a drifted build would mis-deserialize.
 	if (const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
 	{
-		return FString::Printf(TEXT("TArray<%s>"), *CanonicalParamType(ArrayProp->Inner));
+		return FString::Printf(TEXT("TArray<%s>"), *CanonicalParamType(ArrayProp->Inner, Depth + 1));
 	}
 	if (const FSetProperty* SetProp = CastField<FSetProperty>(Prop))
 	{
-		return FString::Printf(TEXT("TSet<%s>"), *CanonicalParamType(SetProp->ElementProp));
+		return FString::Printf(TEXT("TSet<%s>"), *CanonicalParamType(SetProp->ElementProp, Depth + 1));
 	}
 	if (const FMapProperty* MapProp = CastField<FMapProperty>(Prop))
 	{
 		return FString::Printf(TEXT("TMap<%s,%s>"),
-			*CanonicalParamType(MapProp->KeyProp), *CanonicalParamType(MapProp->ValueProp));
+			*CanonicalParamType(MapProp->KeyProp, Depth + 1), *CanonicalParamType(MapProp->ValueProp, Depth + 1));
 	}
 
 	// Object and class references hash by the referenced class so Foo(AActor*) and Foo(APawn*)
@@ -917,19 +828,11 @@ FString FCrowdyRPC::DescribeSignatureProblem(const UFunction* Fn)
 				*Prop->GetName(), *Prop->GetCPPType());
 		}
 
-		// A container reached through a struct (a struct parameter that buries a TArray/TSet/TMap, or a
-		// container whose element/key/value is such a struct) cannot be bounded on decode: once inside the
-		// struct's SerializeItem the untrusted element count drives an allocation before the short read is
-		// caught. Direct container parameters are bounded by the RPC codec, so only the buried form is
-		// rejected. Not registering it also leaves the inbound resolver without an entry, so a forged call
-		// to it drops on receipt.
-		if (ParamBuriesContainerInStruct(Prop))
+		FString Refusal;
+		if (!IsObjectProperty(Prop) && !IsObjectArray(Prop)
+			&& !CrowdyWirePlan::CanCarry(Prop, ECrowdyWireForm::Rpc, Refusal))
 		{
-			return FString::Printf(
-				TEXT("parameter '%s' buries a container (TArray/TSet/TMap) inside a struct; a forged nested ")
-				TEXT("element count cannot be bounded on decode. Pass the container as a top-level CrowdyEvent ")
-				TEXT("parameter instead."),
-				*Prop->GetName());
+			return FString::Printf(TEXT("parameter '%s' cannot travel: %s"), *Prop->GetName(), *Refusal);
 		}
 	}
 
@@ -1134,48 +1037,51 @@ void FCrowdyRPC::SerializeParams(const UFunction* Fn, const void* Frame, TArray<
 	// Persistent FMemoryWriter  the same archive configuration the event-payload
 	// path (SerializeEventState) uses, so a struct serialized here is byte-identical
 	// to the same struct serialized as an event payload.
+	const FCrowdyWirePlanRef Plan = FindParamPlan(Fn);
+	if (!Plan.IsValid())
+	{
+		UE_LOG(LogCrowdyRPC, Error, TEXT("SerializeParams: '%s' cannot be sent: %s"), *GetNameSafe(Fn),
+			Plan.Plan ? *Plan->Refusal : TEXT("no plan"));
+		return;
+	}
+
 	FMemoryWriter Writer(OutBlob, /*bIsPersistent=*/true);
 
 	uint8 Version = CrowdyRpcParamBlobVersion;
 	Writer << Version;
 
 	void* MutableFrame = const_cast<void*>(Frame);
+	int32 Index = 0;
 	for (TFieldIterator<FProperty> It(Fn); It; ++It)
 	{
 		FProperty* Prop = *It;
-		if (!Prop->HasAnyPropertyFlags(CPF_Parm))
-		{
-			continue;
-		}
-		if (IsTrueOutputParam(Prop))
+		if (!Prop->HasAnyPropertyFlags(CPF_Parm) || IsTrueOutputParam(Prop))
 		{
 			continue;
 		}
 
 		void* ValuePtr = ResolveParamReadAddr(Prop, MutableFrame, OutParms);
-		if (IsObjectProperty(Prop))
+		const TPair<int32, int32>& Root = Plan->Roots[Index++];
+		if (Root.Key != INDEX_NONE)
 		{
-			EncodeObjectValue(Prop, ValuePtr, Writer);
+			// A half-written blob is never sent; an empty one is dropped by every receiver.
+			if (!CrowdyWirePlan::Write(*Plan, Root.Key, Root.Value, Writer, ValuePtr))
+			{
+				UE_LOG(LogCrowdyRPC, Error, TEXT("SerializeParams: '%s' parameter '%s' could not be written; the call carries no parameters and every receiver drops it."),
+					*GetNameSafe(Fn), *Prop->GetName());
+				OutBlob.Reset();
+				return;
+			}
+			continue;
 		}
-		else if (IsObjectArray(Prop))
+
+		if (FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
 		{
-			EncodeObjectArray(CastFieldChecked<FArrayProperty>(Prop), ValuePtr, Writer);
+			EncodeObjectArray(ArrayProp, ValuePtr, Writer);
+			continue;
 		}
-		else if (const FSetProperty* SetProp = CastField<FSetProperty>(Prop))
-		{
-			EncodeSetSnapshot(SetProp, ValuePtr, Writer);
-		}
-		else if (const FMapProperty* MapProp = CastField<FMapProperty>(Prop))
-		{
-			EncodeMapSnapshot(MapProp, ValuePtr, Writer);
-		}
-		else
-		{
-			// Non-object arrays fall here and ride the engine's FArrayProperty::SerializeItem unchanged
-			// ([int32 count][elements]); DecodeBoundedArray reads that same layout with the count bounded.
-			FStructuredArchiveFromArchive Adapter(Writer);
-			Prop->SerializeItem(Adapter.GetSlot(), ValuePtr, nullptr);
-		}
+
+		EncodeObjectValue(Prop, ValuePtr, Writer);
 	}
 }
 
@@ -1209,50 +1115,27 @@ bool FCrowdyRPC::DeserializeParams(const UFunction* Fn, const TArray<uint8>& Blo
 		return false;
 	}
 
+	const FCrowdyWirePlanRef Plan = FindParamPlan(Fn);
+	if (!Plan.IsValid())
+	{
+		UE_LOG(LogCrowdyRPC, Warning, TEXT("DeserializeParams: '%s' cannot be read: %s; dropping call."),
+			*GetNameSafe(Fn), Plan.Plan ? *Plan->Refusal : TEXT("no plan"));
+		return false;
+	}
+
+	int32 Index = 0;
 	for (TFieldIterator<FProperty> It(Fn); It; ++It)
 	{
 		FProperty* Prop = *It;
-		if (!Prop->HasAnyPropertyFlags(CPF_Parm))
-		{
-			continue;
-		}
-		if (IsTrueOutputParam(Prop))
+		if (!Prop->HasAnyPropertyFlags(CPF_Parm) || IsTrueOutputParam(Prop))
 		{
 			continue;
 		}
 
-		void* ValuePtr = Prop->ContainerPtrToValuePtr<void>(Frame);
-		if (IsObjectProperty(Prop))
-		{
-			DecodeObjectValue(Prop, ValuePtr, Reader);
-		}
-		else if (IsObjectArray(Prop))
-		{
-			DecodeObjectArray(CastFieldChecked<FArrayProperty>(Prop), ValuePtr, Reader);
-		}
-		else if (FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
-		{
-			// Non-object array (object arrays are handled above): bound the element count before allocating.
-			DecodeBoundedArray(ArrayProp, ValuePtr, Reader);
-		}
-		else if (FSetProperty* SetProp = CastField<FSetProperty>(Prop))
-		{
-			DecodeSetSnapshot(SetProp, ValuePtr, Reader);
-		}
-		else if (FMapProperty* MapProp = CastField<FMapProperty>(Prop))
-		{
-			DecodeMapSnapshot(MapProp, ValuePtr, Reader);
-		}
-		else
-		{
-			FStructuredArchiveFromArchive Adapter(Reader);
-			Prop->SerializeItem(Adapter.GetSlot(), ValuePtr, nullptr);
-		}
-
-		if (Reader.IsError())
+		if (!DecodeParam(*Plan, Plan->Roots[Index++], Prop, Prop->ContainerPtrToValuePtr<void>(Frame), Reader, Blob))
 		{
 			UE_LOG(LogCrowdyRPC, Warning,
-				TEXT("DeserializeParams: ran out of bytes on parameter '%s'; dropping call."),
+				TEXT("DeserializeParams: ran out of bytes or bad value on parameter '%s'; dropping call."),
 				*Prop->GetName());
 			return false;
 		}
@@ -1350,13 +1233,8 @@ void FCrowdyRPC::EncodeChannelRpc(const FCrowdyRpcCall& Call, uint8 Flags, TArra
 	Writer << Flags;
 
 	// The ParamBlob already carries its own version byte, so the channel header sits in front of
-	// the whole call. FMemoryWriter's operators handle each field, including the byte array.
-	FCrowdyRpcCall Mutable = Call;
-	Writer << Mutable.ClassID;
-	Writer << Mutable.EntityID;
-	Writer << Mutable.SenderID;
-	Writer << Mutable.FunctionID;
-	Writer << Mutable.ParamBlob;
+	// the whole call. The body is the call's own wire plan, the same bytes the event path sends.
+	CrowdyWirePlan::Write(*CrowdyWirePlan::Find(FCrowdyRpcCall::StaticStruct()), Writer, &Call);
 
 	// Last, so a peer on an older SDK reads the call and ignores it.
 	if (Addressee.IsValid())
@@ -1374,50 +1252,47 @@ bool FCrowdyRPC::DecodeChannelRpc(const TArray<uint8>& Payload, FCrowdyRpcCall& 
 		return false;
 	}
 
-	FMemoryReader Reader(Payload, /*bIsPersistent=*/true);
-
-	uint8 Version = 0;
-	Reader << Version;
+	const uint8 Version = Payload[0];
 	if (Version != CrowdyChannelRpcVersion)
 	{
 		UE_LOG(LogCrowdyRPC, Warning,
 			TEXT("DecodeChannelRpc: version %u != expected %u; dropping."), Version, CrowdyChannelRpcVersion);
 		return false;
 	}
+	OutFlags = Payload[1];
 
-	Reader << OutFlags;
-	Reader << OutCall.ClassID;
-	Reader << OutCall.EntityID;
-	Reader << OutCall.SenderID;
-	Reader << OutCall.FunctionID;
-
-	// Bounded by hand: a bulk TArray load allocates the length it reads before it can see the bytes are not there.
-	int32 BlobSize = 0;
-	Reader << BlobSize;
-	const int64 Remaining = static_cast<int64>(Payload.Num()) - Reader.Tell();
-	if (Reader.IsError() || BlobSize < 0 || static_cast<int64>(BlobSize) > Remaining)
+	// The call's own wire plan bounds the ParamBlob's length by the bytes left before allocating it.
+	FCrowdyWireReader Reader(Payload, 2);
+	if (CrowdyWirePlan::Read(*CrowdyWirePlan::Find(FCrowdyRpcCall::StaticStruct()), Reader, &OutCall) != ECrowdyWireRead::Ok)
 	{
 		UE_LOG(LogCrowdyRPC, Warning, TEXT("DecodeChannelRpc: ran out of bytes decoding the call; dropping."));
 		return false;
 	}
 
-	OutCall.ParamBlob.SetNumUninitialized(BlobSize);
-	if (BlobSize > 0)
+	// The addressee is read even for a caller that does not want it, so the trailing check below sees the whole call.
+	FGuid Addressee;
+	if (OutFlags & CrowdyChannelRpcFlagAddressed)
 	{
-		Reader.Serialize(OutCall.ParamBlob.GetData(), BlobSize);
+		if (Reader.Left() < static_cast<int32>(sizeof(FGuid)))
+		{
+			UE_LOG(LogCrowdyRPC, Warning, TEXT("DecodeChannelRpc: ran out of bytes decoding the call; dropping."));
+			return false;
+		}
+		FMemory::Memcpy(&Addressee, Reader.Data + Reader.Pos, sizeof(FGuid));
+		Reader.Pos += sizeof(FGuid);
 	}
 
-	if ((OutFlags & CrowdyChannelRpcFlagAddressed) && OutAddressee)
+	if (Reader.Pos != Payload.Num())
 	{
-		Reader << *OutAddressee;
-	}
-
-	if (Reader.IsError())
-	{
-		UE_LOG(LogCrowdyRPC, Warning, TEXT("DecodeChannelRpc: ran out of bytes decoding the call; dropping."));
+		UE_LOG(LogCrowdyRPC, Warning, TEXT("DecodeChannelRpc: %d unread byte(s) after the call; dropping."),
+			Payload.Num() - Reader.Pos);
 		return false;
 	}
 
+	if (OutAddressee)
+	{
+		*OutAddressee = Addressee;
+	}
 	return true;
 }
 

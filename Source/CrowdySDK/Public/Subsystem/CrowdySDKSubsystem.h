@@ -18,8 +18,6 @@
 #include "CrowdySDKSubsystem.generated.h"
 
 
-class UCrowdyPersistenceSubsystem;
-
 // Structs
 struct FCrowdyUDPEndpoint;
 struct FGameSessionInfo;
@@ -584,9 +582,6 @@ private:
 	
 	UPROPERTY()
 	UCrowdyUDPSubsystem* UdpSubsystem;
-	
-	UPROPERTY()
-	UCrowdyPersistenceSubsystem* PersistenceSubsystem;
 
 	// UDP Messaging
 	FCrowdyServiceRegistry* ServiceRegistry;

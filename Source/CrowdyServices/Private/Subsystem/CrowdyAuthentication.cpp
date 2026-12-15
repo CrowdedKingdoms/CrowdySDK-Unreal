@@ -2280,6 +2280,26 @@ FString UCrowdyAuthentication::GetLegacyAuthSlotName() const
 	return LegacyAuthSlotBase + GetInstanceSuffix();
 }
 
+namespace
+{
+	FString CurrentAuthBackend()
+	{
+		const UCrowdySDKDeveloperSettings* Settings = GetDefault<UCrowdySDKDeveloperSettings>();
+		FString Backend = Settings ? Settings->GetDiscoveryUrl().TrimStartAndEnd().ToLower() : FString();
+		while (Backend.RemoveFromEnd(TEXT("/")))
+		{
+		}
+		// An empty stamp means a save from an older SDK, so an unset address gets a stamp of its own.
+		return Backend.IsEmpty() ? TEXT("unset") : Backend;
+	}
+
+	// A save from an older SDK carries no backend and is accepted.
+	bool IsSaveForCurrentBackend(const UCrowdyAuthSaveGame* Save)
+	{
+		return Save->Backend.IsEmpty() || Save->Backend == CurrentAuthBackend();
+	}
+}
+
 UCrowdyAuthSaveGame* UCrowdyAuthentication::LoadVaultSave() const
 {
 	// Preferred: the DPAPI-encrypted vault.
@@ -2288,7 +2308,7 @@ UCrowdyAuthSaveGame* UCrowdyAuthentication::LoadVaultSave() const
 	{
 		if (UCrowdyAuthSaveGame* Save = Cast<UCrowdyAuthSaveGame>(UGameplayStatics::LoadGameFromMemory(Blob)))
 		{
-			return Save;
+			return IsSaveForCurrentBackend(Save) ? Save : nullptr;
 		}
 	}
 
@@ -2301,7 +2321,7 @@ UCrowdyAuthSaveGame* UCrowdyAuthentication::LoadVaultSave() const
 		if (UCrowdyAuthSaveGame* Save = Cast<UCrowdyAuthSaveGame>(
 			UGameplayStatics::LoadGameFromSlot(LegacySlot, AuthUserIndex)))
 		{
-			return Save;
+			return IsSaveForCurrentBackend(Save) ? Save : nullptr;
 		}
 	}
 
@@ -2397,6 +2417,7 @@ void UCrowdyAuthentication::SaveSession(const FString& SessionToken, int64 Sessi
 	Save->SessionToken       = SessionToken;
 	Save->SessionGameTokenID = SessionGameTokenID;
 	Save->UserID             = UserID;
+	Save->Backend            = CurrentAuthBackend();
 
 	// Serialize to a blob, then DPAPI-encrypt it at rest. The SESSION token must never sit on disk
 	// in the clear: it mints app tokens and is long-lived.

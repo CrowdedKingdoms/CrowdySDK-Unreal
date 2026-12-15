@@ -11,9 +11,6 @@ class UClass;
 DECLARE_LOG_CATEGORY_EXTERN(LogCrowdyEditor, Log, All)
 
 // FCrowdySDKEditorModule is the editor-only module providing:
-//   - Right-click context menu entries on UUserDefinedStruct assets in the Content Browser
-//     (Stamp as Event / ActorUpdate / Remove Stamp). Implemented via a UToolMenus extension; does NOT
-//     register a new asset type and does NOT modify the struct editor's Details panel.
 //   - Details panel customization for UK2Node_CustomEvent that adds the "Crowdy Replicates" (RPC)
 //     checkbox + per-event routing dropdowns.
 //   - Details panel customization for a Blueprint variable that adds the "Crowdy Replication" mode
@@ -30,7 +27,6 @@ public:
 	static void NotePendingRpcRescan(UClass* Class);
 
 private:
-	void RegisterStructContextMenu();
 	void RegisterFunctionEntryCustomization();
 
 	// Registers FCrowdyReplicatedVariableCustomization with the Blueprint editor ("Kismet") so a Blueprint

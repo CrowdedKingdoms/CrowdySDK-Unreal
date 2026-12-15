@@ -22,7 +22,7 @@ struct FActorUpdateStruct
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="ActorState")
 	int64 ChunkZ;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="ActorState")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="ActorState", Meta = (IgnoreForMemberInitializationTest))
 	FGuid UUID;
         
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="ActorState")

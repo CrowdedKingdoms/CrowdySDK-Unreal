@@ -18,4 +18,7 @@ public:
 	UPROPERTY() FString SessionToken;
 	UPROPERTY() int64 SessionGameTokenID = 0;
 	UPROPERTY() int64 UserID = 0;
+
+	/** Server the session was minted on; empty in a save written before this field existed. */
+	UPROPERTY() FString Backend;
 };

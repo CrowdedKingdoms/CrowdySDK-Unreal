@@ -2,6 +2,8 @@
 #include "CrowdyNetLog.h"
 
 #include "Core/CrowdyCategory/FCrowdyTypeIDGenerator.h"
+#include "Messages/GameObjects/FCrowdyEntitySpawnEvent.h"
+#include "Utils/CrowdyPodCopyPlan.h"
 
 std::atomic<UEventPayloadRegistry*> UEventPayloadRegistry::Instance(nullptr);
 
@@ -69,6 +71,17 @@ UScriptStruct* UEventPayloadRegistry::Resolve(const FCrowdyTypeID ID) const
 void UEventPayloadRegistry::RegisterStruct(UScriptStruct* Struct, FCrowdyTypeID TypeID)
 {
 	if (!Struct) return;
+
+	// Refused here rather than on the first send, so the developer hears about it once, by field name. The
+	// spawn event is written field by field and carries its initial state by type id, so it is exempt.
+	FString Refusal;
+	if (Struct != FCrowdyEntitySpawnEvent::StaticStruct() && !CrowdyWirePlan::CanCarry(Struct, Refusal))
+	{
+		UE_LOG(LogCrowdyNet, Error,
+			TEXT("[EventPayloadRegistry] '%s' cannot travel as an event, so it was not registered: %s"),
+			*Struct->GetPathName(), *Refusal);
+		return;
+	}
 
 	FRWScopeLock WriteLock(RegistryLock, SLT_Write);
 

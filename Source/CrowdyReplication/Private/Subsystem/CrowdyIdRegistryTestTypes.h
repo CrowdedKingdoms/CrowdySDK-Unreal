@@ -62,7 +62,7 @@ struct FCrowdyIdSpawnFramingProbe
 	GENERATED_BODY()
 
 	UPROPERTY()
-	int32 Words[48];
+	int32 Words[48] = {};
 };
 
 USTRUCT()

@@ -143,7 +143,7 @@ struct FCrowdyExecTestRandomDefault
 {
 	GENERATED_BODY()
 
-	UPROPERTY()
+	UPROPERTY(Meta = (IgnoreForMemberInitializationTest))
 	FGuid Id = FGuid::NewGuid();
 };
 
@@ -456,7 +456,7 @@ struct FCrowdyExecTestRefused
 	FInstancedStruct Payload;
 
 	UPROPERTY()
-	int32 Fixed[4];
+	int32 Fixed[4] = {};
 
 	UPROPERTY()
 	TWeakObjectPtr<UObject> Weak;

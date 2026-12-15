@@ -78,13 +78,15 @@ namespace
 		OutBytes.Reset();
 		FMemoryWriter Writer(OutBytes, true);
 
+		FCrowdyTypeID Sentinel = CROWDY_EVENT_SENTINEL;
+		uint8 Version = CROWDY_EVENT_FORMAT_VERSION;
 		FCrowdyTypeID Tag = TypeID;
-		Writer << Tag;
+		Writer << Sentinel << Version << Tag;
 		FCrowdyIdSpawnFramingProbe::StaticStruct()->SerializeBin(Writer, &Copy);
 	}
 }
 
-// The struct type ID is a frozen wire value: it is the first field of every event payload frame, so
+// The struct type ID is a frozen wire value: it names the payload in every event frame's header, so
 // changing it renumbers the protocol. The literal below is the CRC-32 of the UTF-8 bytes of the path
 // name, folded into the 1..65535 range. The path is asserted alongside it, because moving or renaming
 // the struct would change the ID for a reason that has nothing to do with the hashing rule.
@@ -486,6 +488,49 @@ bool FCrowdyWireIdSpawnFramingFollowsTypeOnReceiveTest::RunTest(const FString& P
 	return true;
 }
 
+// An event from an earlier build leads with its type tag, and one from another format version names that version;
+// both are refused before the body is read, so builds that write different bytes never misread each other.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyWireIdOtherEventFormatRefusedTest,
+	"CrowdySDK.Replication.WireIdOtherEventFormatRefused", CrowdyWireIdTestFlags)
+bool FCrowdyWireIdOtherEventFormatRefusedTest::RunTest(const FString& Parameters)
+{
+	UEventPayloadRegistry* Registry = UEventPayloadRegistry::Get();
+	Registry->Reset();
+	ON_SCOPE_EXIT { Registry->Reset(); };
+
+	const FCrowdyTypeID ProbeID = 4242;
+	Registry->RegisterStruct(FCrowdyIdSpawnFramingProbe::StaticStruct(), ProbeID);
+
+	FCrowdyIdSpawnFramingProbe Probe;
+	FillSpawnFramingProbe(Probe);
+
+	TArray<uint8> Current;
+	MakeFlatProbeFrame(ProbeID, Probe, Current);
+	FInstancedStruct Decoded;
+	if (!TestTrue(TEXT("a frame in this build's format decodes"), USerializationFunctionLibrary::DeserializeEventState(Current, Decoded)))
+	{
+		return false;
+	}
+
+	TArray<uint8> Earlier;
+	FMemoryWriter Writer(Earlier, true);
+	FCrowdyTypeID Tag = ProbeID;
+	Writer << Tag;
+	FCrowdyIdSpawnFramingProbe::StaticStruct()->SerializeBin(Writer, &Probe);
+	Decoded.Reset();
+	TestFalse(TEXT("an earlier build's frame, led by its type tag, is refused"), USerializationFunctionLibrary::DeserializeEventState(Earlier, Decoded));
+	TestFalse(TEXT("and builds nothing"), Decoded.IsValid());
+
+	TArray<uint8> NoSentinel = Current;
+	NoSentinel[0] = 1;
+	TestFalse(TEXT("a frame that does not lead with the sentinel is refused"), USerializationFunctionLibrary::DeserializeEventState(NoSentinel, Decoded));
+
+	TArray<uint8> OtherVersion = Current;
+	OtherVersion[sizeof(FCrowdyTypeID)] = CROWDY_EVENT_FORMAT_VERSION + 1;
+	TestFalse(TEXT("a frame of another format version is refused"), USerializationFunctionLibrary::DeserializeEventState(OtherVersion, Decoded));
+	return true;
+}
+
 // The spawn event carries its owner's user id right after the writer's actor id, and a receiver reads it from there.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyWireIdSpawnFramingCarriesOwnerUserTest,
 	"CrowdySDK.Replication.WireIdSpawnFramingCarriesOwnerUser", CrowdyWireIdTestFlags)
@@ -509,7 +554,7 @@ bool FCrowdyWireIdSpawnFramingCarriesOwnerUserTest::RunTest(const FString& Param
 		USerializationFunctionLibrary::SerializeEventState(FInstancedStruct::Make(Event), Encoded)))
 		return false;
 
-	const int32 UserOffset = sizeof(FCrowdyTypeID) + 2 * sizeof(FGuid);
+	const int32 UserOffset = CROWDY_EVENT_HEADER_BYTES + 2 * sizeof(FGuid);
 	if (!TestTrue(TEXT("The frame is long enough to hold the user id"), Encoded.Num() >= UserOffset + static_cast<int32>(sizeof(int64))))
 		return false;
 	int64 Written = 0;
@@ -526,6 +571,52 @@ bool FCrowdyWireIdSpawnFramingCarriesOwnerUserTest::RunTest(const FString& Param
 	TestEqual(TEXT("with its owner user"), Result.OwnerUserID, Event.OwnerUserID);
 	TestEqual(TEXT("and the fields after it where they were"), Result.ClassID, Event.ClassID);
 	TestEqual(TEXT("including the class path"), Result.ClassPath, Event.ClassPath);
+	return true;
+}
+
+// A spawn frame ends with its transform and a four-byte initial-state flag; a flag past 1 or a transform that is not
+// finite is refused before any actor could spawn from it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyWireIdSpawnRefusesForgedFlagAndTransformTest,
+	"CrowdySDK.Replication.WireIdSpawnRefusesForgedFlagAndTransform", CrowdyWireIdTestFlags)
+bool FCrowdyWireIdSpawnRefusesForgedFlagAndTransformTest::RunTest(const FString& Parameters)
+{
+	UEventPayloadRegistry* Registry = UEventPayloadRegistry::Get();
+	Registry->Reset();
+	ON_SCOPE_EXIT { Registry->Reset(); };
+	Registry->RegisterStruct(FCrowdyEntitySpawnEvent::StaticStruct(),
+		FCrowdyTypeIDGenerator::GenerateFromStruct(FCrowdyEntitySpawnEvent::StaticStruct()));
+
+	FCrowdyEntitySpawnEvent Event;
+	Event.EntityID = FGuid::NewGuid();
+	Event.ClassPath = TEXT("/Script/Engine.Actor");
+	TArray<uint8> Encoded;
+	FInstancedStruct Decoded;
+	if (!TestTrue(TEXT("The spawn event serializes"),
+		USerializationFunctionLibrary::SerializeEventState(FInstancedStruct::Make(Event), Encoded))
+		|| !TestTrue(TEXT("and decodes as sent"), USerializationFunctionLibrary::DeserializeEventState(Encoded, Decoded)))
+		return false;
+
+	// With an initial state behind it, a flag of 2 would otherwise read on and be taken.
+	const int32 FlagAt = Encoded.Num() - 4;
+	Registry->RegisterStruct(FCrowdyIdSpawnFramingProbe::StaticStruct(),
+		FCrowdyTypeIDGenerator::GenerateFromStruct(FCrowdyIdSpawnFramingProbe::StaticStruct()));
+	FCrowdyEntitySpawnEvent WithState = Event;
+	WithState.InitialState = FInstancedStruct::Make(FCrowdyIdSpawnFramingProbe());
+	TArray<uint8> Flag;
+	if (!TestTrue(TEXT("The spawn event with a state serializes"),
+		USerializationFunctionLibrary::SerializeEventState(FInstancedStruct::Make(WithState), Flag))
+		|| !TestTrue(TEXT("and decodes as sent"), USerializationFunctionLibrary::DeserializeEventState(Flag, Decoded)))
+		return false;
+	Flag[FlagAt] = 2;
+	TestFalse(TEXT("an initial-state flag of 2 is refused"), USerializationFunctionLibrary::DeserializeEventState(Flag, Decoded));
+	TestFalse(TEXT("and leaves no payload"), Decoded.IsValid());
+
+	// Rotation, translation and scale travel as ten doubles before the flag; the translation's X is the fifth.
+	TArray<uint8> NaN = Encoded;
+	const double NotANumber = FMath::Sqrt(-1.0);
+	FMemory::Memcpy(NaN.GetData() + NaN.Num() - 4 - 6 * sizeof(double), &NotANumber, sizeof(double));
+	TestFalse(TEXT("a transform that is not finite is refused"), USerializationFunctionLibrary::DeserializeEventState(NaN, Decoded));
+	TestFalse(TEXT("and leaves no payload either"), Decoded.IsValid());
 	return true;
 }
 

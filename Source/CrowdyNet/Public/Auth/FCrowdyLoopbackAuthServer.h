@@ -28,7 +28,7 @@ DECLARE_DELEGATE_OneParam(FOnLoopbackError, const FString& /*Message*/);
  * plain bool valid under that invariant.
  *
  * Lifecycle: a loopback port is bound once from a fixed candidate set and kept for the session
- * (sticky — a stable redirectUri to allowlist server-side, and no port churn across sign-ins).
+ * (sticky: a stable redirectUri to allowlist server-side, and no port churn across sign-ins).
  * Only the /callback route is bound/unbound per flow. The class deliberately never calls the
  * engine's process-global StopAllListeners(): that would tear down listeners owned by other
  * consumers in the same process (a second PIE client, WebRemoteControl, ...).

@@ -1,7 +1,7 @@
 CrowdyCPP vendored snapshot
-version: 0.98.1
-commit:  558af838513d99f3fedecb1f6e059b761782dc5a
-tag:     prod/v0.98.1
+version: 0.99.0
+commit:  2daf9f7fc8c2124bb34726ce3e20e6e0a962c590
+tag:     prod/v0.99.0
 tier:    prod (https://ck.prod.crowdedkingdoms.com)
 source:  C:\Users\DANY\Documents\Unreal Projects\CrowdyCPP
 Regenerate with scripts/sync-crowdycpp.ps1. Do not hand-edit vendored files.
