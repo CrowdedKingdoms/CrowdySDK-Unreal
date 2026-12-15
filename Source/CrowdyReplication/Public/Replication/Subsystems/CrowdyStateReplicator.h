@@ -18,7 +18,7 @@ struct FCrowdyEntityRecord;
 /** The most state one delta can carry on each route, after the fixed fields around the blob. */
 namespace CrowdyStateBlobLimit
 {
-	inline constexpr int32 Event = 1029;
+	inline constexpr int32 Event = 1026;
 	inline constexpr int32 Channel = 969;
 }
 

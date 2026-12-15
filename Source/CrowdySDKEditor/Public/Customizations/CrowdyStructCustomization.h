@@ -15,9 +15,7 @@ class IDetailLayoutBuilder;
  * customization registered against the struct itself never fires there. It would only appear in
  * the Content Browser's selection inspector, which does not show the struct's fields at all.
  *
- * The row it adds shows the TypeID this struct would carry as a Crowdy payload. It is read-only:
- * a struct is stamped from the Content Browser's right-click menu instead, and this only surfaces
- * the resulting state where the variables are edited.
+ * The row it adds shows, read-only, the TypeID this struct would carry as a Crowdy payload.
  */
 class FCrowdyStructCustomization : public IDetailCustomization
 {

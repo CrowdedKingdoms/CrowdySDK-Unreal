@@ -19,6 +19,7 @@
 #include "Replication/State/FCrowdyStateDelta.h"
 #include "Replication/Subsystems/CrowdyEventRouter.h"
 #include "Utils/CrowdyBakedRegistry.h"
+#include "Utils/CrowdyPodCopyPlan.h"
 #include "Utils/CrowdySDKDeveloperSettings.h"
 #include "Utils/UActorUpdatePayloadRegistry.h"
 #include "Utils/UCrowdyClassRegistry.h"
@@ -48,6 +49,7 @@ void UCrowdyAutoRegistry::Initialize(FSubsystemCollectionBase& Collection)
 	ScanAndRegisterEntityClasses();
 	UCrowdyClassRegistry::Get()->Seal();
 
+	RegisterCarriedStructTypes();
 	RegisterLoadedPayloadTypes();
 
 #if WITH_EDITOR
@@ -84,6 +86,44 @@ void UCrowdyAutoRegistry::RegisterLoadedPayloadTypes()
 	// Types keep registering as levels load, so this runs after every wave and
 	// lists the whole set rather than leaving one message per unlucky discovery.
 	CrowdyIDConflicts::ReportAll();
+}
+
+void UCrowdyAutoRegistry::RegisterCarriedStructTypes()
+{
+	const UCrowdySDKDeveloperSettings* Settings = GetDefault<UCrowdySDKDeveloperSettings>();
+	if (!Settings)
+	{
+		return;
+	}
+
+	for (const TSoftObjectPtr<UScriptStruct>& Entry : Settings->CarriedStructTypes)
+	{
+		if (Entry.IsNull())
+		{
+			continue;
+		}
+
+		UScriptStruct* Struct = Entry.LoadSynchronous();
+		if (!Struct)
+		{
+			UE_LOG(LogCrowdyReplication, Warning,
+				TEXT("[Crowdy SDK][AutoRegistry]: carried struct type '%s' could not be loaded, so an instanced struct holding it cannot be sent or read on this client. Check the path in Carried Struct Types."),
+				*Entry.ToString());
+			continue;
+		}
+
+		// Checked here so the developer hears a warning naming the setting, not the event registry's error.
+		FString Refusal;
+		if (!CrowdyWirePlan::CanCarry(Struct, Refusal))
+		{
+			UE_LOG(LogCrowdyReplication, Warning,
+				TEXT("[Crowdy SDK][AutoRegistry]: carried struct type '%s' was skipped because the wire cannot carry it: %s"),
+				*Struct->GetPathName(), *Refusal);
+			continue;
+		}
+
+		UEventPayloadRegistry::Get()->RegisterStructAuto(Struct);
+	}
 }
 
 void UCrowdyAutoRegistry::Deinitialize()

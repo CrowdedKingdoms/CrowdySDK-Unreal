@@ -312,7 +312,7 @@ bool FCrowdyKitEmotesWireGeneratorSkipsEmoteTest::RunTest(const FString& Paramet
 	TestEqual(TEXT("a remap that lands on 101 again settles on 65535"),
 		static_cast<int32>(FCrowdyTypeIDGenerator::EventTypeIDFromHash(100u + 100u * 65535u)), 65535);
 
-	// The plain mapping persistence and actor state key on never moves, 101 included.
+	// The plain mapping actor state keys on never moves, 101 included.
 	TestEqual(TEXT("the plain mapping still gives 101 for a hash of 100"),
 		static_cast<int32>(FCrowdyTypeIDGenerator::TypeIDFromHash(100)), 101);
 

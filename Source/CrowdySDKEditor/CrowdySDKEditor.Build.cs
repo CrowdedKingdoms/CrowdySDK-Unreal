@@ -13,7 +13,6 @@ public class CrowdySDKEditor : ModuleRules
                 "CoreUObject",
                 "Engine",
                 "CrowdySDK",
-                "ContentBrowser",
                 // Public rather than private: CrowdyCustomEventCustomization.h is a public header and names
                 // FCrowdyActionParameterSpec, so a consumer of this module needs CrowdyNodes' include path
                 // and import library, and a private dependency propagates neither. This direction only:

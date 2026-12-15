@@ -7,14 +7,13 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/GameInstance.h"
-#include "Misc/Base64.h"
 #include "Network/CrowdyCpp/CrowdyCppClientSubsystem.h"
 #include "Subsystem/CrowdyGameSession.h"
 #include "Utils/CrowdySDKDeveloperSettings.h"
 
 /**
- * Shared plumbing for the services that issue their own calls against the API client: teams, channels, avatars, the
- * host checks and the persistence pull. They model different things and share no Blueprint-facing type, but the
+ * Shared plumbing for the services that issue their own calls against the API client: teams, channels, avatars and the
+ * host checks. They model different things and share no Blueprint-facing type, but the
  * calls are the same shape, so resolving a client, reading a result and classifying a failure are one job done once.
  *
  * These live in one header rather than in each service's own translation unit on purpose: this module's unity build
@@ -400,96 +399,6 @@ namespace CrowdyServiceApi
 		TSharedPtr<FJsonObject> Variables = MakeShared<FJsonObject>();
 		Variables->SetObjectField(TEXT("input"), Input);
 		return Variables;
-	}
-
-	/**
-	 * What one getVoxelList answer says about a chunk. bRead separates "the chunk was read and holds nothing"
-	 * from "the chunk could not be read at all": the first is a normal empty slot, the second is a failure every
-	 * waiting caller has to be told about.
-	 */
-	struct FVoxelChunkRead
-	{
-		bool bRead = false;
-		/** The voxel's location.x, which the persistence layout uses as the instance slot, to its decoded state. */
-		TMap<int16, TArray<uint8>> StateBySlot;
-	};
-
-	/** The highest instance slot the persistence layout can address. Slot 0 is reserved for a singleton type. */
-	inline constexpr int32 MaxVoxelSlot = 32767;
-
-	/**
-	 * The largest state blob a push can produce, so the largest one a read should ever accept back. The bytes are
-	 * handed to a struct deserializer, which trusts the counts it reads out of them, so a blob no push could have
-	 * written is refused rather than decoded.
-	 */
-	inline constexpr int32 MaxVoxelStateBytes = MAX_uint16;
-
-	/** Decode a getVoxelList answer. State arrives base64-encoded; a voxel that will not decode is skipped. */
-	inline FVoxelChunkRead ReadVoxelChunk(const FCrowdyCppJsonResult& Result)
-	{
-		FVoxelChunkRead Read;
-
-		const TSharedPtr<FJsonObject>* VoxelList = nullptr;
-		if (!Result.bTransportOk || !Result.Data.IsValid()
-			|| !Result.Data->TryGetObjectField(TEXT("getVoxelList"), VoxelList))
-		{
-			return Read;
-		}
-
-		// Only once the list itself has been read: an answer whose voxels field is missing or the wrong shape has
-		// not told us the chunk is empty, and reporting it as an empty chunk invites a caller to overwrite a slot
-		// whose contents it never actually saw.
-		const TArray<TSharedPtr<FJsonValue>>* Voxels = nullptr;
-		if (!(*VoxelList)->TryGetArrayField(TEXT("voxels"), Voxels))
-		{
-			return Read;
-		}
-
-		Read.bRead = true;
-
-		for (const TSharedPtr<FJsonValue>& VoxelValue : *Voxels)
-		{
-			const TSharedPtr<FJsonObject>* Voxel = nullptr;
-			if (!VoxelValue->TryGetObject(Voxel))
-			{
-				continue;
-			}
-
-			const TSharedPtr<FJsonObject>* Location = nullptr;
-			if (!(*Voxel)->TryGetObjectField(TEXT("location"), Location))
-			{
-				continue;
-			}
-
-			// A slot that cannot be read is not slot 0. Slot 0 is the singleton row, so letting an unreadable
-			// value fall through to it would answer every singleton pull with an unrelated voxel's bytes.
-			FString SlotText;
-			if (!(*Location)->TryGetStringField(TEXT("x"), SlotText))
-			{
-				continue;
-			}
-
-			const int32 Slot = FCString::Atoi(*SlotText);
-			if (Slot < 0 || Slot > MaxVoxelSlot)
-			{
-				continue;
-			}
-
-			FString StateBase64;
-			if (!(*Voxel)->TryGetStringField(TEXT("state"), StateBase64))
-			{
-				continue;
-			}
-
-			TArray<uint8> Decoded;
-			if (FBase64::Decode(StateBase64, Decoded) && !Decoded.IsEmpty()
-				&& Decoded.Num() <= MaxVoxelStateBytes)
-			{
-				Read.StateBySlot.Add(static_cast<int16>(Slot), MoveTemp(Decoded));
-			}
-		}
-
-		return Read;
 	}
 
 	/** Set a field to the given permission keys, which the server takes as a list of strings. */

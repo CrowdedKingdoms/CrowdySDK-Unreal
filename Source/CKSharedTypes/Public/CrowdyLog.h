@@ -7,7 +7,7 @@
 // Shared logging conventions for the CrowdySDK modules.
 //
 // Each module declares its own log category (DECLARE/DEFINE_LOG_CATEGORY) so its output is
-// filterable on its own — e.g. `Log LogCrowdyNet Verbose` — instead of disappearing into the
+// filterable on its own (e.g. `Log LogCrowdyNet Verbose`) instead of disappearing into the
 // engine's generic LogTemp.
 //
 // On top of that, chatty per-frame / per-packet / per-message trace lines are gated behind an

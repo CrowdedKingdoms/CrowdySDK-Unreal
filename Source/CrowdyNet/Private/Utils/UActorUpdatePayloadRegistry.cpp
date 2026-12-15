@@ -3,6 +3,7 @@
 #include "CrowdyNetLog.h"
 
 #include "Core/CrowdyCategory/FCrowdyTypeIDGenerator.h"
+#include "Utils/CrowdyPodCopyPlan.h"
 
 std::atomic<UActorUpdatePayloadRegistry*> UActorUpdatePayloadRegistry::Instance(nullptr);
 
@@ -88,6 +89,16 @@ void UActorUpdatePayloadRegistry::RegisterStruct(UScriptStruct* Struct, FCrowdyT
 		UE_LOG(LogCrowdyNet, Error,
 			TEXT("[ActorUpdatePayloadRegistry] '%s' was given TypeID 0, which is reserved and never assignable. Registration refused."),
 			*Struct->GetName());
+		return;
+	}
+
+	// Refused here rather than on the first update, so the developer hears about it once, by field name.
+	FString Refusal;
+	if (!CrowdyWirePlan::CanCarry(Struct, Refusal))
+	{
+		UE_LOG(LogCrowdyNet, Error,
+			TEXT("[ActorUpdatePayloadRegistry] '%s' cannot travel as actor state, so it was not registered: %s"),
+			*Struct->GetPathName(), *Refusal);
 		return;
 	}
 

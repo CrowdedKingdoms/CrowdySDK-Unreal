@@ -28,6 +28,7 @@
 #include "StructUtils/InstancedStruct.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Utils/CrowdyNameBudget.h"
 #include "Utils/UCrowdyClassRegistry.h"
 
 // A spawned entity appears once on every client, with its spawn data, whichever of its spawn event and its first
@@ -1375,6 +1376,30 @@ bool FCrowdyRekeyNamesParticipantIdsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("by the id its holder registered"), Heard[0].PreviousID, Registered);
 	TestTrue(TEXT("and the one it answers to now"), Heard[0].NewID.IsValid() && Heard[0].NewID != Registered
 		&& Entities->FindEntityID(Participant) == Heard[0].NewID);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdySpawnClassPathSpendsNameBudgetTest,
+	"CrowdySDK.ActorManager.SpawnClassPathSpendsNameBudget", CrowdyAppearanceTestFlags)
+bool FCrowdySpawnClassPathSpendsNameBudgetTest::RunTest(const FString& Parameters)
+{
+	TStrongObjectPtr<UCrowdyEntitySubsystem> Entities(NewObject<UCrowdyEntitySubsystem>(GetTransientPackage()));
+
+	// A peer's class path names a package and a class nobody has, so every unique path would be two new names.
+	const FString Package = FString::Printf(TEXT("/Game/ForgedSpawn%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits));
+	FCrowdyEntitySpawnEvent Event;
+	Event.EntityID = FGuid::NewGuid();
+	Event.ClassPath = Package + TEXT(".Forged_C");
+
+	const int64 Spent = CrowdyNameBudget::SpentForTest();
+	CrowdyNameBudget::ResetForTest(CrowdyNameBudget::MaxNewNameChars);
+	AddExpectedErrorPlain(TEXT("no usable class path on remote spawn"), EAutomationExpectedErrorFlags::Contains, 1);
+	Entities->HandleRemoteSpawnForTest(Event);
+	CrowdyNameBudget::ResetForTest(Spent);
+
+	TestTrue(TEXT("with the budget spent, the sender's package makes no name"),
+		FName(*Package, FNAME_Find).IsNone());
+	TestNull(TEXT("and nothing is spawned"), Entities->FindRecord(Event.EntityID));
 	return true;
 }
 

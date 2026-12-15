@@ -44,7 +44,7 @@ const UCrowdyBakedRegistry* UCrowdyBakedRegistry::Get()
 		// Only worth warning in a build that actually depends on the bake.
 		UE_LOG(LogCrowdyReplication, Warning,
 			TEXT("[CrowdyBakedRegistry] No baked registry assigned in Crowdy SDK settings. "
-			     "Event handlers, listeners and persistent structs will not be discovered. "
+			     "Event handlers, listeners and CrowdyState properties will not be discovered. "
 			     "Run 'Rebuild Crowdy Registry' in the editor and assign the asset."));
 #endif
 	}
@@ -63,9 +63,6 @@ void UCrowdyBakedRegistry::InvalidateCache()
 void UCrowdyBakedRegistry::BuildLookups() const
 {
 	if (bLookupsBuilt) return;
-
-	PersistentLookup.Append(PersistentStructs);
-	SingletonLookup.Append(SingletonStructs);
 
 	RpcFunctionLookup.Reserve(RpcFunctions.Num());
 	for (int32 Index = 0; Index < RpcFunctions.Num(); ++Index)
@@ -119,32 +116,6 @@ bool UCrowdyBakedRegistry::IsReplicatedEventFunction(const UFunction* Function)
 #else
 	const FCrowdyBakedRpcFunction* Entry = FindRpcFunction(Function);
 	return Entry && Entry->bIsReplicated;
-#endif
-}
-
-bool UCrowdyBakedRegistry::IsPersistentStruct(const UScriptStruct* Struct)
-{
-	if (!Struct) return false;
-#if WITH_METADATA
-	return Struct->HasMetaData(TEXT("CrowdyPersistent"));
-#else
-	const UCrowdyBakedRegistry* Registry = Get();
-	if (!Registry) return false;
-	Registry->BuildLookups();
-	return Registry->PersistentLookup.Contains(FSoftObjectPath(Struct));
-#endif
-}
-
-bool UCrowdyBakedRegistry::IsSingletonStruct(const UScriptStruct* Struct)
-{
-	if (!Struct) return false;
-#if WITH_METADATA
-	return Struct->HasMetaData(TEXT("CrowdySingleton"));
-#else
-	const UCrowdyBakedRegistry* Registry = Get();
-	if (!Registry) return false;
-	Registry->BuildLookups();
-	return Registry->SingletonLookup.Contains(FSoftObjectPath(Struct));
 #endif
 }
 
@@ -215,18 +186,9 @@ namespace
 			return;
 		}
 
-		UE_LOG(LogCrowdyReplication, Display, TEXT("[CrowdyBakedRegistry] %s: %d persistent structs, %d singleton structs, %d layouts, %d state properties, %d events."),
-			*Registry->GetPathName(), Registry->PersistentStructs.Num(), Registry->SingletonStructs.Num(),
-			Registry->RepLayoutHashes.Num(), Registry->RepProperties.Num(), Registry->RpcFunctions.Num());
+		UE_LOG(LogCrowdyReplication, Display, TEXT("[CrowdyBakedRegistry] %s: %d layouts, %d state properties, %d events."),
+			*Registry->GetPathName(), Registry->RepLayoutHashes.Num(), Registry->RepProperties.Num(), Registry->RpcFunctions.Num());
 
-		for (const FSoftObjectPath& Path : Registry->PersistentStructs)
-		{
-			UE_LOG(LogCrowdyReplication, Display, TEXT("[CrowdyBakedRegistry] Persistent struct %s"), *Path.ToString());
-		}
-		for (const FSoftObjectPath& Path : Registry->SingletonStructs)
-		{
-			UE_LOG(LogCrowdyReplication, Display, TEXT("[CrowdyBakedRegistry] Singleton struct %s"), *Path.ToString());
-		}
 		for (const FCrowdyBakedRepLayoutHash& Entry : Registry->RepLayoutHashes)
 		{
 			UE_LOG(LogCrowdyReplication, Display, TEXT("[CrowdyBakedRegistry] Layout class=%s hash=%lld"), *Entry.ClassPath.ToString(), Entry.LayoutHash);
@@ -248,7 +210,7 @@ namespace
 
 	FAutoConsoleCommand DumpBakedRegistryCommand(
 		TEXT("crowdy.registry.dump"),
-		TEXT("Logs every entry of the baked registry, one line each: persistent and singleton structs, layout hashes, CrowdyState properties and CrowdyEvent functions with their ids."),
+		TEXT("Logs every entry of the baked registry, one line each: layout hashes, CrowdyState properties and CrowdyEvent functions with their ids."),
 		FConsoleCommandDelegate::CreateStatic(&DumpBakedRegistry));
 }
 #endif

@@ -20,7 +20,6 @@
 #include "PluginReferenceDescriptor.h"
 #include "GameDelegates.h"
 #include "Engine/Blueprint.h"
-#include "StructUtils/UserDefinedStruct.h"
 #include "ToolMenus.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "Widgets/Notifications/SNotificationList.h"
@@ -123,6 +122,18 @@ void UCrowdyRegistryBaker::OnModifyCook(
 	// Guarantee the freshly-baked asset is in the build, independent of whether
 	// any soft reference happens to pull it in.
 	PackagesToCook.AddUnique(FName(CrowdyBakedRegistryPaths::PackagePath));
+
+	// A Blueprint struct named only by this setting has no other referencer, so the cook would leave it out.
+	for (const TSoftObjectPtr<UScriptStruct>& Entry : GetDefault<UCrowdySDKDeveloperSettings>()->CarriedStructTypes)
+	{
+		const FName PackageName = Entry.ToSoftObjectPath().GetLongPackageFName();
+		if (PackageName.IsNone() || FPackageName::IsScriptPackage(PackageName.ToString()))
+		{
+			continue;
+		}
+
+		PackagesToCook.AddUnique(PackageName);
+	}
 
 	UE_LOG(LogCrowdyEditor, Log,
 		TEXT("[CrowdyRegistryBaker] Cook hook: baked + injected '%s'."),
@@ -261,16 +272,12 @@ bool UCrowdyRegistryBaker::FinishRebuild(TFunction<void()> OnComplete, bool bNot
 	UCrowdyBakedRegistry::InvalidateCache();
 
 	UE_LOG(LogCrowdyEditor, Log,
-		TEXT("[CrowdyRegistryBaker] Baked %d persistent + %d singleton struct(s), "
-		     "%d RPC function(s), %d rep prop(s) across %d class layout(s)."),
-		Registry->PersistentStructs.Num(), Registry->SingletonStructs.Num(),
-		Registry->RpcFunctions.Num(),
-		Registry->RepProperties.Num(), Registry->RepLayoutHashes.Num());
+		TEXT("[CrowdyRegistryBaker] Baked %d RPC function(s), %d rep prop(s) across %d class layout(s)."),
+		Registry->RpcFunctions.Num(), Registry->RepProperties.Num(), Registry->RepLayoutHashes.Num());
 
 	ShowToast(bSaved
 		? FText::Format(LOCTEXT("RebuildDoneToast",
-			"Crowdy registry rebuilt: {0} persistent + {1} singleton structs, {2} RPC functions, {3} replicated properties."),
-			Registry->PersistentStructs.Num(), Registry->SingletonStructs.Num(),
+			"Crowdy registry rebuilt: {0} RPC functions, {1} replicated properties."),
 			Registry->RpcFunctions.Num(), Registry->RepProperties.Num())
 		: FailureText, bSaved);
 
@@ -339,8 +346,6 @@ void UCrowdyRegistryBaker::PopulateFromLoadedObjects(UCrowdyBakedRegistry* Regis
 {
 	if (!Registry) return;
 
-	Registry->PersistentStructs.Reset();
-	Registry->SingletonStructs.Reset();
 	Registry->RpcFunctions.Reset();
 	Registry->RepProperties.Reset();
 	Registry->RepLayoutHashes.Reset();
@@ -378,28 +383,11 @@ void UCrowdyRegistryBaker::PopulateFromLoadedObjects(UCrowdyBakedRegistry* Regis
 		Registry->RepLayoutHashes.Add({ Path, Layout.LayoutHash });
 	}
 
-	for (TObjectIterator<UScriptStruct> It; It; ++It)
-	{
-		UScriptStruct* Struct = *It;
-		const FSoftObjectPath Path(Struct);
-
-		if (Struct->HasMetaData(CrowdyMetaKeys::CrowdyPersistent))
-			Registry->PersistentStructs.AddUnique(Path);
-		if (Struct->HasMetaData(CrowdyMetaKeys::CrowdySingleton))
-			Registry->SingletonStructs.AddUnique(Path);
-	}
-
 	// TObjectIterator order is not stable across runs or machines, so sort every
 	// array into a canonical order before the asset is saved/cooked. This makes the
 	// baked bytes deterministic , identical metadata always yields an identical
 	// asset , so two machines never produce a spurious binary diff, and the cooked
 	// output is reproducible.
-	auto ByPath = [](const FSoftObjectPath& A, const FSoftObjectPath& B)
-	{
-		return A.ToString() < B.ToString();
-	};
-	Registry->PersistentStructs.Sort(ByPath);
-	Registry->SingletonStructs.Sort(ByPath);
 	Registry->RpcFunctions.Sort([](const FCrowdyBakedRpcFunction& A, const FCrowdyBakedRpcFunction& B)
 	{
 		const FString AClass = A.ClassPath.ToString();
@@ -439,7 +427,6 @@ void UCrowdyRegistryBaker::GatherTaggedAssets(TArray<FAssetData>& OutAssets)
 	Filter.bRecursivePaths   = true;
 	Filter.bRecursiveClasses = true;
 	Filter.ClassPaths.Add(UBlueprint::StaticClass()->GetClassPathName());
-	Filter.ClassPaths.Add(UUserDefinedStruct::StaticClass()->GetClassPathName());
 
 	Filter.PackagePaths.Add(FName(TEXT("/Game")));
 
