@@ -135,6 +135,21 @@ struct FCrowdyAvatarStateTestNestedName
 };
 
 USTRUCT()
+struct FCrowdyAvatarStateTestBag
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TMap<FString, int32> Counts;
+
+	UPROPERTY()
+	TSet<ECrowdyAvatarStateTestRank> Ranks;
+
+	UPROPERTY()
+	TArray<FCrowdyAvatarStateTestInner> Notes;
+};
+
+USTRUCT()
 struct FCrowdyAvatarStateTestPair
 {
 	GENERATED_BODY()
@@ -202,6 +217,9 @@ struct FCrowdyAvatarStateTestFrame
 
 	UPROPERTY()
 	FCrowdyAvatarStateTestNestedName Nested;
+
+	UPROPERTY()
+	FCrowdyAvatarStateTestBag Bag;
 
 	UPROPERTY()
 	FCrowdyAvatarStateTestPair PairHolder;

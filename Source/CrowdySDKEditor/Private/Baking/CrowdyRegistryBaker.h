@@ -30,8 +30,7 @@ class UCrowdyRegistryBaker : public UObject
 public:
 	/**
 	 * Full rebuild of the baked asset from currently-known metadata.
-	 * @param bDeep  Load every Blueprint and User Defined Struct via the asset
-	 *               registry first, so assets never opened this session are
+	 * @param bDeep  Load every Blueprint via the asset registry first, so assets never opened this session are
 	 *               captured. Heavier; used by the manual menu action.
 	 * @param bNotify  Shows an editor toast with the outcome. Only the interactive menu action sets it.
 	 * @return false when the baked asset could not be created or saved.
@@ -58,13 +57,13 @@ public:
 	static void Register();
 
 	/**
-	 * Synchronously force-loads every tagged Blueprint / User Defined Struct in project + SDK content (the
+	 * Synchronously force-loads every tagged Blueprint in project + SDK content (the
 	 * cook/deep bake path). Heavy on a large project: it holds the game thread while it loads.
 	 */
 	static void LoadAllTaggedAssets();
 
 	/**
-	 * Sweeps every loaded class and struct into Registry, replacing whatever it held. This is the whole bake; the
+	 * Sweeps every loaded class into Registry, replacing whatever it held. This is the whole bake; the
 	 * rebuild paths above only decide what is resident before it runs and what happens to the asset afterwards.
 	 * Public so a test can bake into a throwaway registry and read what came out.
 	 */
@@ -77,7 +76,7 @@ private:
 	/** Loads the configured asset, creating + assigning one if none exists. */
 	static UCrowdyBakedRegistry* ResolveOrCreateAsset();
 
-	// Asset-registry query for every tagged Blueprint / User Defined Struct, without loading them.
+	// Asset-registry query for every tagged Blueprint, without loading them.
 	static void GatherTaggedAssets(TArray<FAssetData>& OutAssets);
 
 	// Shared tail of a rebuild: sweep loaded objects into the asset, save, invalidate the cache,

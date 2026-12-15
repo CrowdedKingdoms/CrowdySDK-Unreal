@@ -9,10 +9,9 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
-#include "Serialization/StructuredArchive.h"
-#include "Serialization/StructuredArchiveAdapters.h"
 #include "UObject/Class.h"        // UScriptStruct, STRUCT_NetSerializeNative
 #include "UObject/UnrealType.h"   // FProperty, FStructProperty
+#include "Utils/CrowdyPodCopyPlan.h"
 
 namespace
 {
@@ -88,173 +87,85 @@ namespace
 		return Len;
 	}
 
-	// A property is quantized iff it is an FStructProperty whose UScriptStruct declares a native net
-	// serializer. FStructProperty::NetSerializeItem FATAL-logs the "Deprecated code path" for any struct
-	// that is NOT STRUCT_NetSerializeNative (verified in engine PropertyStruct.cpp), so encode and decode
-	// MUST gate on this identically. FVector and FRotator each declare a native net serializer, so both ride
-	// this branch and quantize; a plain USTRUCT declaring none rides SerializeItem and round-trips exactly.
-	bool IsNetQuantizedProperty(const FProperty* Prop)
+	// A net-serialized struct travels as a length prefix plus its NetSerializeItem bytes, so the bit-packed
+	// sub-encoding never disturbs the main archive's byte position. The wire plan admits only engine structs
+	// here, whose NetSerialize is the engine's own replication path.
+	void EncodeQuantizedValue(const FProperty* Prop, void* ValuePtr, FArchive& Writer)
 	{
-		const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
-		return StructProp != nullptr
-			&& StructProp->Struct != nullptr
-			&& (StructProp->Struct->StructFlags & STRUCT_NetSerializeNative) != 0;
+		TArray<uint8> Sub;
+		{
+			FMemoryWriter SubW(Sub, /*bIsPersistent=*/true);
+			Prop->NetSerializeItem(SubW, /*Map*/nullptr, ValuePtr);
+		}
+		int32 Len = Sub.Num();
+		Writer << Len;
+		if (Len > 0)
+		{
+			Writer.Serialize(Sub.GetData(), Len);
+		}
 	}
 
-	/**
-	 * The numeric property carrying an enum leaf's raw value, or null when the property is not an enum.
-	 *
-	 * An enum reaches the wire as its VALUE here, never as its entry name, and that is a deliberate
-	 * departure from what FProperty::SerializeItem does for these two declarations. Both
-	 * `enum class E : uint8` (an FEnumProperty) and TEnumAsByte (an FByteProperty carrying an enum) are
-	 * serialized BY NAME by the engine, and a memory archive writes an FName as a length-prefixed string:
-	 * measured, one such field costs 51 bytes against 4 for the plain byte beside it. On a plane where a
-	 * field can carry CrowdyHeartbeat, that is paid per entity per keyframe interval, and receive drain is
-	 * what bounds the population.
-	 *
-	 * The name form buys resilience to an enum's values being renumbered, which is worth nothing here: the
-	 * layout hash both peers agree on is computed from the same build's reflection, so the two ends always
-	 * share a value space. It costs something real in exchange, and it fails badly: an entry RENAMED
-	 * between builds leaves the layout hash identical, so the delta is accepted, the name lookup misses,
-	 * and the value silently becomes the enum's maximum. A value cannot miss.
-	 *
-	 * The two declarations need two different treatments, and it is not a stylistic split. An FEnumProperty
-	 * OWNS a separate underlying property, whose SerializeItem is the plain integer one, so handing the
-	 * value to it is enough. A TEnumAsByte is a single FByteProperty that carries the enum on itself: there
-	 * is no second property to defer to, and calling its own SerializeItem would take the very by-name
-	 * branch this exists to avoid. That one is written as a raw byte instead, which is byte-identical to
-	 * what a plain uint8 leaf already produces.
-	 */
-	const FNumericProperty* EnumUnderlyingProperty(const FProperty* Prop)
+	// Reverses EncodeQuantizedValue. The length is untrusted, so both bounds are checked before the read.
+	bool DecodeQuantizedValue(const FProperty* Prop, void* ValuePtr, FMemoryReader& Reader, const TArray<uint8>& Blob)
 	{
-		const FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop);
-		return EnumProp ? EnumProp->GetUnderlyingProperty() : nullptr;
+		int32 Len = 0;
+		Reader << Len;
+		if (Reader.IsError())
+		{
+			return false;
+		}
+
+		const int64 Remaining = static_cast<int64>(Blob.Num()) - Reader.Tell();
+		if (Len < 0 || Len > CrowdyStateMaxQuantizedBytes || static_cast<int64>(Len) > Remaining)
+		{
+			UE_LOG(LogCrowdyReplication, Warning,
+				TEXT("CrowdyStateCodec::Decode: quantized value for '%s' has out-of-range length %d (remaining %lld); dropping."),
+				*Prop->GetName(), Len, Remaining);
+			return false;
+		}
+
+		// Read where the bytes already are, with the sub-reader pinned to the sub-length so a forged length
+		// inside it cannot reach past it either.
+		const int64 SubStart = Reader.Tell();
+		FMemoryReaderView SubR(MakeMemoryView(Blob.GetData() + SubStart, static_cast<uint64>(Len)),
+			/*bIsPersistent=*/true);
+		SubR.ArMaxSerializeSize = Len;
+		Prop->NetSerializeItem(SubR, /*Map*/nullptr, ValuePtr);
+		if (SubR.IsError())
+		{
+			UE_LOG(LogCrowdyReplication, Warning,
+				TEXT("CrowdyStateCodec::Decode: quantized value for '%s' failed to net-deserialize; dropping."),
+				*Prop->GetName());
+			return false;
+		}
+
+		Reader.Seek(SubStart + Len);
+		return true;
 	}
 
-	const FByteProperty* EnumAsByteProperty(const FProperty* Prop)
+	// Every other value goes through the layout's wire plan, built once per layout. Enums travel by value.
+	FCrowdyWirePlanRef FindStatePlan(const FCrowdyRepLayout& Layout)
 	{
-		const FByteProperty* ByteProp = CastField<FByteProperty>(Prop);
-		return (ByteProp && ByteProp->Enum) ? ByteProp : nullptr;
+		return CrowdyWirePlan::FindForProperties(Layout.OwnerClass.Get(), Layout.LayoutHash, ECrowdyWireForm::State,
+			[&Layout](TArray<const FProperty*>& OutProperties)
+			{
+				for (const FCrowdyRepProperty& RepProp : Layout.Properties)
+				{
+					OutProperties.Add(RepProp.Property);
+				}
+			});
 	}
 
-	// Serializes one value into Writer at its current position. A net-quantized struct is framed as a
-	// length prefix plus its NetSerializeItem bytes so the bit-packed sub-encoding never disturbs the
-	// main archive's byte position; an enum rides its raw value (see EnumUnderlyingProperty); everything
-	// else rides SerializeItem, byte-identical to the RPC plane.
-	void EncodeValue(const FProperty* Prop, void* ValuePtr, FArchive& Writer)
+	// Reads one present value into its scratch slot. Any value the plan finds short or malformed drops the delta.
+	bool DecodeSlot(const FCrowdyWirePlan& Plan, const TPair<int32, int32>& Root, const FProperty* Prop, void* SlotPtr,
+		FMemoryReader& Reader, const TArray<uint8>& Blob)
 	{
-		if (const FNumericProperty* Underlying = EnumUnderlyingProperty(Prop))
+		if (Root.Key == INDEX_NONE)
 		{
-			// The underlying property is addressed at the VALUE pointer, not through the container: it is
-			// owned by the enum property rather than by the struct, so its own offset is not the member's.
-			// This is the same branch FEnumProperty::SerializeItem itself falls through to when an archive
-			// is neither loading nor saving, taken deliberately rather than by accident.
-			FStructuredArchiveFromArchive Adapter(Writer);
-			Underlying->SerializeItem(Adapter.GetSlot(), ValuePtr, nullptr);
-			return;
+			return DecodeQuantizedValue(Prop, SlotPtr, Reader, Blob);
 		}
 
-		if (const FByteProperty* EnumAsByte = EnumAsByteProperty(Prop))
-		{
-			uint8 Value = EnumAsByte->GetPropertyValue(ValuePtr);
-			Writer << Value;
-			return;
-		}
-
-		if (IsNetQuantizedProperty(Prop))
-		{
-			TArray<uint8> Sub;
-			{
-				FMemoryWriter SubW(Sub, /*bIsPersistent=*/true);
-				Prop->NetSerializeItem(SubW, /*Map*/nullptr, ValuePtr);
-			}
-			int32 Len = Sub.Num();
-			Writer << Len;
-			if (Len > 0)
-			{
-				Writer.Serialize(Sub.GetData(), Len);
-			}
-			return;
-		}
-
-		FStructuredArchiveFromArchive Adapter(Writer);
-		Prop->SerializeItem(Adapter.GetSlot(), ValuePtr, nullptr);
-	}
-
-	// Reverses EncodeValue for one value. Returns false (dropping the delta) on any malformed framing:
-	// a negative or oversized quantized length, a length past the bytes remaining, or a sub-archive that
-	// erred. The length is untrusted, so both bounds are checked before the scratch read.
-	bool DecodeValue(const FProperty* Prop, void* ValuePtr, FMemoryReader& Reader, const TArray<uint8>& Blob)
-	{
-		// The mirror of EncodeValue's first branch, and it must stay the first branch here too: the two
-		// decide the framing of the bytes, so a value written by one and read by the other is the whole
-		// contract. A short read leaves Reader in error and drops the delta, exactly as every other value
-		// here does. No range check is needed or wanted: every bit pattern the underlying integer can hold
-		// is a value the enum's own space either names or does not, and one it does not name is answered
-		// by the consumer rather than rejected here.
-		if (const FNumericProperty* Underlying = EnumUnderlyingProperty(Prop))
-		{
-			FStructuredArchiveFromArchive Adapter(Reader);
-			Underlying->SerializeItem(Adapter.GetSlot(), ValuePtr, nullptr);
-			return !Reader.IsError();
-		}
-
-		if (const FByteProperty* EnumAsByte = EnumAsByteProperty(Prop))
-		{
-			uint8 Value = 0;
-			Reader << Value;
-			if (Reader.IsError())
-			{
-				return false;
-			}
-
-			EnumAsByte->SetPropertyValue(ValuePtr, Value);
-			return true;
-		}
-
-		if (IsNetQuantizedProperty(Prop))
-		{
-			int32 Len = 0;
-			Reader << Len;
-			if (Reader.IsError())
-			{
-				return false;
-			}
-
-			const int64 Remaining = static_cast<int64>(Blob.Num()) - Reader.Tell();
-			if (Len < 0 || Len > CrowdyStateMaxQuantizedBytes || static_cast<int64>(Len) > Remaining)
-			{
-				UE_LOG(LogCrowdyReplication, Warning,
-					TEXT("CrowdyStateCodec::Decode: quantized value for '%s' has out-of-range length %d (remaining %lld); dropping."),
-					*Prop->GetName(), Len, Remaining);
-				return false;
-			}
-
-			// Read where the bytes already are. The bounds above have proven the sub-blob lies inside Blob, so a
-			// view over those bytes replaces copying them out into a second array first. ArMaxSerializeSize is
-			// pinned to the sub-length so a forged length prefix inside the sub-blob cannot reach past it
-			// either. The view carries its own position, so the outer reader is stepped over the sub-blob
-			// explicitly once the value is read.
-			const int64 SubStart = Reader.Tell();
-			FMemoryReaderView SubR(MakeMemoryView(Blob.GetData() + SubStart, static_cast<uint64>(Len)),
-				/*bIsPersistent=*/true);
-			SubR.ArMaxSerializeSize = Len;
-			Prop->NetSerializeItem(SubR, /*Map*/nullptr, ValuePtr);
-			if (SubR.IsError())
-			{
-				UE_LOG(LogCrowdyReplication, Warning,
-					TEXT("CrowdyStateCodec::Decode: quantized value for '%s' failed to net-deserialize; dropping."),
-					*Prop->GetName());
-				return false;
-			}
-
-			Reader.Seek(SubStart + Len);
-			return true;
-		}
-
-		FStructuredArchiveFromArchive Adapter(Reader);
-		Prop->SerializeItem(Adapter.GetSlot(), ValuePtr, nullptr);
-		return !Reader.IsError();
+		return CrowdyWirePlan::ReadAt(Plan, Root.Key, Root.Value, Blob, Reader, SlotPtr) == ECrowdyWireRead::Ok;
 	}
 }
 
@@ -383,6 +294,14 @@ void FCrowdyStateCodec::Encode(const FCrowdyRepLayout& Layout, const void* Conta
 {
 	OutBlob.Reset();
 
+	const FCrowdyWirePlanRef Plan = FindStatePlan(Layout);
+	if (!Plan.IsValid())
+	{
+		UE_LOG(LogCrowdyReplication, Error, TEXT("CrowdyStateCodec::Encode: the layout cannot be sent: %s"),
+			Plan.Plan ? *Plan->Refusal : TEXT("no plan"));
+		return;
+	}
+
 	const int32 N = Layout.Properties.Num();
 
 	// Collect the present layout indices in ascending order. A keyframe forces every slot present; a hot
@@ -442,8 +361,8 @@ void FCrowdyStateCodec::Encode(const FCrowdyRepLayout& Layout, const void* Conta
 		}
 	}
 
-	// Positional body: each present value in ascending index order. const_cast mirrors the RPC encoder
-	// SerializeItem/NetSerializeItem take a non-const value pointer even when only reading.
+	// Positional body: each present value in ascending index order. NetSerializeItem takes a non-const
+	// value pointer even when only reading.
 	void* MutableContainer = const_cast<void*>(Container);
 	for (int32 Index : Present)
 	{
@@ -453,7 +372,14 @@ void FCrowdyStateCodec::Encode(const FCrowdyRepLayout& Layout, const void* Conta
 			continue;
 		}
 		void* ValuePtr = Prop->ContainerPtrToValuePtr<void>(MutableContainer);
-		EncodeValue(Prop, ValuePtr, Writer);
+		const TPair<int32, int32>& Root = Plan->Roots[Index];
+		if (Root.Key == INDEX_NONE)
+		{
+			EncodeQuantizedValue(Prop, ValuePtr, Writer);
+			continue;
+		}
+
+		CrowdyWirePlan::Write(*Plan, Root.Key, Root.Value, Writer, ValuePtr);
 	}
 }
 
@@ -622,6 +548,14 @@ bool FCrowdyStateCodec::Decode(const FCrowdyRepLayout& Layout, int64 IncomingLay
 	// own.
 	// A block the caller already built for this layout is taken as it is, so a caller that prepared it does not
 	// pay the class handle resolve a second time on every delta.
+	const FCrowdyWirePlanRef Plan = FindStatePlan(Layout);
+	if (!Plan.IsValid())
+	{
+		UE_LOG(LogCrowdyReplication, Warning, TEXT("CrowdyStateCodec::Decode: the layout cannot be read: %s"),
+			Plan.Plan ? *Plan->Refusal : TEXT("no plan"));
+		return false;
+	}
+
 	if (Scratch && !Scratch->DescribesLayout(Layout))
 	{
 		Scratch->EnsureForLayout(Layout, Layout.OwnerClass.Get());
@@ -666,7 +600,7 @@ bool FCrowdyStateCodec::Decode(const FCrowdyRepLayout& Layout, int64 IncomingLay
 			Prop->InitializeValue(SlotPtr);
 		}
 
-		const bool bDecoded = DecodeValue(Prop, SlotPtr, Reader, Blob);
+		const bool bDecoded = DecodeSlot(*Plan, Plan->Roots[Index], Prop, SlotPtr, Reader, Blob);
 		if (bDecoded)
 		{
 			void* LivePtr = Prop->ContainerPtrToValuePtr<void>(Container);
@@ -718,15 +652,9 @@ void FCrowdyStateCodec::EncodeChannelStateDelta(const FCrowdyStateDelta& Delta, 
 	uint8 Version = CrowdyChannelStateDeltaVersion;
 	Writer << Version;
 
-	// FMemoryWriter's operators handle each field, including the byte array. The Blob already carries its own
-	// body version, so the channel header sits in front of the whole delta (mirrors EncodeChannelRpc).
-	FCrowdyStateDelta Mutable = Delta;
-	Writer << Mutable.ClassID;
-	Writer << Mutable.EntityID;
-	Writer << Mutable.SenderID;
-	Writer << Mutable.LayoutHash;
-	Writer << Mutable.Flags;
-	Writer << Mutable.Blob;
+	// The body is the delta's own wire plan, the same bytes the event path sends. The Blob already carries its
+	// own body version, so the channel header sits in front of the whole delta (mirrors EncodeChannelRpc).
+	CrowdyWirePlan::Write(*CrowdyWirePlan::Find(FCrowdyStateDelta::StaticStruct()), Writer, &Delta);
 }
 
 bool FCrowdyStateCodec::DecodeChannelStateDelta(const TArray<uint8>& Payload, FCrowdyStateDelta& Out)
@@ -739,15 +667,7 @@ bool FCrowdyStateCodec::DecodeChannelStateDelta(const TArray<uint8>& Payload, FC
 		return false;
 	}
 
-	// Bounded reader (caps ArMaxSerializeSize so any FString/FName length prefix is
-	// guarded). The delta header carries no strings, so the Blob is the only untrusted-length field, and its
-	// bulk TArray<uint8> load is NOT gated by ArMaxSerializeSize on a non-net archive (verified in engine
-	// Array.h: the 16MB guard is IsNetArchive-only) hence the explicit length bound below is the load-bearing
-	// OOM protection here, matching how DecodeValue bounds a quantized sub-blob.
-	FCrowdyBoundedMemoryReader Reader(Payload, /*bIsPersistent=*/true);
-
-	uint8 Tag = 0;
-	Reader << Tag;
+	const uint8 Tag = Payload[0];
 	if (Tag != CrowdyChannelStateDeltaTag)
 	{
 		UE_LOG(LogCrowdyReplication, Warning,
@@ -755,8 +675,7 @@ bool FCrowdyStateCodec::DecodeChannelStateDelta(const TArray<uint8>& Payload, FC
 		return false;
 	}
 
-	uint8 Version = 0;
-	Reader << Version;
+	const uint8 Version = Payload[1];
 	if (Version != CrowdyChannelStateDeltaVersion)
 	{
 		UE_LOG(LogCrowdyReplication, Warning,
@@ -764,57 +683,20 @@ bool FCrowdyStateCodec::DecodeChannelStateDelta(const TArray<uint8>& Payload, FC
 		return false;
 	}
 
-	Reader << Out.ClassID;
-	Reader << Out.EntityID;
-	Reader << Out.SenderID;
-	Reader << Out.LayoutHash;
-	Reader << Out.Flags;
-	if (Reader.IsError())
+	// The delta's own wire plan bounds the Blob's length by the bytes left before allocating it.
+	FCrowdyWireReader Reader(Payload, 2);
+	if (CrowdyWirePlan::Read(*CrowdyWirePlan::Find(FCrowdyStateDelta::StaticStruct()), Reader, &Out) != ECrowdyWireRead::Ok)
 	{
-		UE_LOG(LogCrowdyReplication, Warning,
-			TEXT("DecodeChannelStateDelta: ran out of bytes decoding the header fields; dropping."));
-		return false;
-	}
-
-	// Bound the Blob length against the bytes remaining BEFORE reading it, so a forged length prefix cannot
-	// drive an unbounded allocation. `Writer << Blob` wrote an int32 count then the raw bytes, so reading the
-	// int32 first and validating it reproduces that framing exactly.
-	int32 BlobLen = 0;
-	Reader << BlobLen;
-	if (Reader.IsError())
-	{
-		UE_LOG(LogCrowdyReplication, Warning,
-			TEXT("DecodeChannelStateDelta: ran out of bytes reading the Blob length; dropping."));
-		return false;
-	}
-	const int64 Remaining = static_cast<int64>(Payload.Num()) - Reader.Tell();
-	if (BlobLen < 0 || static_cast<int64>(BlobLen) > Remaining)
-	{
-		UE_LOG(LogCrowdyReplication, Warning,
-			TEXT("DecodeChannelStateDelta: Blob length %d out of range (remaining %lld); dropping."),
-			BlobLen, Remaining);
-		return false;
-	}
-
-	Out.Blob.SetNumUninitialized(BlobLen);
-	if (BlobLen > 0)
-	{
-		Reader.Serialize(Out.Blob.GetData(), BlobLen);
-	}
-	if (Reader.IsError())
-	{
-		UE_LOG(LogCrowdyReplication, Warning,
-			TEXT("DecodeChannelStateDelta: ran out of bytes reading the Blob body; dropping."));
+		UE_LOG(LogCrowdyReplication, Warning, TEXT("DecodeChannelStateDelta: ran out of bytes decoding the delta; dropping."));
 		return false;
 	}
 
 	// Trailing bytes mean the payload does not match the framing the sender claimed; drop rather than accept
 	// a partially understood delta.
-	if (Reader.Tell() != Payload.Num())
+	if (Reader.Pos != Payload.Num())
 	{
 		UE_LOG(LogCrowdyReplication, Warning,
-			TEXT("DecodeChannelStateDelta: %lld unread byte(s) after the delta; dropping."),
-			static_cast<int64>(Payload.Num()) - Reader.Tell());
+			TEXT("DecodeChannelStateDelta: %d unread byte(s) after the delta; dropping."), Payload.Num() - Reader.Pos);
 		return false;
 	}
 

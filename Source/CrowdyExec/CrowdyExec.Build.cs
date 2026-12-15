@@ -11,14 +11,14 @@ public class CrowdyExec : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
-			"CrowdyNet"
+			"CrowdyNet",
+			"CrowdyReplication"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"GameplayTags",
 			"CrowdyCppBridge",
-			"CrowdyReplication",
 			"CrowdySDK",
 			"CrowdyServices"
 		});

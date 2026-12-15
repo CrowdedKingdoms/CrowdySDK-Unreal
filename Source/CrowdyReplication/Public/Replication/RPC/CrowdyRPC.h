@@ -29,7 +29,8 @@ DECLARE_LOG_CATEGORY_EXTERN(LogCrowdyRPC, Log, All);
 // count in that format drove an unbounded allocation). A mixed-version peer set is
 // unsupported since every client runs one build, so any drift drops cleanly at the
 // version check below rather than risking a mis-decode of the parameters after a set/map.
-inline constexpr uint8 CrowdyRpcParamBlobVersion = 2;
+// v3: parameters are written through the SDK's own field plans rather than the engine's serializer.
+inline constexpr uint8 CrowdyRpcParamBlobVersion = 3;
 
 // A reliable RPC rides a channel message whose payload is a small reliability header
 // followed by the serialized FCrowdyRpcCall. The header is a format version plus a flag
@@ -392,28 +393,24 @@ public:
 	// ordered canonical parameter types).
 	static int64 ComputeFunctionID(const UFunction* Fn);
 
-	// Canonical, platform-stable spelling of a parameter type for the signature hash.
-	static FString CanonicalParamType(const FProperty* Prop);
+	// Canonical, platform-stable spelling of a parameter type for the signature hash. A struct that travels
+	// as its fields spells them too, to a depth of 16.
+	static FString CanonicalParamType(const FProperty* Prop, int32 Depth = 0);
 
-	// True when a parameter type can ride the RPC serializer: a primitive (bool,
-	// integer, float, byte), an enum, a name/string/text, or a struct. Object and
-	// class references, containers, and delegates have no stable wire form and are
-	// rejected. Struct members are not inspected a struct that itself holds an
-	// unsupported member still passes.
+	// True when a parameter type can ride the RPC serializer: a primitive (bool, integer, float, byte), an
+	// enum, a name/string/text, a struct, an object, class or soft reference, or a container of these other
+	// than a set or map of references. Interfaces and delegates have no stable wire form and are rejected.
+	// Struct members are not inspected here; DescribeSignatureProblem does.
 	static bool IsSupportedParamType(const FProperty* Prop);
 
 	// Describes why a function cannot be an RPC-style CrowdyEvent or an empty string
 	// when its signature is valid. A valid signature is one-way (no return value, no
-	// output parameter) and carries only supported parameter types. The text names the
-	// offending parameter so it can drop straight into a compile-log message.
+	// output parameter) and carries only types the wire can carry, struct members included.
+	// The text names the offending field so it can drop straight into a compile-log message.
 	static FString DescribeSignatureProblem(const UFunction* Fn);
 
-	// True when a UStruct transitively holds a TArray/TSet/TMap member, at any struct-nesting depth.
-	// A container reached through a struct is written by the struct's own SerializeItem, which reads an
-	// untrusted element count and allocates before the short read is caught (the bounded reader's cap
-	// only guards the FString/FName path). The RPC signature validator uses this to reject a container
-	// buried inside a struct parameter, and the CrowdyState rep-layout builder shares it for the same
-	// reason. Depth-guarded against absurd nesting (a struct cannot contain itself by value).
+	// True when a UStruct transitively holds a TArray/TSet/TMap member, at any struct-nesting depth. The
+	// CrowdyState rep-layout builder refuses such a struct; an RPC parameter may carry one.
 	static bool StructTransitivelyContainsContainer(const UStruct* Struct, int32 Depth = 0);
 
 	// Conservative lower bound on the encoded channel-payload size for a reliable RPC: the fixed
@@ -468,9 +465,9 @@ public:
 	// for coverage-only sends; a valid Addressee sets the addressed flag and follows the call.
 	static void EncodeChannelRpc(const FCrowdyRpcCall& Call, uint8 Flags, TArray<uint8>& OutPayload, const FGuid& Addressee = FGuid());
 
-	// Reverses EncodeChannelRpc. Returns false on a version mismatch or truncated bytes the
-	// channel payload is untrusted, so a drifted or malformed peer drops cleanly here instead of
-	// misparsing. Used by the channel receive path.
+	// Reverses EncodeChannelRpc. Returns false on a version mismatch, truncated bytes or bytes left
+	// over: the channel payload is untrusted, so a drifted or malformed peer drops cleanly here instead
+	// of misparsing. OutAddressee is the addressee, or an invalid id for a call to everyone.
 	static bool DecodeChannelRpc(const TArray<uint8>& Payload, FCrowdyRpcCall& OutCall, uint8& OutFlags, FGuid* OutAddressee = nullptr);
 
 	// Packs the routing identity (declaring ClassID + FunctionID) and the serialized

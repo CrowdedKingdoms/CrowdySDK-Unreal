@@ -23,7 +23,7 @@ public:
 
 	virtual AActor* GetReplicatedActor() const = 0;
 
-	// String form of the entity NetID — the actor-update wire format still keys on it
+	// String form of the entity NetID: the actor-update wire format still keys on it
 	virtual const FString& GetReplicationUUID() const = 0;
 
 	virtual const FInstancedStruct& GetReplicatedState() const = 0;

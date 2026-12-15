@@ -2,12 +2,16 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Codec/CrowdyStructCodec.h"
+#include "Codec/CrowdyStructCodecInternal.h"
 #include "CrowdyAvatarAppStateRead.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Base64.h"
 #include "Serialization/MemoryWriter.h"
+#include "StructUtils/InstancedStruct.h"
+#include "StructUtils/UserDefinedStruct.h"
 #include "Subsystem/CrowdyAvatars.h"
 #include "UObject/CoreNative.h"
 #include "UObject/Package.h"
@@ -15,14 +19,21 @@
 #include "UObject/Stack.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
+#include "Utils/CrowdyNameBudget.h"
+#if WITH_EDITOR
+#include "EdGraphSchema_K2.h"
+#include "Kismet2/StructureEditorUtils.h"
+#include "UserDefinedStructure/UserDefinedStructEditorData.h"
+#endif
 
-// Avatar state bytes are written by other clients, so only plain values are saved or read, in both directions.
+// Avatar state bytes are written by other clients: each member travels by name and every read is bounded.
 namespace CrowdyAvatarStateTest
 {
 	constexpr EAutomationTestFlags TestFlags =
 		EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter;
 
 	const TCHAR* const RefusedWarning = TEXT("Avatar state refused");
+	const TCHAR* const NotReadWarning = TEXT("Avatar state not read");
 
 	FProperty* Member(const TCHAR* Name)
 	{
@@ -108,7 +119,7 @@ namespace CrowdyAvatarStateTest
 		return bRan;
 	}
 
-	TArray<uint8> DecodeState(const FString& State)
+	TArray<uint8> StateBytes(const FString& State)
 	{
 		TArray<uint8> Bytes;
 		FBase64::Decode(State, Bytes);
@@ -129,11 +140,45 @@ namespace CrowdyAvatarStateTest
 		return INDEX_NONE;
 	}
 
-	/** Exactly Prop's in-memory size, so a raw copy of the bytes would be accepted. */
-	FString RawBytesState(const FProperty* Prop)
+	void Key(FCrowdyExecWriter& Writer, const ANSICHAR* Text)
 	{
+		Writer.String(TConstArrayView<uint8>(reinterpret_cast<const uint8*>(Text), FCStringAnsi::Strlen(Text)));
+	}
+
+	/** The stored format's header, a version byte, then whatever Write adds; a stranger's forged state as much as a real one. */
+	TArray<uint8> StoredBytes(TFunctionRef<void(FCrowdyExecWriter&)> Write, uint8 Version = CrowdyStructCodec::Version)
+	{
+		TArray<uint8> Bytes = { 0xC1, 'C', 'K', Version };
+		FCrowdyExecWriter Writer(Bytes);
+		Write(Writer);
+		return Bytes;
+	}
+
+	FString StoredState(TFunctionRef<void(FCrowdyExecWriter&)> Write, uint8 Version = CrowdyStructCodec::Version)
+	{
+		return FBase64::Encode(StoredBytes(Write, Version));
+	}
+
+	/** Name's member as the earlier binary format saved it: member by member, with no names. */
+	FString EarlierState(FCrowdyAvatarStateTestFrame& Frame, const TCHAR* Name)
+	{
+		const FProperty* Prop = Member(Name);
+		void* Data = Prop->ContainerPtrToValuePtr<void>(&Frame);
 		TArray<uint8> Bytes;
-		Bytes.Init(0x41, Prop->GetSize());
+		FMemoryWriter Writer(Bytes, true);
+		Writer.SetWantBinaryPropertySerialization(true);
+		if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
+		{
+			StructProp->Struct->SerializeBin(Writer, Data);
+		}
+		else if (CastField<FStrProperty>(Prop))
+		{
+			Writer << *static_cast<FString*>(Data);
+		}
+		else
+		{
+			Writer.Serialize(Data, Prop->GetSize());
+		}
 		return FBase64::Encode(Bytes);
 	}
 
@@ -147,194 +192,380 @@ namespace CrowdyAvatarStateTest
 		Test.TestTrue(*FString::Printf(TEXT("%s keeps the boolean"), Path), Actual.bAlive == Expected.bAlive);
 		Test.TestTrue(*FString::Printf(TEXT("%s keeps the enum"), Path), Actual.Rank == Expected.Rank);
 	}
+
+	FCrowdyAvatarStateTestFrame SavedFrame()
+	{
+		FCrowdyAvatarStateTestFrame Saved;
+		Saved.Plain.Home = FVector(1.5, -2.0, 300.25);
+		Saved.Plain.Title = TEXT("Rook's keep");
+		Saved.Plain.Gold = 1234;
+		Saved.Plain.Speed = 2.5f;
+		Saved.Plain.bAlive = true;
+		Saved.Plain.Rank = ECrowdyAvatarStateTestRank::Silver;
+		Saved.Outer.Inner.InnerTally = 77;
+		Saved.Outer.Inner.InnerNote = TEXT("north gate");
+		Saved.Outer.Level = 4;
+		Saved.Clock.When = FDateTime(2026, 12, 14, 9, 30, 15, 250);
+		Saved.Clock.Span = FTimespan(2, 3, 4, 5);
+		Saved.Stamp = FDateTime(2001, 2, 3, 4, 5, 6, 7);
+		Saved.OutError.Code = ECrowdyAvatarErrorCode::ServerError;
+		Saved.OutError.Message = TEXT("saved");
+		Saved.AvatarId = 9000000000LL;
+		return Saved;
+	}
+
+	/** Every member SavedFrame sets, read back through Read into a fresh frame. */
+	void TestReadsSavedFrame(FAutomationTestBase& Test, const TCHAR* Path, TFunctionRef<FString(FCrowdyAvatarStateTestFrame&, const TCHAR*)> Save,
+		TFunctionRef<bool(FCrowdyAvatarStateTestFrame&, const FString&, const TCHAR*)> Read)
+	{
+		FCrowdyAvatarStateTestFrame Saved = SavedFrame();
+		FCrowdyAvatarStateTestFrame Out;
+		for (const TCHAR* Name : {TEXT("Plain"), TEXT("Outer"), TEXT("Clock"), TEXT("Stamp"), TEXT("OutError"), TEXT("AvatarId")})
+		{
+			Test.TestTrue(*FString::Printf(TEXT("%s reads %s"), Path, Name), Read(Out, Save(Saved, Name), Name));
+		}
+		TestPlainEqual(Test, Path, Out.Plain, Saved.Plain);
+		Test.TestEqual(*FString::Printf(TEXT("%s keeps the inner integer"), Path), Out.Outer.Inner.InnerTally, 77);
+		Test.TestEqual(*FString::Printf(TEXT("%s keeps the inner string"), Path), Out.Outer.Inner.InnerNote, Saved.Outer.Inner.InnerNote);
+		Test.TestEqual(*FString::Printf(TEXT("%s keeps the outer integer"), Path), Out.Outer.Level, 4);
+		Test.TestTrue(*FString::Printf(TEXT("%s keeps the date"), Path), Out.Clock.When == Saved.Clock.When);
+		Test.TestTrue(*FString::Printf(TEXT("%s keeps the time span"), Path), Out.Clock.Span == Saved.Clock.Span);
+		Test.TestTrue(*FString::Printf(TEXT("%s keeps the bare date"), Path), Out.Stamp == Saved.Stamp);
+		Test.TestTrue(*FString::Printf(TEXT("%s keeps the error code"), Path), Out.OutError.Code == Saved.OutError.Code);
+		Test.TestEqual(*FString::Printf(TEXT("%s keeps the error message"), Path), Out.OutError.Message, Saved.OutError.Message);
+		Test.TestEqual(*FString::Printf(TEXT("%s keeps the bare integer"), Path), Out.AvatarId, Saved.AvatarId);
+	}
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRefusesContainersTest,
-	"CrowdySDK.CrowdyServices.AvatarStateRefusesContainers", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateRefusesContainersTest::RunTest(const FString& Parameters)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRoundTripsTest,
+	"CrowdySDK.CrowdyServices.AvatarStateRoundTrips", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateRoundTripsTest::RunTest(const FString& Parameters)
 {
 	using namespace CrowdyAvatarStateTest;
-	AddExpectedMessagePlain(RefusedWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 3);
+	TestReadsSavedFrame(*this, TEXT("Deserialize"), Serialize, Deserialize);
+	TestReadsSavedFrame(*this, TEXT("Get Avatar App State As"), Serialize, WriteInto);
 
-	FCrowdyAvatarStateTestFrame Frame;
-	Frame.Points.Points.Add(FVector(1.0, 2.0, 3.0));
-	TestTrue(TEXT("a struct holding an array serializes to nothing"), Serialize(Frame, TEXT("Points")).IsEmpty());
-
-	// A count of 0x7FFFFFFF vectors, which a read would allocate for before the first element arrived.
-	const TArray<uint8> ForgedCount = { 0xFF, 0xFF, 0xFF, 0x7F };
-	const FString Forged = FBase64::Encode(ForgedCount);
-	TestFalse(TEXT("Get Avatar App State As refuses it"), WriteInto(Frame, Forged, TEXT("Points")));
-	TestFalse(TEXT("Deserialize Avatar State to Struct refuses it"), Deserialize(Frame, Forged, TEXT("Points")));
-	TestEqual(TEXT("the output is left as it was"), Frame.Points.Points.Num(), 1);
+	FCrowdyAvatarStateTestFrame Saved = SavedFrame();
+	const TArray<uint8> Bytes = StateBytes(Serialize(Saved, TEXT("Outer")));
+	TestTrue(TEXT("a state starts with the stored format's marker"), CrowdyStructCodec::HasMarker(Bytes));
+	TestTrue(TEXT("and carries its members by name"), FindAnsi(Bytes, "InnerTally") != INDEX_NONE);
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRefusesNamesTest,
-	"CrowdySDK.CrowdyServices.AvatarStateRefusesNames", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateRefusesNamesTest::RunTest(const FString& Parameters)
-{
-	using namespace CrowdyAvatarStateTest;
-	AddExpectedMessagePlain(RefusedWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 3);
-
-	FCrowdyAvatarStateTestFrame Frame;
-	Frame.Named.Label = TEXT("Kept");
-	TestTrue(TEXT("a struct holding a name serializes to nothing"), Serialize(Frame, TEXT("Named")).IsEmpty());
-
-	// Past the name length limit: creating this name would assert.
-	TArray<uint8> Bytes;
-	FMemoryWriter Writer(Bytes);
-	FString LongName = FString::ChrN(2000, TEXT('A'));
-	Writer << LongName;
-	const FString Forged = FBase64::Encode(Bytes);
-
-	TestFalse(TEXT("Get Avatar App State As refuses it"), WriteInto(Frame, Forged, TEXT("Named")));
-	TestFalse(TEXT("Deserialize Avatar State to Struct refuses it"), Deserialize(Frame, Forged, TEXT("Named")));
-	TestEqual(TEXT("the output is left as it was"), Frame.Named.Label, FName(TEXT("Kept")));
-
-	// An enum value travels as its name, so the read looks it up among existing names and never adds one.
-	Frame.Ranked.Rank = ECrowdyAvatarStateTestRank::Gold;
-	TestFalse(TEXT("an enum name past the length limit is refused"), WriteInto(Frame, Forged, TEXT("Ranked")));
-	TestTrue(TEXT("the enum is left as it was"), Frame.Ranked.Rank == ECrowdyAvatarStateTestRank::Gold);
-
-	TArray<uint8> UnknownBytes;
-	FMemoryWriter UnknownWriter(UnknownBytes);
-	FString Unknown = TEXT("CrowdyAvatarStateTestRankNeverDeclared");
-	UnknownWriter << Unknown;
-	TestTrue(TEXT("an enum name nothing declared still reads"), WriteInto(Frame, FBase64::Encode(UnknownBytes), TEXT("Ranked")));
-	TestTrue(TEXT("and is not added to the name table"), FName(*Unknown, FNAME_Find).IsNone());
-	TestEqual(TEXT("the enum reads as its MAX value"), static_cast<int64>(Frame.Ranked.Rank),
-		StaticEnum<ECrowdyAvatarStateTestRank>()->GetMaxEnumValue());
-	return true;
-}
-
-// A game patch can rename or remove an enumerator that older saves still name: only that field loses its value.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateUnknownEnumNameReadsRestTest,
-	"CrowdySDK.CrowdyServices.AvatarStateUnknownEnumNameReadsRest", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateUnknownEnumNameReadsRestTest::RunTest(const FString& Parameters)
+// Containers, names and nested struct arrays were refused by the earlier format; by name they are bounded like the rest.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateCarriesContainersAndNamesTest,
+	"CrowdySDK.CrowdyServices.AvatarStateCarriesContainersAndNames", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateCarriesContainersAndNamesTest::RunTest(const FString& Parameters)
 {
 	using namespace CrowdyAvatarStateTest;
 	FCrowdyAvatarStateTestFrame Saved;
-	Saved.Plain.Home = FVector(4.0, 5.0, 6.0);
-	Saved.Plain.Title = TEXT("Old save");
-	Saved.Plain.Gold = 88;
-	Saved.Plain.Speed = 1.25f;
-	Saved.Plain.bAlive = true;
-	Saved.Plain.Rank = ECrowdyAvatarStateTestRank::Silver;
+	Saved.Points.Points = {FVector(1.0, 2.0, 3.0), FVector(-4.0, 0.5, 6.0)};
+	Saved.Named.Label = TEXT("Kept");
+	Saved.Label = TEXT("Rook");
+	Saved.Bag.Counts = {{TEXT("arrows"), 12}, {TEXT("bolts"), 3}};
+	Saved.Bag.Ranks = {ECrowdyAvatarStateTestRank::Gold, ECrowdyAvatarStateTestRank::Bronze};
+	FCrowdyAvatarStateTestInner& Note = Saved.Bag.Notes.AddDefaulted_GetRef();
+	Note.InnerTally = 5;
+	Note.InnerNote = TEXT("west wall");
 
-	TArray<uint8> Bytes = DecodeState(Serialize(Saved, TEXT("Plain")));
+	FCrowdyAvatarStateTestFrame Read;
+	for (const TCHAR* Name : {TEXT("Points"), TEXT("Named"), TEXT("Label"), TEXT("Bag")})
+	{
+		TestTrue(*FString::Printf(TEXT("%s round-trips"), Name), Deserialize(Read, Serialize(Saved, Name), Name));
+	}
+	TestTrue(TEXT("the array keeps its vectors"), Read.Points.Points == Saved.Points.Points);
+	TestEqual(TEXT("the nested name is kept"), Read.Named.Label, Saved.Named.Label);
+	TestEqual(TEXT("the bare name is kept"), Read.Label, Saved.Label);
+	TestTrue(TEXT("the map is kept"), Read.Bag.Counts.OrderIndependentCompareEqual(Saved.Bag.Counts));
+	TestTrue(TEXT("the set is kept"), Read.Bag.Ranks.Num() == 2 && Read.Bag.Ranks.Includes(Saved.Bag.Ranks));
+	TestTrue(TEXT("the array of structs is kept"), Read.Bag.Notes.Num() == 1 && Read.Bag.Notes[0].InnerTally == 5
+		&& Read.Bag.Notes[0].InnerNote == Saved.Bag.Notes[0].InnerNote);
+	return true;
+}
+
+// A game patch may reorder, rename, add or remove members: each member is matched by name, and only what changed loses its value.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateMatchesMembersByNameTest,
+	"CrowdySDK.CrowdyServices.AvatarStateMatchesMembersByName", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateMatchesMembersByNameTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyAvatarStateTest;
+	const FString State = StoredState([](FCrowdyExecWriter& Writer)
+	{
+		Writer.MapHeader(5);
+		Key(Writer, "Rank");
+		Key(Writer, "Gold");
+		Key(Writer, "Gold");
+		Writer.Int(7);
+		Key(Writer, "RenamedAway");
+		Writer.ArrayHeader(2);
+		Writer.Int(1);
+		Writer.MapHeader(1);
+		Key(Writer, "x");
+		Writer.Int(3);
+		Key(Writer, "Title");
+		Key(Writer, "Moved");
+		Key(Writer, "Speed");
+		Writer.Float(1.5f);
+	});
+
+	FCrowdyAvatarStateTestFrame Frame;
+	Frame.Plain.Home = FVector(1.0, 2.0, 3.0);
+	Frame.Plain.bAlive = true;
+	TestTrue(TEXT("members in another order, with one the struct lacks, read"), Deserialize(Frame, State, TEXT("Plain")));
+	TestTrue(TEXT("the enum reads by its entry name"), Frame.Plain.Rank == ECrowdyAvatarStateTestRank::Gold);
+	TestEqual(TEXT("the integer reads"), Frame.Plain.Gold, 7);
+	TestEqual(TEXT("the string reads"), Frame.Plain.Title, FString(TEXT("Moved")));
+	TestEqual(TEXT("the float reads"), Frame.Plain.Speed, 1.5f);
+	TestEqual(TEXT("a member the state lacks takes its default"), Frame.Plain.Home, FVector::ZeroVector);
+	TestFalse(TEXT("and so does the boolean"), Frame.Plain.bAlive);
+
+	CrowdyStructCodec::ResetUnknownEnumReportsForTest();
+	AddExpectedMessagePlain(TEXT("is not a value of"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	const FString Unknown = StoredState([](FCrowdyExecWriter& Writer)
+	{
+		Writer.MapHeader(2);
+		Key(Writer, "Rank");
+		Key(Writer, "Qx7PlatinumRank");
+		Key(Writer, "Gold");
+		Writer.Int(9);
+	});
+	Frame.Plain.Rank = ECrowdyAvatarStateTestRank::Silver;
+	TestTrue(TEXT("an enum name this build does not declare still reads"), Deserialize(Frame, Unknown, TEXT("Plain")));
+	TestTrue(TEXT("and takes the enum's default"), Frame.Plain.Rank == ECrowdyAvatarStateTestRank::Bronze);
+	TestEqual(TEXT("while the rest reads"), Frame.Plain.Gold, 9);
+	TestTrue(TEXT("without adding the name to the name table"), FName(TEXT("Qx7PlatinumRank"), FNAME_Find).IsNone());
+	return true;
+}
+
+#if WITH_EDITOR
+// A Blueprint struct member is stored by its id, which a rename in the struct editor keeps.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateBlueprintMemberSurvivesRenameTest,
+	"CrowdySDK.CrowdyServices.AvatarStateBlueprintMemberSurvivesRename", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateBlueprintMemberSurvivesRenameTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyAvatarStateTest;
+	TStrongObjectPtr<UUserDefinedStruct> Progress(FStructureEditorUtils::CreateUserDefinedStruct(GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UUserDefinedStruct::StaticClass(), TEXT("S_CrowdyAvatarRename")), RF_Transient));
+	if (!TestNotNull(TEXT("the Blueprint struct is created"), Progress.Get()))
+	{
+		return false;
+	}
+	const FEdGraphPinType IntType(UEdGraphSchema_K2::PC_Int, NAME_None, nullptr, EPinContainerType::None, false, FEdGraphTerminalType());
+	const FGuid GoldId = FStructureEditorUtils::GetVarDesc(Progress.Get())[0].VarGuid;
+	FStructureEditorUtils::ChangeVariableType(Progress.Get(), GoldId, IntType);
+
+	FInstancedStruct Saved;
+	Saved.InitializeAs(Progress.Get());
+	const FIntProperty* Gold = CastField<FIntProperty>(FStructureEditorUtils::GetPropertyByGuid(Progress.Get(), GoldId));
+	if (!TestNotNull(TEXT("the struct holds an integer"), Gold))
+	{
+		return false;
+	}
+	Gold->SetPropertyValue_InContainer(Saved.GetMutableMemory(), 41);
+
+	TArray<uint8> Bytes;
+	FString Error;
+	if (!TestTrue(TEXT("the Blueprint struct encodes"), CrowdyStructCodec::Encode(*Progress, Saved.GetMemory(), Bytes, Error)))
+	{
+		return false;
+	}
+	TestTrue(TEXT("its member is stored by id"), FindAnsi(Bytes, TCHAR_TO_ANSI(*GoldId.ToString(EGuidFormats::Digits))) != INDEX_NONE);
+	// Released before the struct changes layout under it.
+	Saved.Reset();
+
+	FStructureEditorUtils::RenameVariable(Progress.Get(), GoldId, TEXT("Treasure"));
+	FStructureEditorUtils::AddVariable(Progress.Get(), IntType);
+	const FIntProperty* Renamed = CastField<FIntProperty>(FStructureEditorUtils::GetPropertyByGuid(Progress.Get(), GoldId));
+	FInstancedStruct Read;
+	Read.InitializeAs(Progress.Get());
+	TestTrue(FString::Printf(TEXT("the state reads after a rename and an added member (%s)"), *Error),
+		CrowdyStructCodec::Decode(*Progress, Bytes, Read.GetMutableMemory(), Error));
+	TestTrue(TEXT("the renamed member keeps its value"), Renamed && Renamed->GetPropertyValue_InContainer(Read.GetMemory()) == 41);
+	return true;
+}
+#endif
+
+// State saved by earlier versions has no marker and is read once through the guarded binary reader it was written for.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateReadsEarlierFormatTest,
+	"CrowdySDK.CrowdyServices.AvatarStateReadsEarlierFormat", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateReadsEarlierFormatTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyAvatarStateTest;
+	TestReadsSavedFrame(*this, TEXT("Deserialize"), EarlierState, Deserialize);
+	TestReadsSavedFrame(*this, TEXT("Get Avatar App State As"), EarlierState, WriteInto);
+
+	// The earlier format wrote an enum by its full name; one this build does not declare reads as the enum's MAX.
+	FCrowdyAvatarStateTestFrame Saved = SavedFrame();
+	TArray<uint8> Bytes = StateBytes(EarlierState(Saved, TEXT("Plain")));
 	const int32 At = FindAnsi(Bytes, "Silver");
 	if (!TestTrue(TEXT("the state carries the enum's name"), At != INDEX_NONE))
 	{
 		return false;
 	}
-
-	// Same length, so the string's length prefix still holds.
 	FMemory::Memcpy(Bytes.GetData() + At, "Qx7Zv9", 6);
-	TestTrue(TEXT("the forged name is unknown to this process"),
-		FName(TEXT("ECrowdyAvatarStateTestRank::Qx7Zv9"), FNAME_Find).IsNone());
-	const FString Forged = FBase64::Encode(Bytes);
-
-	FCrowdyAvatarStateTestPlain Expected = Saved.Plain;
-	Expected.Rank = static_cast<ECrowdyAvatarStateTestRank>(StaticEnum<ECrowdyAvatarStateTestRank>()->GetMaxEnumValue());
-
 	FCrowdyAvatarStateTestFrame Read;
-	TestTrue(TEXT("Deserialize Avatar State to Struct reads the struct"), Deserialize(Read, Forged, TEXT("Plain")));
-	TestPlainEqual(*this, TEXT("Deserialize"), Read.Plain, Expected);
+	TestTrue(TEXT("an earlier state with an unknown enum name reads"), Deserialize(Read, FBase64::Encode(Bytes), TEXT("Plain")));
+	TestEqual(TEXT("the enum reads as its MAX value"), static_cast<int64>(Read.Plain.Rank),
+		StaticEnum<ECrowdyAvatarStateTestRank>()->GetMaxEnumValue());
+	TestEqual(TEXT("and the rest reads"), Read.Plain.Gold, Saved.Plain.Gold);
 
-	FCrowdyAvatarStateTestFrame Written;
-	TestTrue(TEXT("Get Avatar App State As reads the struct"), WriteInto(Written, Forged, TEXT("Plain")));
-	TestPlainEqual(*this, TEXT("Get Avatar App State As"), Written.Plain, Expected);
+	// Types the earlier format never held are not read from it: a forged count of 0x7FFFFFFF vectors allocates nothing.
+	const FString ForgedCount = FBase64::Encode(TArray<uint8>({0xFF, 0xFF, 0xFF, 0x7F}));
+	Read.Points.Points.Add(FVector::OneVector);
+	TestFalse(TEXT("an array in the earlier format is refused"), Deserialize(Read, ForgedCount, TEXT("Points")));
+	TestFalse(TEXT("by Get Avatar App State As too"), WriteInto(Read, ForgedCount, TEXT("Points")));
+	TestEqual(TEXT("the output is left as it was"), Read.Points.Points.Num(), 1);
+
+	// A well-formed array in that binary layout is still refused, since no earlier version wrote one.
+	FCrowdyAvatarStateTestPoints One;
+	One.Points.Add(FVector(1.0, 2.0, 3.0));
+	TArray<uint8> ArrayBytes;
+	FMemoryWriter Writer(ArrayBytes);
+	Writer.SetWantBinaryPropertySerialization(true);
+	FCrowdyAvatarStateTestPoints::StaticStruct()->SerializeBin(Writer, &One);
+	TestFalse(TEXT("a well-formed array in the earlier format is refused"),
+		Deserialize(Read, FBase64::Encode(ArrayBytes), TEXT("Points")));
+	TestTrue(TEXT("and the output keeps its value"), Read.Points.Points.Num() == 1 && Read.Points.Points[0] == FVector::OneVector);
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRefusesFlagsEnumTest,
-	"CrowdySDK.CrowdyServices.AvatarStateRefusesFlagsEnum", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateRefusesFlagsEnumTest::RunTest(const FString& Parameters)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRefusesForgedStateTest,
+	"CrowdySDK.CrowdyServices.AvatarStateRefusesForgedState", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateRefusesForgedStateTest::RunTest(const FString& Parameters)
 {
 	using namespace CrowdyAvatarStateTest;
-	AddExpectedMessagePlain(TEXT("Perks is ECrowdyAvatarStateTestPerks (a flags enum)"), ELogVerbosity::Warning,
-		EAutomationExpectedMessageFlags::Contains, 3);
+	AddExpectedMessagePlain(NotReadWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 6);
 
-	FCrowdyAvatarStateTestFrame Frame;
-	Frame.Perked.Perks = static_cast<ECrowdyAvatarStateTestPerks>(3);
-	TestTrue(TEXT("a flags enum serializes to nothing"), Serialize(Frame, TEXT("Perked")).IsEmpty());
-
-	TArray<uint8> Bytes;
-	FMemoryWriter Writer(Bytes);
-	FString OneFlag = TEXT("ECrowdyAvatarStateTestPerks::Swift");
-	Writer << OneFlag;
-	const FString Forged = FBase64::Encode(Bytes);
-
-	Frame.Perked.Perks = ECrowdyAvatarStateTestPerks::Strong;
-	TestFalse(TEXT("Get Avatar App State As refuses it"), WriteInto(Frame, Forged, TEXT("Perked")));
-	TestFalse(TEXT("Deserialize Avatar State to Struct refuses it"), Deserialize(Frame, Forged, TEXT("Perked")));
-	TestTrue(TEXT("the output is left as it was"), Frame.Perked.Perks == ECrowdyAvatarStateTestPerks::Strong);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRefusesRawTypesTest,
-	"CrowdySDK.CrowdyServices.AvatarStateRefusesRawTypes", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateRefusesRawTypesTest::RunTest(const FString& Parameters)
-{
-	using namespace CrowdyAvatarStateTest;
-	AddExpectedMessagePlain(RefusedWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 12);
-
-	FCrowdyAvatarStateTestFrame Frame;
-	Frame.Label = TEXT("Kept");
-
-	// Read raw, these bytes would land in the value as a name index, a text pointer and an object pointer.
-	const TCHAR* const RawMembers[] = { TEXT("Label"), TEXT("Text"), TEXT("Object") };
-	for (const TCHAR* Name : RawMembers)
+	FCrowdyAvatarStateTestFrame Frame = SavedFrame();
+	const FCrowdyAvatarStateTestPlain Kept = Frame.Plain;
+	const FString WrongType = StoredState([](FCrowdyExecWriter& Writer)
 	{
-		const FString Forged = RawBytesState(Member(Name));
-		TestTrue(*FString::Printf(TEXT("%s serializes to nothing"), Name), Serialize(Frame, Name).IsEmpty());
-		TestFalse(*FString::Printf(TEXT("Get Avatar App State As refuses %s"), Name), WriteInto(Frame, Forged, Name));
-		TestFalse(*FString::Printf(TEXT("Deserialize Avatar State to Struct refuses %s"), Name), Deserialize(Frame, Forged, Name));
-	}
-	TestEqual(TEXT("the name is left as it was"), Frame.Label, FName(TEXT("Kept")));
-	TestTrue(TEXT("the text is left as it was"), Frame.Text.IsEmpty());
-	TestNull(TEXT("the object is left as it was"), Frame.Object.Get());
+		Writer.MapHeader(1);
+		Key(Writer, "Gold");
+		Key(Writer, "lots");
+	});
+	TestFalse(TEXT("a member of the wrong type is refused"), Deserialize(Frame, WrongType, TEXT("Plain")));
+	TestFalse(TEXT("by Get Avatar App State As too"), WriteInto(Frame, WrongType, TEXT("Plain")));
+	TestPlainEqual(*this, TEXT("a refused state"), Frame.Plain, Kept);
 
-	// A well-formed state for a struct whose name sits one level down.
-	TArray<uint8> Bytes;
-	FMemoryWriter Writer(Bytes);
-	FString InnerName = TEXT("Forged");
-	int32 Level = 3;
-	Writer << InnerName;
-	Writer << Level;
-	const FString Nested = FBase64::Encode(Bytes);
+	const FString Deep = StoredState([](FCrowdyExecWriter& Writer)
+	{
+		Writer.MapHeader(1);
+		Key(Writer, "Unknown");
+		for (int32 Level = 0; Level < 20; ++Level)
+		{
+			Writer.ArrayHeader(1);
+		}
+		Writer.ArrayHeader(0);
+	});
+	TestFalse(TEXT("nesting past the limit is refused, even in a member the struct lacks"), Deserialize(Frame, Deep, TEXT("Plain")));
 
-	TestTrue(TEXT("a nested name serializes to nothing"), Serialize(Frame, TEXT("Nested")).IsEmpty());
-	TestFalse(TEXT("Get Avatar App State As refuses a nested name"), WriteInto(Frame, Nested, TEXT("Nested")));
-	TestFalse(TEXT("Deserialize Avatar State to Struct refuses a nested name"), Deserialize(Frame, Nested, TEXT("Nested")));
-	TestEqual(TEXT("the nested struct is left as it was"), Frame.Nested.Level, 0);
+	TArray<uint8> Trailing = StoredBytes([](FCrowdyExecWriter& Writer) { Writer.MapHeader(0); });
+	Trailing.Add(0);
+	TestFalse(TEXT("bytes after the value are refused"), Deserialize(Frame, FBase64::Encode(Trailing), TEXT("Plain")));
+
+	const FString OtherVersion = StoredState([](FCrowdyExecWriter& Writer) { Writer.MapHeader(0); }, static_cast<uint8>(CrowdyStructCodec::Version + 1));
+	TestFalse(TEXT("another version of the format is refused"), Deserialize(Frame, OtherVersion, TEXT("Plain")));
+
+	// 65535 vectors claimed with no bytes behind them: refused before anything is allocated for them.
+	const FString ForgedCount = StoredState([](FCrowdyExecWriter& Writer)
+	{
+		Writer.MapHeader(1);
+		Key(Writer, "Points");
+		Writer.ArrayHeader(MAX_uint16);
+	});
+	Frame.Points.Points.Add(FVector::OneVector);
+	TestFalse(TEXT("a forged element count is refused"), Deserialize(Frame, ForgedCount, TEXT("Points")));
+	TestEqual(TEXT("the output is left as it was"), Frame.Points.Points.Num(), 1);
+
+	TestFalse(TEXT("a state longer than any stored one is refused before it is decoded"),
+		Deserialize(Frame, FString::ChrN(100000, TEXT('A')), TEXT("Plain")));
+	TestPlainEqual(*this, TEXT("every refused state"), Frame.Plain, Kept);
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRefusesStaticArrayTest,
-	"CrowdySDK.CrowdyServices.AvatarStateRefusesStaticArray", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateRefusesStaticArrayTest::RunTest(const FString& Parameters)
+// The limits a caller passes bound what a decode may allocate and which names it may add.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateDecodeIsBoundedTest,
+	"CrowdySDK.CrowdyServices.AvatarStateDecodeIsBounded", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateDecodeIsBoundedTest::RunTest(const FString& Parameters)
 {
 	using namespace CrowdyAvatarStateTest;
-	AddExpectedMessagePlain(RefusedWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 5);
-
-	FProperty* Pair = Member(TEXT("Pair"));
-	if (!TestTrue(TEXT("the fixed-size array has two elements"), Pair && Pair->ArrayDim == 2))
+	FCrowdyAvatarStateTestPoints Points;
+	Points.Points.Init(FVector::OneVector, 10);
+	TArray<uint8> Bytes;
+	FString Error;
+	if (!TestTrue(TEXT("ten vectors encode"), CrowdyStructCodec::Encode(*FCrowdyAvatarStateTestPoints::StaticStruct(), &Points, Bytes, Error)))
 	{
 		return false;
 	}
 
-	FCrowdyAvatarStateTestFrame Frame;
-	Frame.Pair[1] = 5;
-	const FString Forged = RawBytesState(Pair);
-	TestTrue(TEXT("a fixed-size array serializes to nothing"), Serialize(Frame, TEXT("Pair")).IsEmpty());
-	TestFalse(TEXT("Get Avatar App State As refuses it"), WriteInto(Frame, Forged, TEXT("Pair")));
-	TestFalse(TEXT("Deserialize Avatar State to Struct refuses it"), Deserialize(Frame, Forged, TEXT("Pair")));
-	TestEqual(TEXT("the output is left as it was"), Frame.Pair[1], 5);
+	FCrowdyStructCodecLimits Tight;
+	Tight.MaxDecodedBytes = 100;
+	FCrowdyAvatarStateTestPoints Read;
+	TestFalse(TEXT("they are refused when they would allocate more than the limit"),
+		CrowdyStructCodec::Decode(*FCrowdyAvatarStateTestPoints::StaticStruct(), Bytes, &Read, Error, Tight));
+	TestTrue(FString::Printf(TEXT("saying so (%s)"), *Error), Error.Contains(TEXT("bytes once decoded")));
+	TestEqual(TEXT("and the output is untouched"), Read.Points.Num(), 0);
 
-	TestTrue(TEXT("a struct holding one serializes to nothing"), Serialize(Frame, TEXT("PairHolder")).IsEmpty());
-	TestFalse(TEXT("Get Avatar App State As refuses a struct holding one"), WriteInto(Frame, Forged, TEXT("PairHolder")));
-	TestEqual(TEXT("the struct is left as it was"), Frame.PairHolder.Pair[0], 0);
+	Tight = FCrowdyStructCodecLimits();
+	Tight.MaxElements = 5;
+	TestFalse(TEXT("an array longer than the element limit is refused"),
+		CrowdyStructCodec::Decode(*FCrowdyAvatarStateTestPoints::StaticStruct(), Bytes, &Read, Error, Tight));
+	Tight = FCrowdyStructCodecLimits();
+	Tight.MaxPayloadBytes = Bytes.Num() - 1;
+	TestFalse(TEXT("a state over the payload limit is refused"),
+		CrowdyStructCodec::Decode(*FCrowdyAvatarStateTestPoints::StaticStruct(), Bytes, &Read, Error, Tight));
+	TestFalse(TEXT("and is not written either"),
+		CrowdyStructCodec::Encode(*FCrowdyAvatarStateTestPoints::StaticStruct(), &Points, Bytes, Error, Tight));
+
+	// A fresh name each run, read with the process's name budget spent.
+	const FString Fresh = TEXT("N") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	FCrowdyAvatarStateTestFrame Frame;
+	const FString State = StoredState([&Fresh](FCrowdyExecWriter& Writer)
+	{
+		Writer.MapHeader(1);
+		Key(Writer, "Label");
+		Key(Writer, TCHAR_TO_ANSI(*Fresh));
+	});
+	const int64 SpentBefore = CrowdyNameBudget::SpentForTest();
+	CrowdyNameBudget::ResetForTest(CrowdyNameBudget::MaxNewNameChars);
+	AddExpectedMessagePlain(TEXT("more new names than this client accepts"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	Frame.Named.Label = TEXT("Kept");
+	TestTrue(TEXT("a state with a new name past the budget still reads"), Deserialize(Frame, State, TEXT("Named")));
+	TestTrue(TEXT("the name reads as None"), Frame.Named.Label.IsNone());
+	TestTrue(TEXT("and the name table did not gain it"), FName(*Fresh, FNAME_Find).IsNone());
+	CrowdyNameBudget::ResetForTest(SpentBefore);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateRefusesTypesTest,
+	"CrowdySDK.CrowdyServices.AvatarStateRefusesTypes", CrowdyAvatarStateTest::TestFlags)
+bool FCrowdyAvatarStateRefusesTypesTest::RunTest(const FString& Parameters)
+{
+	using namespace CrowdyAvatarStateTest;
+	const TCHAR* const Refused[] = { TEXT("Perked"), TEXT("Text"), TEXT("Object"), TEXT("Pair"), TEXT("PairHolder") };
+	constexpr int32 Count = UE_ARRAY_COUNT(Refused);
+	// Serialize and the no-state read refuse each type; both reads of a stored state report it.
+	AddExpectedMessagePlain(RefusedWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, Count * 2);
+	AddExpectedMessagePlain(NotReadWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, Count * 2);
+
+	FCrowdyAvatarStateTestFrame Frame;
+	Frame.Perked.Perks = ECrowdyAvatarStateTestPerks::Strong;
+	Frame.Text = FText::FromString(TEXT("Kept"));
+	Frame.Pair[1] = 5;
+	Frame.PairHolder.Pair[0] = 6;
+	const FString Empty = StoredState([](FCrowdyExecWriter& Writer) { Writer.MapHeader(0); });
+	for (const TCHAR* Name : Refused)
+	{
+		TestTrue(*FString::Printf(TEXT("%s serializes to nothing"), Name), Serialize(Frame, Name).IsEmpty());
+		TestFalse(*FString::Printf(TEXT("Deserialize Avatar State to Struct refuses %s"), Name), Deserialize(Frame, Empty, Name));
+		TestFalse(*FString::Printf(TEXT("Get Avatar App State As refuses %s"), Name), WriteInto(Frame, Empty, Name));
+		TestFalse(*FString::Printf(TEXT("and refuses no state for %s"), Name), WriteInto(Frame, FString(), Name));
+	}
+	TestTrue(TEXT("the flags enum is left as it was"), Frame.Perked.Perks == ECrowdyAvatarStateTestPerks::Strong);
+	TestEqual(TEXT("the text is left as it was"), Frame.Text.ToString(), FString(TEXT("Kept")));
+	TestEqual(TEXT("the fixed-size array is left as it was"), Frame.Pair[1], 5);
+	TestEqual(TEXT("the struct holding one is left as it was"), Frame.PairHolder.Pair[0], 6);
 	return true;
 }
 
@@ -347,20 +578,19 @@ bool FCrowdyAvatarStateSetRefusalSendsNothingTest::RunTest(const FString& Parame
 	AddExpectedMessagePlain(RefusedWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
 
 	FCrowdyAvatarStateTestFrame Frame;
-	Frame.Label = TEXT("Forged");
-	if (!RunSetNode(*this, Frame, TEXT("Label")))
+	Frame.Text = FText::FromString(TEXT("Forged"));
+	if (!RunSetNode(*this, Frame, TEXT("Text")))
 	{
 		return false;
 	}
 
 	TestFalse(TEXT("the node fails"), Frame.bSuccess);
-	TestTrue(TEXT("saying what avatar state may hold"),
-		Frame.OutError.Message.Contains(TEXT("numbers, booleans, enums, strings and structs of those")));
+	TestTrue(TEXT("saying what avatar state may not hold"), Frame.OutError.Message.Contains(TEXT("no object references, text")));
 	TestFalse(TEXT("before the API client is looked up"), Frame.OutError.Message.Contains(TEXT("client is unavailable")));
 	return true;
 }
 
-// A supported type with nothing to save still goes out as an empty state, which clears the saved one.
+// A struct with no members still goes out, so setting it replaces the saved state.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateSetSendsEmptyStateTest,
 	"CrowdySDK.CrowdyServices.AvatarStateSetSendsEmptyState", CrowdyAvatarStateTest::TestFlags)
 bool FCrowdyAvatarStateSetSendsEmptyStateTest::RunTest(const FString& Parameters)
@@ -376,112 +606,7 @@ bool FCrowdyAvatarStateSetSendsEmptyStateTest::RunTest(const FString& Parameters
 
 	TestFalse(TEXT("the node fails with no API client"), Frame.bSuccess);
 	TestTrue(TEXT("only for want of the client"), Frame.OutError.Message.Contains(TEXT("client is unavailable")));
-	TestFalse(TEXT("not for its type"), Frame.OutError.Message.Contains(TEXT("numbers, booleans, enums")));
-	return true;
-}
-
-// Every member of a struct inside the state is read by layout, so a nested user struct round-trips like a flat one.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateNestedStructRoundTripsTest,
-	"CrowdySDK.CrowdyServices.AvatarStateNestedStructRoundTrips", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateNestedStructRoundTripsTest::RunTest(const FString& Parameters)
-{
-	using namespace CrowdyAvatarStateTest;
-	FCrowdyAvatarStateTestFrame Saved;
-	Saved.Outer.Inner.InnerTally = 77;
-	Saved.Outer.Inner.InnerNote = TEXT("north gate");
-	Saved.Outer.Level = 4;
-
-	const FString State = Serialize(Saved, TEXT("Outer"));
-	if (!TestFalse(TEXT("a struct holding a struct serializes"), State.IsEmpty()))
-	{
-		return false;
-	}
-	TestEqual(TEXT("its bytes carry no member names"), FindAnsi(DecodeState(State), "InnerTally"),
-		static_cast<int32>(INDEX_NONE));
-
-	FCrowdyAvatarStateTestFrame Read;
-	TestTrue(TEXT("Deserialize Avatar State to Struct reads it"), Deserialize(Read, State, TEXT("Outer")));
-	TestEqual(TEXT("Deserialize keeps the inner integer"), Read.Outer.Inner.InnerTally, 77);
-	TestEqual(TEXT("Deserialize keeps the inner string"), Read.Outer.Inner.InnerNote, Saved.Outer.Inner.InnerNote);
-	TestEqual(TEXT("Deserialize keeps the outer integer"), Read.Outer.Level, 4);
-
-	FCrowdyAvatarStateTestFrame Written;
-	TestTrue(TEXT("Get Avatar App State As reads it"), WriteInto(Written, State, TEXT("Outer")));
-	TestEqual(TEXT("Get Avatar App State As keeps the inner integer"), Written.Outer.Inner.InnerTally, 77);
-	TestEqual(TEXT("Get Avatar App State As keeps the inner string"), Written.Outer.Inner.InnerNote, Saved.Outer.Inner.InnerNote);
-	TestEqual(TEXT("Get Avatar App State As keeps the outer integer"), Written.Outer.Level, 4);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStateDateTimeRoundTripsTest,
-	"CrowdySDK.CrowdyServices.AvatarStateDateTimeRoundTrips", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStateDateTimeRoundTripsTest::RunTest(const FString& Parameters)
-{
-	using namespace CrowdyAvatarStateTest;
-	FCrowdyAvatarStateTestFrame Saved;
-	Saved.Clock.When = FDateTime(2026, 12, 14, 9, 30, 15, 250);
-	Saved.Clock.Span = FTimespan(2, 3, 4, 5);
-	Saved.Stamp = FDateTime(2001, 2, 3, 4, 5, 6, 7);
-
-	const FString ClockState = Serialize(Saved, TEXT("Clock"));
-	const FString StampState = Serialize(Saved, TEXT("Stamp"));
-	TestFalse(TEXT("a struct of a date and a time span serializes"), ClockState.IsEmpty());
-	TestFalse(TEXT("a bare date serializes"), StampState.IsEmpty());
-
-	FCrowdyAvatarStateTestFrame Read;
-	TestTrue(TEXT("Deserialize Avatar State to Struct reads the struct"), Deserialize(Read, ClockState, TEXT("Clock")));
-	TestTrue(TEXT("and the bare date"), Deserialize(Read, StampState, TEXT("Stamp")));
-	TestTrue(TEXT("Deserialize keeps the date"), Read.Clock.When == Saved.Clock.When);
-	TestTrue(TEXT("Deserialize keeps the time span"), Read.Clock.Span == Saved.Clock.Span);
-	TestTrue(TEXT("Deserialize keeps the bare date"), Read.Stamp == Saved.Stamp);
-
-	FCrowdyAvatarStateTestFrame Written;
-	TestTrue(TEXT("Get Avatar App State As reads the struct"), WriteInto(Written, ClockState, TEXT("Clock")));
-	TestTrue(TEXT("and the bare date"), WriteInto(Written, StampState, TEXT("Stamp")));
-	TestTrue(TEXT("Get Avatar App State As keeps the date"), Written.Clock.When == Saved.Clock.When);
-	TestTrue(TEXT("Get Avatar App State As keeps the time span"), Written.Clock.Span == Saved.Clock.Span);
-	TestTrue(TEXT("Get Avatar App State As keeps the bare date"), Written.Stamp == Saved.Stamp);
-	return true;
-}
-
-// Guards the allow-list against refusing what it must keep: every plain kind survives both directions unchanged.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAvatarStatePlainStructRoundTripsTest,
-	"CrowdySDK.CrowdyServices.AvatarStatePlainStructRoundTrips", CrowdyAvatarStateTest::TestFlags)
-bool FCrowdyAvatarStatePlainStructRoundTripsTest::RunTest(const FString& Parameters)
-{
-	using namespace CrowdyAvatarStateTest;
-	FCrowdyAvatarStateTestFrame Saved;
-	Saved.Plain.Home = FVector(1.5, -2.0, 300.25);
-	Saved.Plain.Title = TEXT("Rook's keep");
-	Saved.Plain.Gold = 1234;
-	Saved.Plain.Speed = 2.5f;
-	Saved.Plain.bAlive = true;
-	Saved.Plain.Rank = ECrowdyAvatarStateTestRank::Silver;
-	Saved.OutError.Code = ECrowdyAvatarErrorCode::ServerError;
-	Saved.OutError.Message = TEXT("saved");
-	Saved.AvatarId = 9000000000LL;
-
-	const FString PlainState = Serialize(Saved, TEXT("Plain"));
-	const FString ErrorState = Serialize(Saved, TEXT("OutError"));
-	const FString IdState = Serialize(Saved, TEXT("AvatarId"));
-	TestFalse(TEXT("a plain struct serializes"), PlainState.IsEmpty());
-	TestFalse(TEXT("a struct of an enum and a string serializes"), ErrorState.IsEmpty());
-	TestFalse(TEXT("a bare integer serializes"), IdState.IsEmpty());
-
-	FCrowdyAvatarStateTestFrame Read;
-	TestTrue(TEXT("Deserialize Avatar State to Struct reads the plain struct"), Deserialize(Read, PlainState, TEXT("Plain")));
-	TestTrue(TEXT("and the enum and string"), Deserialize(Read, ErrorState, TEXT("OutError")));
-	TestTrue(TEXT("and the integer"), Deserialize(Read, IdState, TEXT("AvatarId")));
-	TestPlainEqual(*this, TEXT("Deserialize"), Read.Plain, Saved.Plain);
-	TestTrue(TEXT("Deserialize keeps the error code"), Read.OutError.Code == Saved.OutError.Code);
-	TestEqual(TEXT("Deserialize keeps the error message"), Read.OutError.Message, Saved.OutError.Message);
-	TestEqual(TEXT("Deserialize keeps the integer"), Read.AvatarId, Saved.AvatarId);
-
-	FCrowdyAvatarStateTestFrame Written;
-	TestTrue(TEXT("Get Avatar App State As reads the plain struct"), WriteInto(Written, PlainState, TEXT("Plain")));
-	TestTrue(TEXT("and the integer"), WriteInto(Written, IdState, TEXT("AvatarId")));
-	TestPlainEqual(*this, TEXT("Get Avatar App State As"), Written.Plain, Saved.Plain);
-	TestEqual(TEXT("Get Avatar App State As keeps the integer"), Written.AvatarId, Saved.AvatarId);
+	TestFalse(TEXT("not for its type"), Frame.OutError.Message.Contains(TEXT("no object references")));
 	return true;
 }
 

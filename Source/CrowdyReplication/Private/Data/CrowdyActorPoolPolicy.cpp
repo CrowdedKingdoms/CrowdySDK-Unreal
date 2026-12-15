@@ -150,7 +150,7 @@ void UCrowdyActorPoolPolicy::OnActorPooled_Implementation(AActor* Actor)
 	Actor->SetActorTickEnabled(false);
 	Actor->SetActorEnableCollision(false);
 
-	// Pool actors are passive proxies — they must not self-replicate their own
+	// Pool actors are passive proxies: they must not self-replicate their own
 	// pre-pool identity. If left running, each pre-warmed actor's auto-replicator
 	// would broadcast a random UUID to the server, causing a cascade where every
 	// echo creates another pool actor proxy. A pre-warmed actor also mints a

@@ -125,6 +125,23 @@ void UCrowdyRpcTestTarget::NameVecMap_Implementation(const TMap<FName, FVector>&
 
 void UCrowdyRpcTestTarget::StructWithContainer_Implementation(const FCrowdyRpcNestedContainer& In)
 {
+	++CallCount;
+	GotInts = In.Values;
+}
+
+void UCrowdyRpcTestTarget::Instanced_Implementation(int32 InBefore, const FInstancedStruct& In)
+{
+	++CallCount;
+}
+
+void UCrowdyRpcTestTarget::ObjectHolder_Implementation(const FCrowdyRpcObjectHolder& In)
+{
+	++CallCount;
+}
+
+void UCrowdyRpcTestTarget::EditorOnlyHolder_Implementation(const FCrowdyRpcEditorOnlyHolder& In)
+{
+	++CallCount;
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -473,7 +490,7 @@ bool FCrowdyRpcObjectCanonicalDistinctTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Tier 3: an array of class references round-trips with no world or subsystem — each element
+// Tier 3: an array of class references round-trips with no world or subsystem - each element
 // resolves by path. A null element survives as null at its index (length preserved), and an empty
 // array round-trips empty. This covers the object-array codec mechanics (count + per-element); the
 // entity-array case needs a live subsystem and is signed off in the manual PIE matrix.
@@ -520,7 +537,7 @@ bool FCrowdyRpcClassArrayRoundTripTest::RunTest(const FString& Parameters)
 }
 
 // Tier 3: the canonical type folds the container kind together with the element's referenced class,
-// so arrays of different object element types — and an array versus a scalar of the same class —
+// so arrays of different object element types - and an array versus a scalar of the same class -
 // never collapse to the same FunctionID.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcObjectArrayCanonicalTest,
 	"CrowdySDK.RPC.ObjectArrayCanonical", CrowdyRpcTestFlags)
@@ -561,7 +578,7 @@ bool FCrowdyRpcObjectArrayCanonicalTest::RunTest(const FString& Parameters)
 }
 
 // Tier 3: a forged element count is untrusted input and must drop the whole call rather than drive a
-// huge allocation. Mirrors VersionMismatchDropped, but at the array level — the count alone trips the
+// huge allocation. Mirrors VersionMismatchDropped, but at the array level - the count alone trips the
 // bound, before any element bytes are read.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcObjectArrayBogusCountDroppedTest,
 	"CrowdySDK.RPC.ObjectArrayBogusCountDropped", CrowdyRpcTestFlags)
@@ -599,6 +616,52 @@ bool FCrowdyRpcObjectArrayBogusCountDroppedTest::RunTest(const FString& Paramete
 	// The drop emits a warning (expected here); warnings do not fail automation tests.
 	const bool bAccepted = FCrowdyRPC::DeserializeParams(Fn, Blob, Frame);
 	TestFalse(TEXT("forged element count dropped"), bAccepted);
+
+	for (TFieldIterator<FProperty> It(Fn); It; ++It)
+	{
+		if (It->HasAnyPropertyFlags(CPF_Parm))
+		{
+			It->DestroyValue_InContainer(Frame);
+		}
+	}
+	return true;
+}
+
+// A count under the cap but past the bytes left is refused by its count, before any element is made for it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcObjectArrayCountPastBytesDroppedTest,
+	"CrowdySDK.RPC.ObjectArrayCountPastBytesDropped", CrowdyRpcTestFlags)
+bool FCrowdyRpcObjectArrayCountPastBytesDroppedTest::RunTest(const FString& Parameters)
+{
+	UFunction* Fn = UCrowdyRpcTestTarget::StaticClass()->FindFunctionByName(TEXT("ClassArray_Implementation"));
+	TestNotNull(TEXT("ClassArray resolved"), Fn);
+	if (!Fn)
+	{
+		return false;
+	}
+
+	TArray<uint8> Blob;
+	{
+		FMemoryWriter Writer(Blob, /*bIsPersistent=*/true);
+		uint8 Version = CrowdyRpcParamBlobVersion;
+		Writer << Version;
+		int32 Count = 1000;
+		Writer << Count;
+	}
+
+	AddExpectedMessagePlain(TEXT("element count 1000 is out of range"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 1);
+	const int32 FrameSize = FMath::Max<int32>(Fn->ParmsSize, 1);
+	uint8* Frame = static_cast<uint8*>(FMemory_Alloca(FrameSize));
+	FMemory::Memzero(Frame, FrameSize);
+	for (TFieldIterator<FProperty> It(Fn); It; ++It)
+	{
+		if (It->HasAnyPropertyFlags(CPF_Parm))
+		{
+			It->InitializeValue_InContainer(Frame);
+		}
+	}
+
+	TestFalse(TEXT("a count past the bytes left is dropped"), FCrowdyRPC::DeserializeParams(Fn, Blob, Frame));
 
 	for (TFieldIterator<FProperty> It(Fn); It; ++It)
 	{
@@ -693,8 +756,8 @@ bool FCrowdyRpcMapStructValueRoundTripTest::RunTest(const FString& Parameters)
 }
 
 // A forged element count for a non-object array (TArray<int32>) must drop the whole call rather than
-// drive a huge allocation. The bounded decode reads the count and clamps it before EmptyAndAddValues,
-// so the count alone trips the guard with no element bytes present. Mirrors ObjectArrayBogusCountDropped.
+// drive a huge allocation. The decode bounds the count before allocating, so the count alone trips the
+// guard with no element bytes present. Mirrors ObjectArrayBogusCountDropped.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcArrayBogusCountDroppedTest,
 	"CrowdySDK.RPC.ArrayBogusCountDropped", CrowdyRpcTestFlags)
 bool FCrowdyRpcArrayBogusCountDroppedTest::RunTest(const FString& Parameters)
@@ -739,8 +802,8 @@ bool FCrowdyRpcArrayBogusCountDroppedTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// A forged element count for a TSet must drop the call. The snapshot decode reads its own leading count
-// and clamps it before EmptyElements, so the count alone trips the guard.
+// A forged element count for a TSet must drop the call. The snapshot decode bounds its leading count before
+// allocating, so the count alone trips the guard.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcSetBogusCountDroppedTest,
 	"CrowdySDK.RPC.SetBogusCountDropped", CrowdyRpcTestFlags)
 bool FCrowdyRpcSetBogusCountDroppedTest::RunTest(const FString& Parameters)
@@ -784,8 +847,8 @@ bool FCrowdyRpcSetBogusCountDroppedTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// A forged pair count for a TMap must drop the call. The snapshot decode reads its own leading count
-// and clamps it before EmptyValues, so the count alone trips the guard.
+// A forged pair count for a TMap must drop the call. The snapshot decode bounds its leading count before
+// allocating, so the count alone trips the guard.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcMapBogusCountDroppedTest,
 	"CrowdySDK.RPC.MapBogusCountDropped", CrowdyRpcTestFlags)
 bool FCrowdyRpcMapBogusCountDroppedTest::RunTest(const FString& Parameters)
@@ -829,31 +892,80 @@ bool FCrowdyRpcMapBogusCountDroppedTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// A struct parameter that buries a container is rejected at registration (its nested element count
-// cannot be bounded on decode), while a plain struct and a direct container of leaves stay valid — the
-// rejection is narrow and does not touch the shipped direct-container support.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcStructBuriedContainerRejectedTest,
-	"CrowdySDK.RPC.StructBuriedContainerRejected", CrowdyRpcTestFlags)
-bool FCrowdyRpcStructBuriedContainerRejectedTest::RunTest(const FString& Parameters)
+// A struct parameter that holds a container is carried, its element count bounded like a direct container's, and
+// a forged count inside the struct drops the call.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcStructBuriedContainerCarriedTest,
+	"CrowdySDK.RPC.StructBuriedContainerCarried", CrowdyRpcTestFlags)
+bool FCrowdyRpcStructBuriedContainerCarriedTest::RunTest(const FString& Parameters)
 {
 	UClass* Class = UCrowdyRpcTestTarget::StaticClass();
 
-	if (UFunction* Buried = Class->FindFunctionByName(TEXT("StructWithContainer_Implementation")))
+	UFunction* Buried = Class->FindFunctionByName(TEXT("StructWithContainer_Implementation"));
+	if (!TestNotNull(TEXT("StructWithContainer resolved"), Buried))
 	{
-		const FString Problem = FCrowdyRPC::DescribeSignatureProblem(Buried);
-		TestFalse(TEXT("struct-buried container rejected"), Problem.IsEmpty());
-		TestTrue(TEXT("message says buries a container"), Problem.Contains(TEXT("buries a container")));
-		TestTrue(TEXT("message names the parameter"), Problem.Contains(TEXT("'In'")));
+		return false;
 	}
 
-	// A struct without a container (FVector/FRotator/FTransform) stays valid — no over-rejection.
+	TestEqual(TEXT("a struct holding a container is a valid signature"),
+		FCrowdyRPC::DescribeSignatureProblem(Buried), FString());
+
+	UFunction* Holder = Class->FindFunctionByName(TEXT("ObjectHolder_Implementation"));
+	TestTrue(TEXT("a struct holding an object reference is refused by name"), Holder
+		&& FCrowdyRPC::DescribeSignatureProblem(Holder).Contains(TEXT("parameter 'In' cannot travel")));
+
+	// A packaged build has no editor-only members, so the id an editor computes leaves them out.
+	UFunction* EditorOnly = Class->FindFunctionByName(TEXT("EditorOnlyHolder_Implementation"));
+	const FProperty* EditorOnlyParam = EditorOnly ? EditorOnly->FindPropertyByName(TEXT("In")) : nullptr;
+	if (TestNotNull(TEXT("the editor-only holder parameter"), EditorOnlyParam))
+	{
+		const FString Spelling = FCrowdyRPC::CanonicalParamType(EditorOnlyParam);
+		TestTrue(FString::Printf(TEXT("a struct's spelling keeps its members (%s)"), *Spelling), Spelling.Contains(TEXT("Count")));
+		TestFalse(TEXT("and leaves out an editor-only one"), Spelling.Contains(TEXT("EditorNote")));
+	}
+
+	UCrowdyRpcTestTarget* Target = NewObject<UCrowdyRpcTestTarget>();
+	const FCrowdyFnInfo Info = FCrowdyRPC::BuildFnInfo(Buried);
+	FCrowdyRpcNestedContainer Sent;
+	Sent.Values = { 4, -5, 6 };
+	const FCrowdyRpcCall Call = FCrowdyRPC::MarshalCall(Buried, Info,
+		&UCrowdyRpcTestTarget::StructWithContainer_Implementation, Sent);
+	FCrowdyRPC::ApplyCall(Target, Buried, Info, Call);
+	TestEqual(TEXT("invoked exactly once"), Target->CallCount, 1);
+	TestTrue(TEXT("the container inside the struct round-trips"), Target->GotInts == Sent.Values);
+
+	// The struct travels as a byte length and its fields; a forged element count inside it is refused.
+	TArray<uint8> Blob;
+	{
+		FMemoryWriter Writer(Blob, /*bIsPersistent=*/true);
+		uint8 Version = CrowdyRpcParamBlobVersion;
+		uint32 Length = 4;
+		int32 BogusCount = MAX_int32;
+		Writer << Version << Length << BogusCount;
+	}
+
+	const int32 FrameSize = FMath::Max<int32>(Buried->ParmsSize, 1);
+	uint8* Frame = static_cast<uint8*>(FMemory_Alloca(FrameSize));
+	FMemory::Memzero(Frame, FrameSize);
+	for (TFieldIterator<FProperty> It(Buried); It; ++It)
+	{
+		It->InitializeValue_InContainer(Frame);
+	}
+
+	TestFalse(TEXT("a forged count inside the struct drops the call"), FCrowdyRPC::DeserializeParams(Buried, Blob, Frame));
+
+	for (TFieldIterator<FProperty> It(Buried); It; ++It)
+	{
+		It->DestroyValue_InContainer(Frame);
+	}
+
+	// A struct without a container (FVector/FRotator/FTransform) stays valid.
 	if (UFunction* Structs = Class->FindFunctionByName(TEXT("Structs_Implementation")))
 	{
 		TestEqual(TEXT("plain structs stay valid"),
 			FCrowdyRPC::DescribeSignatureProblem(Structs), FString());
 	}
 
-	// Direct containers of leaf types stay valid — only the struct-buried form is rejected.
+	// Direct containers of leaf types stay valid.
 	if (UFunction* Containers = Class->FindFunctionByName(TEXT("Containers_Implementation")))
 	{
 		TestEqual(TEXT("direct containers stay valid"),
@@ -933,6 +1045,8 @@ bool FCrowdyRpcVersionMismatchDroppedTest::RunTest(const FString& Parameters)
 	TArray<uint8> Blob;
 	FCrowdyRPC::SerializeParams(NoArgs, &SourceFrame, Blob);
 	TestEqual(TEXT("blob is version byte only"), Blob.Num(), 1);
+	// Version 2 was written by the engine's serializer; a peer on it must refuse this build's parameters.
+	TestTrue(TEXT("the version is past the engine-serializer format"), Blob.Num() == 1 && Blob[0] == 3);
 
 	uint8 DestFrame = 0;
 	TestTrue(TEXT("matching version accepted"), FCrowdyRPC::DeserializeParams(NoArgs, Blob, &DestFrame));
@@ -941,6 +1055,147 @@ bool FCrowdyRpcVersionMismatchDroppedTest::RunTest(const FString& Parameters)
 	// The drop emits a warning (expected here); warnings do not fail automation tests.
 	Blob[0] = 0xFF;
 	TestFalse(TEXT("mismatched version dropped"), FCrowdyRPC::DeserializeParams(NoArgs, Blob, &DestFrame));
+	return true;
+}
+
+// A channel call with bytes after it was not written by any sender, so it is dropped rather than half understood,
+// whether or not the reader asks for the addressee.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcChannelTrailingBytesDroppedTest,
+	"CrowdySDK.RPC.ChannelCallWithTrailingBytesDropped", CrowdyRpcTestFlags)
+bool FCrowdyRpcChannelTrailingBytesDroppedTest::RunTest(const FString& Parameters)
+{
+	FCrowdyRpcCall Call;
+	Call.ClassID = 7;
+	Call.FunctionID = 9;
+	Call.ParamBlob = { CrowdyRpcParamBlobVersion, 1, 2, 3 };
+
+	TArray<uint8> Payload;
+	FCrowdyRPC::EncodeChannelRpc(Call, 0, Payload);
+	FCrowdyRpcCall Decoded;
+	uint8 Flags = 0;
+	TestTrue(TEXT("a whole call decodes"), FCrowdyRPC::DecodeChannelRpc(Payload, Decoded, Flags));
+	TestTrue(TEXT("with its parameters"), Decoded.ParamBlob == Call.ParamBlob);
+
+	Payload.Add(0);
+	TestFalse(TEXT("a byte after the call is dropped"), FCrowdyRPC::DecodeChannelRpc(Payload, Decoded, Flags));
+
+	FCrowdyRPC::EncodeChannelRpc(Call, 0, Payload, FGuid(1, 2, 3, 4));
+	TestTrue(TEXT("an addressed call decodes for a reader that does not ask"),
+		FCrowdyRPC::DecodeChannelRpc(Payload, Decoded, Flags));
+	Payload.Add(0);
+	TestFalse(TEXT("and a byte after its addressee is dropped"), FCrowdyRPC::DecodeChannelRpc(Payload, Decoded, Flags));
+	return true;
+}
+
+// A struct that travels as its fields spells them in its canonical type, so changing a member changes the id of
+// every function that carries it, and a text is marked as travelling as its string.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcCanonicalTypeSpellsFieldsTest,
+	"CrowdySDK.RPC.CanonicalTypeSpellsStructFields", CrowdyRpcTestFlags)
+bool FCrowdyRpcCanonicalTypeSpellsFieldsTest::RunTest(const FString& Parameters)
+{
+	const auto FirstParamType = [](const UClass* Class, const TCHAR* FunctionName) -> FString
+	{
+		const UFunction* Fn = Class->FindFunctionByName(FunctionName);
+		if (!Fn)
+		{
+			return FString();
+		}
+		TFieldIterator<FProperty> It(Fn);
+		return It ? FCrowdyRPC::CanonicalParamType(*It) : FString();
+	};
+	const auto ParamType = [&FirstParamType](const TCHAR* FunctionName)
+	{
+		return FirstParamType(UCrowdyRpcTextTestTarget::StaticClass(), FunctionName);
+	};
+
+	const FString Branch = ParamType(TEXT("WithNestedStruct"));
+	TestTrue(FString::Printf(TEXT("a plain struct spells its member (%s)"), *Branch), Branch.Contains(TEXT("Leaf:")));
+	TestTrue(TEXT("and its member's member"), Branch.Contains(TEXT("Line:StrProperty")));
+
+	TestEqual(TEXT("a text is marked as its string"), ParamType(TEXT("WithText")), FString(TEXT("TextProperty(Str)")));
+	TestEqual(TEXT("a string is unchanged"), ParamType(TEXT("WithString")), FString(TEXT("StrProperty")));
+
+	TestEqual(TEXT("an engine struct is spelled by its path alone"),
+		FirstParamType(UCrowdyRpcTestTarget::StaticClass(), TEXT("Structs_Implementation")),
+		TBaseStructure<FVector>::Get()->GetPathName());
+	return true;
+}
+
+// A call cut where a parameter ends reads to the end of the bytes, so only the next parameter's own read can drop it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcTruncatedCallDroppedTest,
+	"CrowdySDK.RPC.TruncatedCallDropped", CrowdyRpcTestFlags)
+bool FCrowdyRpcTruncatedCallDroppedTest::RunTest(const FString& Parameters)
+{
+	UCrowdyRpcTestTarget* Target = NewObject<UCrowdyRpcTestTarget>();
+	UFunction* Fn = UCrowdyRpcTestTarget::StaticClass()->FindFunctionByName(TEXT("Primitives_Implementation"));
+	TestNotNull(TEXT("Primitives resolved"), Fn);
+	if (!Fn)
+	{
+		return false;
+	}
+	const FCrowdyFnInfo Info = FCrowdyRPC::BuildFnInfo(Fn);
+
+	const FCrowdyRpcCall Whole = FCrowdyRPC::MarshalCall(Fn, Info, &UCrowdyRpcTestTarget::Primitives_Implementation,
+		true, 42, static_cast<int64>(9000000001), 1.25f, 3.5, FString(TEXT("hello")), FName(TEXT("MyTag")));
+	FCrowdyRPC::ApplyCall(Target, Fn, Info, Whole);
+	TestEqual(TEXT("the whole call is applied"), Target->CallCount, 1);
+
+	int32 Applied = 0;
+	for (int32 Cut = 1; Cut < Whole.ParamBlob.Num(); ++Cut)
+	{
+		FCrowdyRpcCall Part = Whole;
+		Part.ParamBlob.SetNum(Cut);
+		FCrowdyRPC::ApplyCall(Target, Fn, Info, Part);
+		Applied += Target->CallCount - 1;
+		Target->CallCount = 1;
+	}
+	TestEqual(TEXT("a call cut at any byte is dropped"), Applied, 0);
+	return true;
+}
+
+// A parameter that cannot be written after another one was leaves no bytes, so no half-written call is sent.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcUnwritableParamSendsNothingTest,
+	"CrowdySDK.RPC.UnwritableParamSendsNothing", CrowdyRpcTestFlags)
+bool FCrowdyRpcUnwritableParamSendsNothingTest::RunTest(const FString& Parameters)
+{
+	UFunction* Fn = UCrowdyRpcTestTarget::StaticClass()->FindFunctionByName(TEXT("Instanced_Implementation"));
+	if (!TestNotNull(TEXT("Instanced resolved"), Fn))
+	{
+		return false;
+	}
+
+	const int32 FrameSize = FMath::Max<int32>(Fn->ParmsSize, 1);
+	uint8* Frame = static_cast<uint8*>(FMemory_Alloca(FrameSize));
+	FMemory::Memzero(Frame, FrameSize);
+	for (TFieldIterator<FProperty> It(Fn); It; ++It)
+	{
+		if (It->HasAnyPropertyFlags(CPF_Parm))
+		{
+			It->InitializeValue_InContainer(Frame);
+		}
+	}
+	FIntProperty* Before = CastField<FIntProperty>(Fn->FindPropertyByName(TEXT("InBefore")));
+	FStructProperty* Instance = CastField<FStructProperty>(Fn->FindPropertyByName(TEXT("In")));
+	if (!TestNotNull(TEXT("the int parameter"), Before) || !TestNotNull(TEXT("the instanced parameter"), Instance))
+	{
+		return false;
+	}
+	Before->SetPropertyValue_InContainer(Frame, 7);
+	*Instance->ContainerPtrToValuePtr<FInstancedStruct>(Frame) = FInstancedStruct::Make(FCrowdyRpcNestedContainer());
+
+	AddExpectedErrorPlain(TEXT("is not a registered event type"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedErrorPlain(TEXT("could not be written"), EAutomationExpectedErrorFlags::Contains, 1);
+	TArray<uint8> Blob;
+	FCrowdyRPC::SerializeParams(Fn, Frame, Blob);
+	TestEqual(TEXT("the call carries no bytes"), Blob.Num(), 0);
+
+	for (TFieldIterator<FProperty> It(Fn); It; ++It)
+	{
+		if (It->HasAnyPropertyFlags(CPF_Parm))
+		{
+			It->DestroyValue_InContainer(Frame);
+		}
+	}
 	return true;
 }
 

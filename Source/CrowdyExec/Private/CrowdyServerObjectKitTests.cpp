@@ -18,6 +18,7 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Utils/CrowdyNameBudget.h"
 #include "Utils/CrowdySDKDeveloperSettings.h"
 
 namespace CrowdyServerObjectKitTests
@@ -408,6 +409,45 @@ bool FCrowdyGameKitStarterCallsSendOnceAndReadRefusalCodes::RunTest(const FStrin
 	FSentFrame Taunt;
 	TOptional<FCrowdyServerCallResult> Plain = CallAnswered(Rig, *Object, TauntFunction, FInstancedStruct(), ECrowdyNativeExecStatus::Ok, {}, TEXT("taunt"), &Taunt);
 	TestTrue(TEXT("a function not sent once carries no action id"), Plain.IsSet() && Taunt.Payload == TArray<uint8>({0x80}));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyGameKitStarterRefusalCodesAreBudgeted,
+	"CrowdySDK.CrowdyExec.GameKitStarter.RefusalCodesAreBudgeted", CrowdyServerObjectTests::TestFlags)
+
+bool FCrowdyGameKitStarterRefusalCodesAreBudgeted::RunTest(const FString& Parameters)
+{
+	FRig Rig(*this);
+	if (!Rig.IsValid() || !MakeKitType(Rig))
+	{
+		return false;
+	}
+	TStrongObjectPtr<UCrowdyServerObjectTestOwner> Owner = MakeOwner();
+	UCrowdyServerObject* Object = AcquireKitReady(Rig, Owner.Get(), Boss(3000, false, ECrowdyExecTestPhase::Calm), 5);
+	if (!Object)
+	{
+		return false;
+	}
+	// Letters only, new each run, so the code is a name the table has never held.
+	FString Fresh = TEXT("c");
+	for (const TCHAR Char : FGuid::NewGuid().ToString(EGuidFormats::Digits).ToLower())
+	{
+		Fresh.AppendChar(FChar::IsDigit(Char) ? TCHAR('g' + (Char - '0')) : Char);
+	}
+	const int64 SpentBefore = CrowdyNameBudget::SpentForTest();
+	CrowdyNameBudget::ResetForTest(CrowdyNameBudget::MaxNewNameChars);
+	ON_SCOPE_EXIT { CrowdyNameBudget::ResetForTest(SpentBefore); };
+	AddExpectedErrorPlain(TEXT("more new names than this client accepts"), EAutomationExpectedErrorFlags::Contains, 1);
+
+	TOptional<FCrowdyServerCallResult> Refused = CallAnswered(Rig, *Object, AttackFunction, AttackParams(25), ECrowdyNativeExecStatus::AppError,
+		Utf8Bytes(TEXT("kit:") + Fresh + TEXT(": the fight is full")), AttackMethod);
+	TestTrue(TEXT("a coded refusal with the name budget spent is still Refused"), Refused.IsSet() && Refused->Outcome == ECrowdyServerCallOutcome::Refused);
+	TestTrue(TEXT("its new code reads as None"), Refused.IsSet() && Refused->Code.IsNone());
+	TestTrue(TEXT("and the name table did not gain it"), FName(*Fresh, FNAME_Find).IsNone());
+
+	TOptional<FCrowdyServerCallResult> Cooldown = CallAnswered(Rig, *Object, AttackFunction, AttackParams(25), ECrowdyNativeExecStatus::AppError,
+		Utf8Bytes(TEXT("kit:cooldown: wait a moment")), AttackMethod);
+	TestTrue(TEXT("a code the table holds costs nothing"), Cooldown.IsSet() && Cooldown->Code == FName(TEXT("cooldown")));
 	return true;
 }
 

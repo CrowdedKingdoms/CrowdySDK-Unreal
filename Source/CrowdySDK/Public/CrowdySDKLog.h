@@ -10,6 +10,6 @@ CROWDYSDK_API DECLARE_LOG_CATEGORY_EXTERN(LogCrowdySDK, Log, All);
 
 namespace CrowdySDKTrace
 {
-	// crowdy.sdk.trace — top-level SDK subsystem lifecycle, connection, and configuration load.
+	// crowdy.sdk.trace: top-level SDK subsystem lifecycle, connection, and configuration load.
 	CROWDYSDK_API bool Sdk();
 }

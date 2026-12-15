@@ -409,13 +409,23 @@ namespace
 		Reject
 	};
 
-	// The verdict on a decode that reached the end of its framing. A short read leaves the reader
-	// flagged and every field it could not reach at that field's default; whether that is a usable
-	// frame or a discarded one is the caller's contract, not this function's.
-	bool FinishPayloadDecode(const TCHAR* Context, FArchive& Reader, const TConstArrayView<uint8> Payload,
-		FInstancedStruct& OutPayload, const uint32 TypeID, const EShortPayloadPolicy ShortPayloadPolicy)
+	// The verdict on a decode that reached the end of its framing. A short read leaves every field it
+	// could not reach at that field's default; whether that is a usable frame or a discarded one is the
+	// caller's contract, not this function's. A value no conforming sender writes is never usable.
+	bool FinishPayloadDecode(const TCHAR* Context, const ECrowdyWireRead Status, const int64 ConsumedBytes,
+		const TConstArrayView<uint8> Payload, FInstancedStruct& OutPayload, const uint32 TypeID,
+		const EShortPayloadPolicy ShortPayloadPolicy)
 	{
-		if (Reader.IsError())
+		if (Status == ECrowdyWireRead::Invalid)
+		{
+			OutPayload.Reset();
+			ReportWirePayloadFault(Context,
+				TEXT("the payload holds a value no conforming sender writes (a bad count, bool, string or name)"),
+				TypeID, Payload.Num());
+			return false;
+		}
+
+		if (Status == ECrowdyWireRead::Short)
 		{
 			if (ShortPayloadPolicy == EShortPayloadPolicy::Reject)
 			{
@@ -435,24 +445,57 @@ namespace
 			return true;
 		}
 
-		ReportUnreadTail(Context, TypeID, Reader.Tell(), Payload.Num());
+		ReportUnreadTail(Context, TypeID, ConsumedBytes, Payload.Num());
 		return true;
 	}
 
-	// A payload struct's body, moved by the baked copy plan for a struct whose bytes were proven
-	// identical either way, and by the reflective property walk for every other struct. The direction
-	// comes from the archive, so the two ends of a write and its matching read cannot take different
-	// halves of this decision.
-	void SerializeStructBody(const UScriptStruct* StructType, FArchive& Ar, void* StructMemory)
+	ECrowdyWireRead ArchiveStatus(const FArchive& Reader)
 	{
-		const FCrowdyCopyPlan* Plan = CrowdyPodCopyPlan::Find(StructType);
+		return Reader.IsError() ? ECrowdyWireRead::Short : ECrowdyWireRead::Ok;
+	}
 
-		if (Plan && CrowdyPodCopyPlan::Apply(*Plan, Ar, StructMemory))
+	// A payload struct's body: the baked copy plan for a struct whose bytes were proven identical to the
+	// property walk's, and the wire plan for every other struct. False when the struct cannot be carried.
+	bool WriteStructBody(const UScriptStruct* StructType, FArchive& Writer, const void* StructMemory)
+	{
+		const FCrowdyCopyPlan* CopyPlan = CrowdyPodCopyPlan::Find(StructType);
+
+		if (CopyPlan && CrowdyPodCopyPlan::Apply(*CopyPlan, Writer, const_cast<void*>(StructMemory)))
 		{
-			return;
+			return true;
 		}
 
-		StructType->SerializeBin(Ar, StructMemory);
+		const FCrowdyWirePlanRef Plan = CrowdyWirePlan::Find(StructType);
+		if (!Plan.IsValid())
+		{
+			UE_LOG(LogCrowdyNet, Error, TEXT("[WriteStructBody]: '%s' cannot be sent: %s"), *GetNameSafe(StructType),
+				Plan.Plan ? *Plan->Refusal : TEXT("no struct"));
+			return false;
+		}
+
+		return CrowdyWirePlan::Write(*Plan, Writer, StructMemory);
+	}
+
+	// Reads a body from where Reader stands and leaves Reader past what was read. The copy plan only ever
+	// takes a body that is all there, so a short one always reaches the wire plan, which stops at field
+	// boundaries.
+	ECrowdyWireRead ReadStructBody(const UScriptStruct* StructType, const TConstArrayView<uint8> Payload,
+		FArchive& Reader, void* StructMemory)
+	{
+		const FCrowdyCopyPlan* CopyPlan = CrowdyPodCopyPlan::Find(StructType);
+
+		if (CopyPlan && CrowdyPodCopyPlan::Apply(*CopyPlan, Reader, StructMemory))
+		{
+			return ECrowdyWireRead::Ok;
+		}
+
+		const FCrowdyWirePlanRef Plan = CrowdyWirePlan::Find(StructType);
+		if (!Plan.IsValid())
+		{
+			return ECrowdyWireRead::Invalid;
+		}
+
+		return CrowdyWirePlan::ReadAt(*Plan, 0, Plan->Ops.Num(), Payload, Reader, StructMemory);
 	}
 }
 
@@ -504,7 +547,11 @@ bool USerializationFunctionLibrary::SerializeActorState(const FInstancedStruct& 
 	Writer << TypeID;
 	Writer << WireClassID;
 
-	SerializeStructBody(StructType, Writer, const_cast<void*>(StructMemory));
+	if (!WriteStructBody(StructType, Writer, StructMemory))
+	{
+		OutBytes.Reset();
+		return false;
+	}
 
 	//UE_CLOG(CrowdyNetTrace::Serialize(), LogCrowdyNet, Log, TEXT("[SerializeActorState] '%s' -> TypeID=%d, Size=%d bytes"),
 	//	*StructType->GetName(), TypeID, OutBytes.Num());
@@ -659,14 +706,15 @@ bool USerializationFunctionLibrary::DeserializeActorState(const TConstArrayView<
 	// Off unless crowdy.serialize.scopes is set. This scope is nested inside Crowdy_DeserializeActorState,
 	// so leaving it on would add two timestamps per message to the enclosing scope's own figure and make
 	// two runs that carry it differently incomparable.
+	ECrowdyWireRead Status = ECrowdyWireRead::Ok;
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Crowdy_ActorStateSerializeBin, CrowdyNetProfile::DecodeScopes());
-		SerializeStructBody(StructType, Reader, OutPayload.GetMutableMemory());
+		Status = ReadStructBody(StructType, Payload, Reader, OutPayload.GetMutableMemory());
 	}
 
 	//UE_CLOG(CrowdyNetTrace::Serialize(), LogCrowdyNet, Log, TEXT("[DeserializeActorState] TypeID=%d -> '%s'"), TypeID, *StructType->GetName());
 
-	return FinishPayloadDecode(TEXT("DeserializeActorState"), Reader, Payload, OutPayload, TypeID,
+	return FinishPayloadDecode(TEXT("DeserializeActorState"), Status, Reader.Tell(), Payload, OutPayload, TypeID,
 		EShortPayloadPolicy::FieldsKeepTheirDefaults);
 }
 
@@ -714,7 +762,11 @@ bool USerializationFunctionLibrary::AppendEventState(const UScriptStruct* Struct
 	// already building instead of into a buffer that then has to be copied in.
 	FMemoryWriter Writer(OutBytes, /*bIsPersistent=*/true, /*bSetOffset=*/true);
 
+	FCrowdyTypeID Sentinel = CROWDY_EVENT_SENTINEL;
+	uint8 FormatVersion = CROWDY_EVENT_FORMAT_VERSION;
 	FCrowdyTypeID WireTypeID = TypeID;
+	Writer << Sentinel;
+	Writer << FormatVersion;
 	Writer << WireTypeID;
 
 	// The spawn and destroy events are written field by field rather than as flat structs, so the
@@ -767,11 +819,7 @@ bool USerializationFunctionLibrary::AppendEventState(const UScriptStruct* Struct
 		}
 
 		Writer << InnerTypeID;
-		InnerStructType->SerializeBin(
-			Writer,
-			const_cast<void*>(InnerStructMemory));
-
-		return true;
+		return WriteStructBody(InnerStructType, Writer, InnerStructMemory);
 	}
 
 	if (StructType == FCrowdyEntityDestroyEvent::StaticStruct())
@@ -783,18 +831,18 @@ bool USerializationFunctionLibrary::AppendEventState(const UScriptStruct* Struct
 	}
 
 	// Default: a flat struct, written straight through.
-	SerializeStructBody(StructType, Writer, const_cast<void*>(StructMemory));
-	return true;
+	return WriteStructBody(StructType, Writer, StructMemory);
 }
 
 bool USerializationFunctionLibrary::DeserializeEventState(const TConstArrayView<uint8> Payload, FInstancedStruct& OutPayload)
 {
-	// The blob leads with the payload type tag, so anything shorter than that tag names no type and
-	// cannot be read at all.
-	if (Payload.Num() < sizeof(FCrowdyTypeID))
+	// Off unless crowdy.serialize.scopes is set, for the same reason the actor-state body scope is.
+	TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Crowdy_DeserializeEventState, CrowdyNetProfile::DecodeScopes());
+
+	if (Payload.Num() < CROWDY_EVENT_HEADER_BYTES)
 	{
 		ReportWirePayloadFault(TEXT("DeserializeEventState"),
-			TEXT("the payload is shorter than the type tag it has to lead with"), CROWDY_INVALID_TYPE_ID,
+			TEXT("the payload is shorter than the header it has to lead with"), CROWDY_INVALID_TYPE_ID,
 			Payload.Num());
 		return false;
 	}
@@ -802,15 +850,19 @@ bool USerializationFunctionLibrary::DeserializeEventState(const TConstArrayView<
 	FMemoryReaderView Reader(Payload, true);
 	BoundReaderToPayload(Reader, Payload);
 
-	// Seeded rather than left indeterminate: on a blob too short to hold the tag the reader flags an
-	// error and leaves the value untouched.
+	FCrowdyTypeID Sentinel = CROWDY_INVALID_TYPE_ID;
+	uint8 FormatVersion = 0;
 	FCrowdyTypeID TypeID = CROWDY_INVALID_TYPE_ID;
+	Reader << Sentinel;
+	Reader << FormatVersion;
 	Reader << TypeID;
 
-	if (Reader.IsError())
+	// An earlier build's event leads with its type tag, never zero, so its body is not read.
+	if (Sentinel != CROWDY_EVENT_SENTINEL || FormatVersion != CROWDY_EVENT_FORMAT_VERSION)
 	{
-		ReportWirePayloadFault(TEXT("DeserializeEventState"), TEXT("the type tag could not be read"),
-			CROWDY_INVALID_TYPE_ID, Payload.Num());
+		ReportWirePayloadFault(TEXT("DeserializeEventState"),
+			TEXT("the event was written in a format this build does not read; every player needs the same SDK build"),
+			Sentinel != CROWDY_EVENT_SENTINEL ? Sentinel : TypeID, Payload.Num());
 		return false;
 	}
 
@@ -836,17 +888,42 @@ bool USerializationFunctionLibrary::DeserializeEventState(const TConstArrayView<
 		Reader << Event->WriterID;
 		Reader << Event->OwnerUserID;
 		Reader << Event->ClassID;
-		Reader << Event->ClassPath;
+
+		FCrowdyWireReader PathReader(Payload, static_cast<int32>(Reader.Tell()));
+		const ECrowdyWireRead PathRead = Reader.IsError() ? ECrowdyWireRead::Short
+			: CrowdyWirePlan::ReadString(PathReader, Event->ClassPath);
+		if (PathRead != ECrowdyWireRead::Ok)
+		{
+			return FinishPayloadDecode(TEXT("DeserializeEventState"), PathRead, Reader.Tell(), Payload, OutPayload,
+				TypeID, EShortPayloadPolicy::Reject);
+		}
+		Reader.Seek(PathReader.Pos);
+
 		Reader << Event->SpawnTransform;
 
-		bool bHasInitialState = false;
-		Reader << bHasInitialState;
+		// The flag travels as the four bytes an FArchive bool takes. It is read raw so a forged value is
+		// refused here instead of being logged as an error by the archive.
+		uint32 HasInitialState = 0;
+		Reader << HasInitialState;
 
-		if (!bHasInitialState)
+		if (Reader.IsError())
+		{
+			return FinishPayloadDecode(TEXT("DeserializeEventState"), ECrowdyWireRead::Short, Reader.Tell(), Payload,
+				OutPayload, TypeID, EShortPayloadPolicy::Reject);
+		}
+
+		// The SDK spawns from this transform itself, so a value that is not finite never reaches an actor.
+		if (HasInitialState > 1 || Event->SpawnTransform.ContainsNaN())
+		{
+			return FinishPayloadDecode(TEXT("DeserializeEventState"), ECrowdyWireRead::Invalid, Reader.Tell(),
+				Payload, OutPayload, TypeID, EShortPayloadPolicy::Reject);
+		}
+
+		if (HasInitialState == 0)
 		{
 			Event->InitialState.Reset();
-			return FinishPayloadDecode(TEXT("DeserializeEventState"), Reader, Payload, OutPayload, TypeID,
-				EShortPayloadPolicy::Reject);
+			return FinishPayloadDecode(TEXT("DeserializeEventState"), ECrowdyWireRead::Ok, Reader.Tell(), Payload,
+				OutPayload, TypeID, EShortPayloadPolicy::Reject);
 		}
 
 		FCrowdyTypeID InnerTypeID = CROWDY_INVALID_TYPE_ID;
@@ -869,25 +946,24 @@ bool USerializationFunctionLibrary::DeserializeEventState(const TConstArrayView<
 
 		Event->InitialState.InitializeAs(InnerType);
 
-		InnerType->SerializeBin(
-			Reader,
-			Event->InitialState.GetMutableMemory());
+		const ECrowdyWireRead InnerRead =
+			ReadStructBody(InnerType, Payload, Reader, Event->InitialState.GetMutableMemory());
 
-		return FinishPayloadDecode(TEXT("DeserializeEventState"), Reader, Payload, OutPayload, TypeID,
-			EShortPayloadPolicy::Reject);
+		return FinishPayloadDecode(TEXT("DeserializeEventState"), InnerRead, Reader.Tell(), Payload, OutPayload,
+			TypeID, EShortPayloadPolicy::Reject);
 	}
 
 	if (StructType == FCrowdyEntityDestroyEvent::StaticStruct())
 	{
 		auto* Event = static_cast<FCrowdyEntityDestroyEvent*>(StructMemory);
 		Reader << Event->EntityID;
-		return FinishPayloadDecode(TEXT("DeserializeEventState"), Reader, Payload, OutPayload, TypeID,
-			EShortPayloadPolicy::Reject);
+		return FinishPayloadDecode(TEXT("DeserializeEventState"), ArchiveStatus(Reader), Reader.Tell(), Payload,
+			OutPayload, TypeID, EShortPayloadPolicy::Reject);
 	}
 
 	// Default: a flat struct, read straight through.
-	SerializeStructBody(StructType, Reader, StructMemory);
-	return FinishPayloadDecode(TEXT("DeserializeEventState"), Reader, Payload, OutPayload, TypeID,
+	const ECrowdyWireRead BodyRead = ReadStructBody(StructType, Payload, Reader, StructMemory);
+	return FinishPayloadDecode(TEXT("DeserializeEventState"), BodyRead, Reader.Tell(), Payload, OutPayload, TypeID,
 		EShortPayloadPolicy::Reject);
 }
 

@@ -4,14 +4,10 @@
 #include "GameFramework/Actor.h"
 #include "Replication/RPC/CrowdyEvent.h"
 #include "Replication/RPC/ICrowdyEventSource.h"
+#include "StructUtils/InstancedStruct.h"
 #include "CrowdyRpcTestTarget.generated.h"
 
-/**
- * A struct that buries a container. Used only by the struct-buried-container rejection test: a
- * container reached through a struct cannot be bounded on decode (once inside the struct's
- * SerializeItem the untrusted element count drives an allocation), so such a parameter is rejected
- * at registration.
- */
+/** A struct that holds a container, carried as an RPC parameter with its element count bounded. */
 USTRUCT()
 struct FCrowdyRpcNestedContainer
 {
@@ -19,6 +15,31 @@ struct FCrowdyRpcNestedContainer
 
 	UPROPERTY()
 	TArray<int32> Values;
+};
+
+/** A struct with a member only editor builds have. */
+USTRUCT()
+struct FCrowdyRpcEditorOnlyHolder
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	int32 Count = 0;
+
+#if WITH_EDITORONLY_DATA
+	UPROPERTY()
+	int32 EditorNote = 0;
+#endif
+};
+
+/** A struct holding an object reference: a supported parameter type whose member cannot travel. */
+USTRUCT()
+struct FCrowdyRpcObjectHolder
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TObjectPtr<UObject> Object;
 };
 
 /**
@@ -123,10 +144,19 @@ public:
 	UFUNCTION()
 	void NameVecMap_Implementation(const TMap<FName, FVector>& In);
 
-	// A struct parameter that buries a container. Not tagged CrowdyEvent, so the live scan ignores it;
-	// the rejection test calls the signature validator on it directly (mirrors ReturnsValue/OutParam).
+	// A struct parameter that holds a container. Not tagged CrowdyEvent, so the live scan ignores it.
 	UFUNCTION()
 	void StructWithContainer_Implementation(const FCrowdyRpcNestedContainer& In);
+
+	// An instanced struct parameter, for a write that fails partway through the call.
+	UFUNCTION()
+	void Instanced_Implementation(int32 InBefore, const FInstancedStruct& In);
+
+	UFUNCTION()
+	void ObjectHolder_Implementation(const FCrowdyRpcObjectHolder& In);
+
+	UFUNCTION()
+	void EditorOnlyHolder_Implementation(const FCrowdyRpcEditorOnlyHolder& In);
 
 	int32 CallCount = 0;
 

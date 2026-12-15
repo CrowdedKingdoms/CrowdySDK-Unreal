@@ -19,6 +19,7 @@
 #include "Replication/Subsystems/CrowdyStateReplicator.h"
 #include "Subsystem/CrowdyAutoRegistry.h"
 #include "Subsystem/CrowdyGameSession.h"
+#include "Utils/CrowdyPodCopyPlan.h"
 #include "Utils/CrowdySDKDeveloperSettings.h"
 #include "Utils/HelperFunctions.h"
 #include "Utils/SerializationFunctionLibrary.h"
@@ -1467,12 +1468,14 @@ void UCrowdyEntitySubsystem::HandleRemoteSpawn(const FCrowdyEntitySpawnEvent& Ev
 		return;
 
 	FSoftClassPath ClassPath = UCrowdyClassRegistry::Get()->Resolve(Event.ClassID);
-	if (!ClassPath.IsValid())
-		ClassPath = FSoftClassPath(Event.ClassPath);
+	// The sender's path makes names, so it goes through the name budget before the engine parses it.
+	FSoftObjectPath SentPath;
+	if (!ClassPath.IsValid() && CrowdyWirePlan::MakeSoftPath(Event.ClassPath, SentPath) && !SentPath.IsNull())
+		ClassPath = FSoftClassPath(SentPath.ToString());
 
 	if (!ClassPath.IsValid())
 	{
-		UE_LOG(LogCrowdyReplication, Error, TEXT("[CrowdyEntitySubsystem]: Unknown ClassID %u and empty class path on remote spawn %s."),
+		UE_LOG(LogCrowdyReplication, Error, TEXT("[CrowdyEntitySubsystem]: Unknown ClassID %u and no usable class path on remote spawn %s."),
 			Event.ClassID, *Event.EntityID.ToString());
 		return;
 	}

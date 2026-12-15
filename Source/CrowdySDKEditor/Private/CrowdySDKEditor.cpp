@@ -25,8 +25,6 @@
 #include "Customizations/CrowdyCustomEventCustomization.h"
 #include "Customizations/CrowdyReplicatedVariableCustomization.h"
 #include "Customizations/CrowdyReplicationMode.h"
-#include "Menus/CrowdyStructEditorToolbar.h"
-#include "Menus/CrowdyStructContextMenu.h"
 #include "Pins/CrowdyStatePropertyNamePin.h"
 #include "Replication/RPC/CrowdyRPC.h"
 #include "Replication/State/CrowdyStateMetaKeys.h"
@@ -549,7 +547,6 @@ namespace
 
 void FCrowdySDKEditorModule::StartupModule()
 {
-	RegisterStructContextMenu();
 	RegisterFunctionEntryCustomization();
 	RegisterVariableCustomization();
 	RegisterGraphNodeFactory();
@@ -598,9 +595,6 @@ void FCrowdySDKEditorModule::ShutdownModule()
 		GObjectRenamedHandle.Reset();
 	}
 
-	FCrowdyStructEditorToolbar::Unregister();
-	FCrowdyStructContextMenu::Unregister();
-
 	if (GraphNodeFactory.IsValid())
 	{
 		FEdGraphUtilities::UnregisterVisualNodeFactory(GraphNodeFactory);
@@ -622,12 +616,6 @@ void FCrowdySDKEditorModule::ShutdownModule()
 
 
 // Registration helpers
-
-void FCrowdySDKEditorModule::RegisterStructContextMenu()
-{
-	FCrowdyStructContextMenu::Register();
-	FCrowdyStructEditorToolbar::Register();
-}
 
 void FCrowdySDKEditorModule::RegisterFunctionEntryCustomization()
 {
