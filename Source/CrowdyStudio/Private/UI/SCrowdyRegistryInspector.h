@@ -5,11 +5,8 @@
 #include "CoreMinimal.h"
 #include "Widgets/SCompoundWidget.h"
 
-class ITableRow;
-class STableViewBase;
 class SEditableTextBox;
 class SVerticalBox;
-template <typename ItemType> class SListView;
 
 /** One CrowdyEvent/RPC function (a flattened FCrowdyBakedRpcFunction) for display. */
 struct FCrowdyRpcRowItem
@@ -90,7 +87,7 @@ enum class ECrowdyRegistryViewMode : uint8
  * when the view is built - display-only, never written into the baked asset, since those settings are
  * per-placed-instance and have no single "the" value for a class.
  *
- * Above the grouped list are the persistent / singleton struct lists, a search filter, and two actions:
+ * Above the grouped list are a search filter and two actions:
  *   - Rebuild (Deep Scan) - regenerate the registry from all current project metadata. The actual bake
  *     lives in the editor-only baker, supplied via CrowdyStudioRegistry::SetRebuildHook; the button is
  *     disabled when no hook is registered.
@@ -139,23 +136,14 @@ private:
 	TSharedRef<SWidget> MakeTableRpcRow(const FCrowdyRpcRowItemPtr& Fn) const;
 	TSharedRef<SWidget> MakeTableRepRow(const FCrowdyRepPropRowItemPtr& Prop) const;
 
-	// Struct list-view row factory (shared by both struct sections).
-	TSharedRef<ITableRow> OnGenerateStructRow(TSharedPtr<FString> Item, const TSharedRef<STableViewBase>& OwnerTable);
-
 	// Bound text getters.
 	FText GetStatusText() const;
-	FText GetPersistentTitle() const;
-	FText GetSingletonTitle() const;
 
 	TArray<FCrowdyRpcRowItemPtr>     AllRpcRows;   // sorted by class then function
 	TArray<FCrowdyRepPropRowItemPtr> AllRepRows;   // sorted by class then layout order
-	TArray<TSharedPtr<FString>>      PersistentStructItems;
-	TArray<TSharedPtr<FString>>      SingletonStructItems;
 	int32                            NumClasses = 0; // distinct classes across RPC + rep rows
 
 	TSharedPtr<SVerticalBox>                    ContentContainer;  // holds the per-class cards or the table
-	TSharedPtr<SListView<TSharedPtr<FString>>>  PersistentStructListView;
-	TSharedPtr<SListView<TSharedPtr<FString>>>  SingletonStructListView;
 	TSharedPtr<SEditableTextBox>                 SearchBox;
 
 	FString SearchText;

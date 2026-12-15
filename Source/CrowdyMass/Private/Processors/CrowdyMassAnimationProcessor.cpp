@@ -1,6 +1,7 @@
 #include "Processors/CrowdyMassAnimationProcessor.h"
 
 #include "Assets/CrowdyMassAnimSet.h"
+#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Engine/World.h"
 #include "Fragments/CrowdyMassAnimFragments.h"
@@ -175,7 +176,7 @@ void UCrowdyMassAnimationProcessor::Execute(FMassEntityManager& EntityManager, F
 
 	EntityQuery.ForEachEntityChunk(Context, [&](FMassExecutionContext& Context)
 	{
-		UMassRepresentationSubsystem* RepresentationSubsystem = Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>().RepresentationSubsystem;
+		UMassRepresentationSubsystem* RepresentationSubsystem = CrowdyMassEngineCompat::GetRepresentationSubsystem(Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>());
 		if (!RepresentationSubsystem)
 		{
 			return;
@@ -447,7 +448,7 @@ void UCrowdyMassAnimationBatchAuditProcessor::Execute(FMassEntityManager& Entity
 
 	EntityQuery.ForEachEntityChunk(Context, [&RepresentationSubsystems](FMassExecutionContext& Context)
 	{
-		UMassRepresentationSubsystem* RepresentationSubsystem = Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>().RepresentationSubsystem;
+		UMassRepresentationSubsystem* RepresentationSubsystem = CrowdyMassEngineCompat::GetRepresentationSubsystem(Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>());
 		if (RepresentationSubsystem)
 		{
 			RepresentationSubsystems.AddUnique(RepresentationSubsystem);
@@ -487,7 +488,7 @@ void UCrowdyMassAnimationBatchAuditProcessor::Execute(FMassEntityManager& Entity
 
 			const int32 InstanceUpdateCount = SharedData->GetEntitiesRequiringUpdate().Num();
 			const int32 TransformCount = SharedData->GetMeshInstanceTransforms().Num();
-			const int32 AnimationCount = SharedData->GetMeshInstanceAnimationData().Num();
+			const int32 AnimationCount = CrowdyMassEngineCompat::GetMeshInstanceAnimationCount(*SharedData);
 
 			// The batching appends an instance's handle and its transform in one step, and drops them
 			// in one step, so these two counts describe the same instances and cannot legitimately

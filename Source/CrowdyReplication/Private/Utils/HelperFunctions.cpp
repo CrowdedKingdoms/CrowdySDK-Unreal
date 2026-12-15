@@ -40,7 +40,12 @@ void UHelperFunctions::GetChunkCoordinateAtLocation(UObject* WorldContextObject,
 	}
 
 	const double ChunkSize = GameSession->GetChunkSize();
-	
+	if (!(ChunkSize > 0.0))
+	{
+		UE_LOG(LogCrowdyReplication, Warning, TEXT("[HelperFunctions]: The session chunk size is not positive, so the chunk coordinate was not computed."));
+		return;
+	}
+
 	ChunkX = static_cast<int64>(FMath::FloorToDouble(WorldLocation.X / ChunkSize));
 	ChunkY = static_cast<int64>(FMath::FloorToDouble(WorldLocation.Y / ChunkSize));
 	ChunkZ = static_cast<int64>(FMath::FloorToDouble(WorldLocation.Z / ChunkSize));
@@ -50,6 +55,15 @@ void UHelperFunctions::GetChunkCoordinateAtLocation(UObject* WorldContextObject,
 void UHelperFunctions::GetVoxelCoordinatesAtWorldLocation(const FVector& WorldLocation, int32& VoxelX, int32& VoxelY,
 	int32& VoxelZ, const int32 ChunkSize)
 {
+	if (ChunkSize <= 0)
+	{
+		UE_LOG(LogCrowdyReplication, Warning, TEXT("[HelperFunctions]: Chunk size %d is not positive, so the voxel coordinates were not computed."), ChunkSize);
+		VoxelX = 0;
+		VoxelY = 0;
+		VoxelZ = 0;
+		return;
+	}
+
 	int32 X = static_cast<int32>(WorldLocation.X);
 	int32 Y = static_cast<int32>(WorldLocation.Y);
 	int32 Z = static_cast<int32>(WorldLocation.Z);

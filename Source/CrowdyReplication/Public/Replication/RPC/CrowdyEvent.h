@@ -6,7 +6,7 @@
 
 /**
  * Declares the call-site thunk for an RPC-style CrowdyEvent on any actor or component
- * that carries a UCrowdyEntityComponent — no Crowdy base class required.
+ * that carries a UCrowdyEntityComponent; no Crowdy base class required.
  *
  * Calling FuncName(Args...) marshals the arguments by reflection and routes them
  * through the Crowdy transport; the matching FuncName_Implementation runs on the
@@ -25,12 +25,12 @@
  *   {
  *       GENERATED_BODY()
  *   public:
- *       // Receiver — runs on remotes. Routing lives in its metadata.
+ *       // Receiver: runs on remotes. Routing lives in its metadata.
  *       UFUNCTION(meta = (CrowdyEvent, CrowdyRecipient = "OwningClient",
  *           CrowdyDecay = "Exponential_Decay", CrowdyDistance = "Four_Chunks"))
  *       void FireWeapon_Implementation(int32 AmmoUsed, FVector Direction);
  *
- *       // Call site — FireWeapon(...) replicates to FireWeapon_Implementation.
+ *       // Call site: FireWeapon(...) replicates to FireWeapon_Implementation.
  *       CROWDY_EVENT(FireWeapon)
  *   };
  *

@@ -4,6 +4,7 @@
 #include "Replication/RPC/CrowdyRPC.h"
 #include "Core/CrowdyCategory/FCrowdyTypeIDGenerator.h"
 #include "CrowdyReplicationLog.h"
+#include "Utils/CrowdyPodCopyPlan.h"
 
 #include "UObject/Class.h"
 #include "UObject/UnrealType.h"
@@ -52,10 +53,9 @@ ECrowdyStatePropertySupport FCrowdyStateLayoutBuilder::ClassifyStateProperty(con
 		return ECrowdyStatePropertySupport::ObjectRef;
 	}
 
-	// A USTRUCT that is not net-serialized rides SerializeItem; if it transitively contains a container,
-	// that container's untrusted element count drives an unbounded allocation on decode (a remote OOM the
-	// FString/FName reader cap does not cover), so reject it. Net-serialized structs are exempt the
-	// codec rides their own NetSerializeItem. This net-serialized test matches the codec's IsNetQuantizedProperty.
+	// A USTRUCT that is not net-serialized and transitively holds a container stays out: a positional diff
+	// cannot express element churn any better nested than at the top. Whether the rest can travel is the wire
+	// plan's call, which also limits net-serialized structs to the engine's own.
 	if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
 	{
 		const bool bNetSerialized = StructProp->Struct
@@ -64,7 +64,10 @@ ECrowdyStatePropertySupport FCrowdyStateLayoutBuilder::ClassifyStateProperty(con
 		{
 			return ECrowdyStatePropertySupport::NestedContainer;
 		}
-		return ECrowdyStatePropertySupport::Supported;
+
+		FString Refusal;
+		return CrowdyWirePlan::CanCarry(Prop, ECrowdyWireForm::State, Refusal)
+			? ECrowdyStatePropertySupport::Supported : ECrowdyStatePropertySupport::Unsupported;
 	}
 
 	// Accept only POD leaves (USTRUCTs are handled above). FByteProperty is itself an FNumericProperty;
@@ -96,7 +99,7 @@ FString FCrowdyStateLayoutBuilder::DescribeStateSupport(ECrowdyStatePropertySupp
 	case ECrowdyStatePropertySupport::Container:
 		return TEXT("is a container; CrowdyState does not replicate containers; use a CrowdyEvent RPC or a Server Object");
 	case ECrowdyStatePropertySupport::NestedContainer:
-		return TEXT("is a USTRUCT that transitively contains a container (TArray/TSet/TMap); such nested containers are rejected because a forged element count would drive an unbounded allocation on decode");
+		return TEXT("is a USTRUCT that transitively contains a container (TArray/TSet/TMap); CrowdyState does not replicate containers, nested or not");
 	case ECrowdyStatePropertySupport::StaticArray:
 		return TEXT("is a fixed-size array; CrowdyState replicates only single-value POD and USTRUCT properties (its positional diff would miss changes past element 0)");
 	case ECrowdyStatePropertySupport::ObjectRef:
@@ -107,6 +110,17 @@ FString FCrowdyStateLayoutBuilder::DescribeStateSupport(ECrowdyStatePropertySupp
 	default:
 		return FString();
 	}
+}
+
+// A slot the engine's NetSerialize carries keeps its bytes when the struct's fields change, so it is named by path alone.
+static FString StateCanonicalType(const FProperty* Prop)
+{
+	const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
+	if (StructProp && CrowdyWirePlan::StateUsesEngineNetSerialize(StructProp->Struct))
+	{
+		return StructProp->Struct->GetPathName();
+	}
+	return FCrowdyRPC::CanonicalParamType(Prop);
 }
 
 int64 FCrowdyStateLayoutBuilder::ComputeLayoutHash(const TArray<FCrowdyRepProperty>& Properties)
@@ -124,7 +138,7 @@ int64 FCrowdyStateLayoutBuilder::ComputeLayoutHash(const TArray<FCrowdyRepProper
 		}
 		HashSource += RepProp.Property->GetName();
 		HashSource.AppendChar(TEXT(':'));
-		HashSource += FCrowdyRPC::CanonicalParamType(RepProp.Property);
+		HashSource += StateCanonicalType(RepProp.Property);
 	}
 	return HashSource.IsEmpty() ? 0 : FCrowdyTypeIDGenerator::GenerateFromString(HashSource);
 }
@@ -166,12 +180,14 @@ bool FCrowdyStateLayoutBuilder::BuildLayout(const UClass* Class, FCrowdyRepLayou
 		{
 			// Compose the log line from the shared reason fragment so discovery, the Blueprint compiler
 			// extension, and the variable-details dropdown cannot drift. Only the Unsupported case needs the
-			// canonical type, appended in its original position to keep the message byte-identical.
+			// canonical type, appended in its original position, then the field the wire refuses, if any.
 			FString Reason = FCrowdyStateLayoutBuilder::DescribeStateSupport(Support);
 			if (Support == ECrowdyStatePropertySupport::Unsupported)
 			{
-				Reason += FString::Printf(TEXT(" '%s'; CrowdyState replicates only POD and USTRUCT values"),
-					*FCrowdyRPC::CanonicalParamType(Prop));
+				FString Refusal;
+				CrowdyWirePlan::CanCarry(Prop, ECrowdyWireForm::State, Refusal);
+				Reason += FString::Printf(TEXT(" '%s'; CrowdyState replicates only POD and USTRUCT values%s%s"),
+					*FCrowdyRPC::CanonicalParamType(Prop), Refusal.IsEmpty() ? TEXT("") : TEXT(": "), *Refusal);
 			}
 			UE_LOG(LogCrowdyReplication, Error,
 				TEXT("CrowdyState: property '%s' on '%s' %s. Omitting it."),
@@ -179,7 +195,7 @@ bool FCrowdyStateLayoutBuilder::BuildLayout(const UClass* Class, FCrowdyRepLayou
 			continue;
 		}
 
-		const FString CanonicalType = FCrowdyRPC::CanonicalParamType(Prop);
+		const FString CanonicalType = StateCanonicalType(Prop);
 
 		FCrowdyRepProperty RepProp;
 		RepProp.Property = Prop;

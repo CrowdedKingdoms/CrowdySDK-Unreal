@@ -31,7 +31,8 @@ public class CrowdyNet : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"Engine",
-			"EngineSettings"
+			"EngineSettings",
+			"GameplayTags"
 		});
 		
 		if (Target.Platform == UnrealTargetPlatform.Win64)

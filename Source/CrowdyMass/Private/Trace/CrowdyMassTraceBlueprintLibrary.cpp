@@ -9,6 +9,7 @@
 #include "BoneIndices.h"
 #include "Components/InstancedSkinnedMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
+#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/ActorInstanceHandle.h"
@@ -1665,7 +1666,7 @@ static void PrepareMassTraceCandidatesForEntity(
 	const FMassRepresentationSubsystemSharedFragment* RepresentationSubsystemFragment =
 		EntityView.GetSharedFragmentDataPtr<FMassRepresentationSubsystemSharedFragment>();
 	UMassRepresentationSubsystem* EntityRepresentationSubsystem =
-		RepresentationSubsystemFragment ? RepresentationSubsystemFragment->RepresentationSubsystem : nullptr;
+		RepresentationSubsystemFragment ? CrowdyMassEngineCompat::GetRepresentationSubsystem(*RepresentationSubsystemFragment) : nullptr;
 	if (!EntityRepresentationSubsystem)
 	{
 		if (DebugStats)

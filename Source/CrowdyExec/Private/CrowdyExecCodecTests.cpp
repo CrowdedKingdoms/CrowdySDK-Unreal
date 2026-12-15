@@ -10,6 +10,7 @@
 #include "NativeGameplayTags.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Utils/CrowdyNameBudget.h"
 #include <limits>
 
 namespace CrowdyExecCodecTests
@@ -1221,9 +1222,9 @@ bool FCrowdyExecNewNameBudgetTest::RunTest(const FString& Parameters)
 	}
 	// Fresh names each run, 33 characters each: the budget has room for exactly one.
 	auto FreshName = []() { return TEXT("N") + FGuid::NewGuid().ToString(EGuidFormats::Digits); };
-	const int64 SpentBefore = CrowdyExec::NewNameCharsSpentForTest();
-	CrowdyExec::ResetNewNameBudgetForTest(CrowdyExec::MaxNewNameChars - 40);
-	AddExpectedErrorPlain(TEXT("The server sent more new names than this client accepts"), EAutomationExpectedErrorFlags::Contains, 1);
+	const int64 SpentBefore = CrowdyNameBudget::SpentForTest();
+	CrowdyNameBudget::ResetForTest(CrowdyNameBudget::MaxNewNameChars - 40);
+	AddExpectedErrorPlain(TEXT("more new names than this client accepts"), EAutomationExpectedErrorFlags::Contains, 1);
 	FCrowdyExecTestHit Hit;
 	FString Error;
 	const FString First = FreshName();
@@ -1261,7 +1262,7 @@ bool FCrowdyExecNewNameBudgetTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("nor does a path whose names exist"),
 		DecodeInto(*Definition, FMessage().Map(1).Key("Path").Str(TEXT("/Script/CoreUObject.Object")).Bytes, Extras, Error)
 		&& Extras.Path == FSoftObjectPath(TEXT("/Script/CoreUObject.Object")));
-	CrowdyExec::ResetNewNameBudgetForTest(SpentBefore);
+	CrowdyNameBudget::ResetForTest(SpentBefore);
 	return true;
 }
 
@@ -1275,8 +1276,8 @@ bool FCrowdyExecNoneCostsNoBudgetTest::RunTest(const FString& Parameters)
 	}
 	// Room for one 33-character name; ten Nones would use the rest of it if they were charged.
 	const FString Fresh = TEXT("N") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	const int64 SpentBefore = CrowdyExec::NewNameCharsSpentForTest();
-	CrowdyExec::ResetNewNameBudgetForTest(CrowdyExec::MaxNewNameChars - 40);
+	const int64 SpentBefore = CrowdyNameBudget::SpentForTest();
+	CrowdyNameBudget::ResetForTest(CrowdyNameBudget::MaxNewNameChars - 40);
 	FCrowdyExecTestHit Hit;
 	FString Error;
 	for (int32 Round = 0; Round < 10; ++Round)
@@ -1285,12 +1286,12 @@ bool FCrowdyExecNoneCostsNoBudgetTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("None decodes (%s)"), *Error),
 			DecodeInto(*Definition, FMessage().Map(1).Key("Source").Str(TEXT("None")).Bytes, Hit, Error) && Hit.Source.IsNone());
 	}
-	TestEqual(TEXT("and spends nothing"), CrowdyExec::NewNameCharsSpentForTest(), CrowdyExec::MaxNewNameChars - 40);
+	TestEqual(TEXT("and spends nothing"), CrowdyNameBudget::SpentForTest(), CrowdyNameBudget::MaxNewNameChars - 40);
 	TestTrue(TEXT("a name that exists still decodes"),
 		DecodeInto(*Definition, FMessage().Map(1).Key("Source").Str(TEXT("Damage")).Bytes, Hit, Error) && Hit.Source == FName(TEXT("Damage")));
 	TestTrue(TEXT("and a new name that fits is admitted"),
 		DecodeInto(*Definition, FMessage().Map(1).Key("Source").Str(Fresh).Bytes, Hit, Error) && Hit.Source == FName(*Fresh));
-	CrowdyExec::ResetNewNameBudgetForTest(SpentBefore);
+	CrowdyNameBudget::ResetForTest(SpentBefore);
 	return true;
 }
 
@@ -1307,9 +1308,9 @@ bool FCrowdyExecCaseVariantIsBudgetedTest::RunTest(const FString& Parameters)
 	const FString Held = TEXT("N") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	const FName HeldName(*Held);
 	const FString Variant = Held.ToLower();
-	const int64 SpentBefore = CrowdyExec::NewNameCharsSpentForTest();
-	CrowdyExec::ResetNewNameBudgetForTest(CrowdyExec::MaxNewNameChars);
-	AddExpectedErrorPlain(TEXT("The server sent more new names than this client accepts"), EAutomationExpectedErrorFlags::Contains, 1);
+	const int64 SpentBefore = CrowdyNameBudget::SpentForTest();
+	CrowdyNameBudget::ResetForTest(CrowdyNameBudget::MaxNewNameChars);
+	AddExpectedErrorPlain(TEXT("more new names than this client accepts"), EAutomationExpectedErrorFlags::Contains, 1);
 	FCrowdyExecTestHit Hit;
 	FString Error;
 	TestTrue(FString::Printf(TEXT("the held spelling decodes with the budget spent (%s)"), *Error),
@@ -1317,7 +1318,7 @@ bool FCrowdyExecCaseVariantIsBudgetedTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("a message with a case variant still decodes (%s)"), *Error),
 		DecodeInto(*Definition, FMessage().Map(1).Key("Source").Str(Variant).Bytes, Hit, Error));
 	TestTrue(TEXT("but the variant would store a new spelling, so it reads as None"), Hit.Source.IsNone());
-	CrowdyExec::ResetNewNameBudgetForTest(SpentBefore);
+	CrowdyNameBudget::ResetForTest(SpentBefore);
 	return true;
 }
 #endif

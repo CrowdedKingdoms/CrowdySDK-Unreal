@@ -142,8 +142,7 @@ struct FCrowdyBakedRepLayoutHash
 /**
  * Cooked-safe snapshot of the editor-only Crowdy metadata.
  *
- * The SDK authors event handlers, listeners, and persistent structs with
- * meta=(...) keys. Metadata is stripped from packaged builds (WITH_METADATA==0),
+ * The SDK authors event handlers and CrowdyState properties with meta=(...) keys. Metadata is stripped from packaged builds (WITH_METADATA==0),
  * so the editor baker (UCrowdyRegistryBaker) reads that metadata while it still
  * exists and writes it into this asset, which cooks normally. At runtime the
  * query helpers below read live metadata in the editor and this baked data in a
@@ -157,14 +156,6 @@ class CROWDYREPLICATION_API UCrowdyBakedRegistry : public UDataAsset
 	GENERATED_BODY()
 
 public:
-	/** Structs carrying meta=(CrowdyPersistent). */
-	UPROPERTY(VisibleAnywhere, Category = "Crowdy SDK")
-	TArray<FSoftObjectPath> PersistentStructs;
-
-	/** Structs carrying meta=(CrowdySingleton). */
-	UPROPERTY(VisibleAnywhere, Category = "Crowdy SDK")
-	TArray<FSoftObjectPath> SingletonStructs;
-
 	/** Routing/identity for every meta=(CrowdyEvent) function, one entry each. */
 	UPROPERTY(VisibleAnywhere, Category = "Crowdy SDK")
 	TArray<FCrowdyBakedRpcFunction> RpcFunctions;
@@ -184,8 +175,6 @@ public:
 
 	static bool IsEventHandlerFunction(const UFunction* Function);
 	static bool IsReplicatedEventFunction(const UFunction* Function);
-	static bool IsPersistentStruct(const UScriptStruct* Struct);
-	static bool IsSingletonStruct(const UScriptStruct* Struct);
 
 	/**
 	 * Baked routing for a CrowdyEvent function, looked up by its declaring class
@@ -226,12 +215,10 @@ public:
 	static void InvalidateCache();
 
 private:
-	// Lazily-built O(1) lookups over the path arrays.
+	// Lazily-built O(1) lookups over the baked arrays.
 	void BuildLookups() const;
 
 	mutable bool bLookupsBuilt = false;
-	mutable TSet<FSoftObjectPath> PersistentLookup;
-	mutable TSet<FSoftObjectPath> SingletonLookup;
 
 	// (declaring class, function name) -> index into RpcFunctions.
 	mutable TMap<TPair<FSoftClassPath, FName>, int32> RpcFunctionLookup;

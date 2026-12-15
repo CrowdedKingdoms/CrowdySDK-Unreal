@@ -30,7 +30,6 @@
 #include "Network/CrowdyCpp/CrowdyCppClientSubsystem.h"
 #include "Network/CrowdyCpp/CrowdyCppReplicationSubsystem.h"
 #include "Subsystem/CrowdyAutoRegistry.h"
-#include "Subsystem/CrowdyPersistenceSubsystem.h"
 #include "Data/CrowdyMapProfile.h"
 #include "Replication/Subsystems/CrowdyActorManager.h"
 #include "Utils/CrowdySDKDeveloperSettings.h"
@@ -66,7 +65,6 @@ void UCrowdySDKSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	GameSession            = Collection.InitializeDependency<UCrowdyGameSession>();
 	WorkerThreadsSubsystem = Collection.InitializeDependency<UCrowdyWorkerThreadsSubsystem>();
 	UdpSubsystem           = Collection.InitializeDependency<UCrowdyUDPSubsystem>();
-	PersistenceSubsystem   = Collection.InitializeDependency<UCrowdyPersistenceSubsystem>();
 	Collection.InitializeDependency<UCrowdyAvatars>();
 	Collection.InitializeDependency<UCrowdyTeams>();
 	Collection.InitializeDependency<UCrowdyChannels>();
@@ -151,9 +149,6 @@ void UCrowdySDKSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 		BindVoiceChat(VoiceChat);
 	}
 
-	// Create anything that may depend on world/online/sockets
-	PersistenceSubsystem->InitialSetup(GetGameInstance()->GetSubsystem<UCrowdySDKBridgeSubsystem>(), GameSession);
-	
 	auto LogNull = [](const TCHAR* Name)
 	{
 		UE_LOG(LogCrowdySDK, Error, TEXT("%s is null or invalid"), Name);

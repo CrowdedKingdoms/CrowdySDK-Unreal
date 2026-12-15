@@ -19,11 +19,6 @@ namespace CrowdyMetaKeys
 	// extension's ApplyReplicatedMeta) so TFieldIterator/the router find it.
 	CROWDYREPLICATION_API extern const FName CrowdyEvent;
 
-	// Key-only UUserDefinedStruct metadata tags. These are inclusive flags
-	// and can coexist with each other.
-	CROWDYREPLICATION_API extern const FName CrowdyPersistent;
-	CROWDYREPLICATION_API extern const FName CrowdySingleton;
-
 	// Stamped onto the generated UClass during Blueprint compilation when the
 	// class's component list contains a UCrowdyEntityComponent. Fast path for a
 	// class that was compiled in this process: at runtime UCrowdyAutoRegistry falls

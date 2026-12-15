@@ -56,7 +56,7 @@ public:
 		Conflicts.Reset();
 	}
 
-	// Safe to call multiple times; duplicates are silently ignored.
+	// Safe to call multiple times; duplicates are silently ignored. A struct with a field the wire cannot carry is refused, with an error naming it.
 	void RegisterStruct(UScriptStruct* Struct, FCrowdyTypeID TypeID);
 
 	// Registrations refused because another struct already held the TypeID. The

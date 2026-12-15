@@ -411,6 +411,22 @@ struct FleetSessionResponse {
   }
 };
 
+/// Where one ticket stands in the sign-in line (PortalAPI::signInQueue; 0.99.0, Application
+/// API v2.99.0).
+struct SignInQueuePlace {
+  /// How many are ahead of this sign-in. 0 when its turn has come, and for an expired ticket.
+  std::int64_t place = 0;
+  /// The platform's estimate, now, of the wait until this sign-in's turn, in milliseconds.
+  std::int64_t estimatedWaitMs = 0;
+  /// The turn has come: try the sign-in now, with the ticket. A turn is kept for a short
+  /// time, so try without delay.
+  bool ready = false;
+  /// The ticket is no longer good: it was used, its turn passed, the sign-in holds a newer
+  /// ticket, or the string is no ticket. Sign in without it; a new one is handed out if
+  /// there is still a wait.
+  bool expired = false;
+};
+
 /// One player's entry in PlayerChanges (FleetSessionsAPI::playerChanges; 0.98.0,
 /// Application API v2.97.0): when each thing a game server keeps about the player last
 /// changed in the app. A time is empty until that thing first changes.

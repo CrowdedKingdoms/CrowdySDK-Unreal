@@ -7,12 +7,23 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Dom/JsonObject.h"
+#include "Utils/CrowdySDKDeveloperSettings.h"
 
 namespace
 {
 	// Scope value written for a legacy bare-token file (no JSON record): org token, matching the
 	// pre-record restore behaviour. Kept in sync with ECrowdyStudioAuthScope::OrgToken.
 	constexpr int32 LegacyScope = 2;
+
+	FString CurrentBackend()
+	{
+		FString Backend = GetDefault<UCrowdySDKDeveloperSettings>()->GetDiscoveryUrl().TrimStartAndEnd().ToLower();
+		while (Backend.RemoveFromEnd(TEXT("/")))
+		{
+		}
+		// An absent stamp means a record from an older SDK, so an unset address gets a stamp of its own.
+		return Backend.IsEmpty() ? TEXT("unset") : Backend;
+	}
 }
 
 FString FCrowdyTokenVault::GetCredentialFilePath()
@@ -27,6 +38,7 @@ bool FCrowdyTokenVault::Save(const FString& Token, int32 Scope, int64 UserId)
 	Record->SetNumberField(TEXT("scope"), Scope);
 	// userId is a BigInt on the wire; store it as a string so no precision is lost round-tripping it.
 	Record->SetStringField(TEXT("userId"), FString::Printf(TEXT("%lld"), UserId));
+	Record->SetStringField(TEXT("backend"), CurrentBackend());
 
 	FString Serialized;
 	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Serialized);
@@ -51,6 +63,11 @@ bool FCrowdyTokenVault::Load(FString& OutToken, int32& OutScope, int64& OutUserI
 		FString Token;
 		if (Record->TryGetStringField(TEXT("token"), Token) && !Token.IsEmpty())
 		{
+			FString Backend;
+			if (Record->TryGetStringField(TEXT("backend"), Backend) && !Backend.IsEmpty() && Backend != CurrentBackend())
+			{
+				return false;
+			}
 			OutToken = Token;
 			OutScope = static_cast<int32>(Record->GetNumberField(TEXT("scope")));
 			FString UserIdStr;

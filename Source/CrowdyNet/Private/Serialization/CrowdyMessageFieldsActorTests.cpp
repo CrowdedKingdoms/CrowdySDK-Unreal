@@ -411,7 +411,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyMessageFieldsSingleActorNotificationAcce
 	"CrowdySDK.Wire.FieldsFSingleActorNotification.AcceptNoEnvelope", CrowdyMessageFieldsActorTestFlags)
 bool FCrowdyMessageFieldsSingleActorNotificationAcceptNoEnvelopeTest::RunTest(const FString& Parameters)
 {
-	const TArray<uint8> State = { 0xFF, 0xFF }; // uint16 TypeID 0xFFFF, deliberately unregistered.
+	// The event header (sentinel, format version) then uint16 TypeID 0xFFFF, deliberately unregistered.
+	const TArray<uint8> State = { 0x00, 0x00, CROWDY_EVENT_FORMAT_VERSION, 0xFF, 0xFF };
 	const int32 StateSize = State.Num();
 
 	TArray<uint8> Data = BuildActorFieldsMetadata(42, 1, -1, 2, 4, 1, 0, ActorFieldsGoldenUuid);
@@ -464,7 +465,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyMessageFieldsSingleActorNotificationAcce
 	"CrowdySDK.Wire.FieldsFSingleActorNotification.AcceptWithEnvelope", CrowdyMessageFieldsActorTestFlags)
 bool FCrowdyMessageFieldsSingleActorNotificationAcceptWithEnvelopeTest::RunTest(const FString& Parameters)
 {
-	const TArray<uint8> State = { 0xFF, 0xFF };
+	const TArray<uint8> State = { 0x00, 0x00, CROWDY_EVENT_FORMAT_VERSION, 0xFF, 0xFF };
 	const int32 StateSize = State.Num();
 
 	TArray<uint8> Data = BuildActorFieldsMetadata(7, 0, 0, 0, 0, 0, 0, ActorFieldsGoldenUuid);

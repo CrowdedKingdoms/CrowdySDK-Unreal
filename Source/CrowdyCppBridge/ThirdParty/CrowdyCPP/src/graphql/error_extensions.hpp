@@ -63,6 +63,25 @@ inline GraphQLErrorDetail readGraphQLError(Json entry, std::string_view fallback
   detail.suspendedUntil = extensions["suspendedUntil"].asString();
   detail.blockedUntil = extensions["blockedUntil"].asString();
   detail.reason = extensions["reason"].asString();
+  // A place in the sign-in line (Application API v2.99.0). Each part is kept only when it is
+  // what it should be: the ticket is sent back, and the line's name may be shown.
+  const Json queue = extensions["queue"];
+  if (queue.isObject()) {
+    const Json ticket = queue["ticket"];
+    if (ticket.isString() && isQueueTicket(ticket.asString())) detail.queueTicket = ticket.asString();
+    const auto count = [](Json value) -> std::optional<std::int64_t> {
+      if (!value.isNumber()) return std::nullopt;
+      const double asked = value.asDouble();
+      if (!(asked >= 0)) return 0;  // a negative, or not a number
+      return asked >= 9.0e18 ? std::numeric_limits<std::int64_t>::max() : value.asInt64();
+    };
+    detail.queuePlace = count(queue["place"]);
+    detail.queueEstimatedWaitMs = count(queue["estimatedWaitMs"]);
+    const Json line = queue["line"];
+    if (line.isString() && isSignInLineName(line.asString())) detail.queueLine = line.asString();
+  }
+  const Json newChallenge = extensions["newChallenge"];
+  if (newChallenge.isBool()) detail.newChallenge = newChallenge.asBool();
   detail.requiredMicrousd = extensions["requiredMicrousd"].asString();
   detail.spendableMicrousd = extensions["spendableMicrousd"].asString();
   detail.country = extensions["country"].asString();

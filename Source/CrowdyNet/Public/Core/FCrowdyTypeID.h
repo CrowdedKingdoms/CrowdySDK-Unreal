@@ -24,7 +24,13 @@ static constexpr FCrowdyTypeID CROWDY_ACTOR_STATE_SENTINEL = CROWDY_INVALID_TYPE
 // refuses a version it does not know before reading any of the body, which is the one rejection this
 // path is allowed to make: everything downstream tolerates a peer a version apart on purpose, and that
 // tolerance cannot tell an appended field from a moved one.
-static constexpr uint8 CROWDY_ACTOR_STATE_FORMAT_VERSION = 1;
+static constexpr uint8 CROWDY_ACTOR_STATE_FORMAT_VERSION = 2;
+
+// An event frame leads with this sentinel and a format version, so a peer on another format refuses it
+// instead of reading its body. An earlier build reads the sentinel as a type id it does not know.
+static constexpr FCrowdyTypeID CROWDY_EVENT_SENTINEL = CROWDY_INVALID_TYPE_ID;
+static constexpr uint8 CROWDY_EVENT_FORMAT_VERSION = 1;
+static constexpr int32 CROWDY_EVENT_HEADER_BYTES = sizeof(FCrowdyTypeID) + sizeof(uint8) + sizeof(FCrowdyTypeID);
 
 enum class ECrowdyCategory: uint8
 {

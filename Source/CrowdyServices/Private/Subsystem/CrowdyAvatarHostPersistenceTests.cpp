@@ -19,11 +19,9 @@
 #include "Queries/Data/Avatar/Types/FCrowdyAppAvatarState.h"
 #include "Queries/Data/Avatar/Types/FCrowdyAvatar.h"
 #include "Queries/Data/Avatar/Types/FCrowdyAvatarError.h"
-#include "Subsystem/CrowdyPersistenceSubsystem.h"
-#include "UObject/ObjectRedirector.h"
 #include "UObject/Package.h"
 
-// Avatars and the persistence pull no longer carry their own GraphQL text: they name an operation and let
+// Avatars no longer carry their own GraphQL text: they name an operation and let
 // FCrowdyCppClient::RunOp resolve it against the vendored CrowdyCPP generated tables. This file pins what that swap
 // made load-bearing: that every operation name still resolves, and that the answers are read the way the generated
 // documents actually shape them.
@@ -42,7 +40,7 @@ namespace
 		const TCHAR* OperationName;
 	};
 
-	// Every operation UCrowdyAvatars and the persistence pull issue.
+	// Every operation UCrowdyAvatars issues.
 	const FRoutedOperation kRoutedOperations[] =
 	{
 		{ ECrowdyCppApiDomain::Avatars, TEXT("MyAvatars") },
@@ -55,14 +53,7 @@ namespace
 		{ ECrowdyCppApiDomain::Avatars, TEXT("DeleteAvatar") },
 		{ ECrowdyCppApiDomain::Avatars, TEXT("UpdateAvatarState") },
 		{ ECrowdyCppApiDomain::Avatars, TEXT("UpdateAvatarAppState") },
-
-		{ ECrowdyCppApiDomain::Chunks,  TEXT("GetVoxelList") },
 	};
-
-	FString EncodeState(const TArray<uint8>& Bytes)
-	{
-		return FBase64::Encode(Bytes);
-	}
 }
 
 // A vendored bump that renames or drops one of these must fail here rather than the first time a player presses the
@@ -94,7 +85,6 @@ bool FCrowdyAvatarHostPersistenceUnknownOperationFailsTest::RunTest(const FStrin
 	const FRoutedOperation Bogus[] =
 	{
 		{ ECrowdyCppApiDomain::Avatars, TEXT("ThisAvatarOperationDoesNotExist") },
-		{ ECrowdyCppApiDomain::Chunks,  TEXT("ThisChunkOperationDoesNotExist") },
 	};
 
 	for (const FRoutedOperation& Op : Bogus)
@@ -287,7 +277,7 @@ bool FCrowdyAvatarAppStateNoStateGivesBlueprintDefaultsTest::RunTest(const FStri
 
 	// A latent node's output is a struct-typed slot; a host struct holding one stands in for the Blueprint frame.
 	TStrongObjectPtr<UScriptStruct> Host(NewObject<UScriptStruct>(GetTransientPackage()));
-	FStructProperty* Slot = new FStructProperty(Host.Get(), TEXT("Out"), RF_NoFlags);
+	FStructProperty* Slot = new FStructProperty(Host.Get(), TEXT("Out"));
 	Slot->Struct = Progress.Get();
 	Host->AddCppProperty(Slot);
 	Host->Bind();
@@ -313,94 +303,6 @@ bool FCrowdyAvatarAppStateNoStateGivesBlueprintDefaultsTest::RunTest(const FStri
 	return true;
 }
 #endif
-
-// The persistence pull reads one chunk per struct type and one voxel per instance. Telling "read and empty" apart
-// from "not read at all" is what decides whether a waiting Pull State node reports an empty slot or a failure.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyPersistenceVoxelChunkReadTest,
-	"CrowdySDK.CrowdyServices.PersistenceVoxelChunkRead", ServiceTestFlags)
-bool FCrowdyPersistenceVoxelChunkReadTest::RunTest(const FString& Parameters)
-{
-	const TArray<uint8> SlotSeven = { 1, 2, 3, 4 };
-	const TArray<uint8> Singleton = { 9 };
-
-	// Every row carrying this is one whose slot cannot be read. None of them may reach a slot, and slot 0 in
-	// particular: that is the singleton row, so a row that fell through to it would answer every singleton pull
-	// with an unrelated instance's bytes.
-	const TArray<uint8> Poison = { 0xDE, 0xAD };
-
-	const FString Payload = FString::Printf(TEXT(
-		R"({ "getVoxelList": { "coordinates": { "x": "12", "y": "0", "z": "0" }, "voxels": [
-			{ "location": { "x": "7", "y": "0", "z": "0" }, "voxelType": "12", "state": "%s" },
-			{ "location": { "x": "0", "y": "0", "z": "0" }, "voxelType": "12", "state": "%s" },
-			{ "location": { "x": "5", "y": "0", "z": "0" }, "voxelType": "12" },
-			{ "location": { "x": "6", "y": "0", "z": "0" }, "voxelType": "12", "state": "!!not base64!!" },
-			{ "location": { "y": "0", "z": "0" }, "voxelType": "12", "state": "%s" },
-			{ "location": { "x": null, "y": "0", "z": "0" }, "voxelType": "12", "state": "%s" },
-			{ "location": { "x": "40000", "y": "0", "z": "0" }, "voxelType": "12", "state": "%s" },
-			{ "voxelType": "12", "state": "%s" }
-		] } })"),
-		*EncodeState(SlotSeven), *EncodeState(Singleton),
-		*EncodeState(Poison), *EncodeState(Poison), *EncodeState(Poison), *EncodeState(Poison));
-
-	const CrowdyServiceApi::FVoxelChunkRead Read = CrowdyServiceApi::ReadVoxelChunk(MakeResult(Payload));
-
-	TestTrue(TEXT("the chunk was read"), Read.bRead);
-	TestEqual(TEXT("only the rows with a readable slot and a decodable state are kept"), Read.StateBySlot.Num(), 2);
-
-	if (const TArray<uint8>* Bytes = Read.StateBySlot.Find(7))
-	{
-		TestEqual(TEXT("an instance slot keeps its own bytes"), *Bytes, SlotSeven);
-	}
-	else
-	{
-		AddError(TEXT("slot 7 is missing from the read"));
-	}
-
-	// Slot 0 is how a singleton struct is stored, so it must survive alongside the hashed instance slots, and it
-	// must hold the row that actually claimed it rather than one whose slot could not be read.
-	if (const TArray<uint8>* Bytes = Read.StateBySlot.Find(0))
-	{
-		TestEqual(TEXT("the singleton slot keeps its own bytes"), *Bytes, Singleton);
-	}
-	else
-	{
-		AddError(TEXT("the singleton slot is missing from the read"));
-	}
-
-	// An out-of-range slot must be refused rather than truncated into a real one: 40000 wraps to a valid int16
-	// that names a live instance.
-	TestFalse(TEXT("an out-of-range slot does not wrap onto a real one"),
-		Read.StateBySlot.Contains(static_cast<int16>(40000)));
-
-	const CrowdyServiceApi::FVoxelChunkRead Empty =
-		CrowdyServiceApi::ReadVoxelChunk(MakeResult(TEXT(R"({ "getVoxelList": { "voxels": [] } })")));
-	TestTrue(TEXT("a chunk with nothing stored still counts as read"), Empty.bRead);
-	TestEqual(TEXT("and holds no state"), Empty.StateBySlot.Num(), 0);
-
-	const CrowdyServiceApi::FVoxelChunkRead Unread = CrowdyServiceApi::ReadVoxelChunk(MakeCanceledResult());
-	TestFalse(TEXT("a call that never landed is not a read"), Unread.bRead);
-
-	const CrowdyServiceApi::FVoxelChunkRead NullList =
-		CrowdyServiceApi::ReadVoxelChunk(MakeResult(TEXT(R"({ "getVoxelList": null })")));
-	TestFalse(TEXT("a null chunk is not a read"), NullList.bRead);
-
-	// An answer whose voxels field is missing has not said the chunk is empty. Reporting it as read would tell a
-	// caller its slot is empty, and the normal response to that is to write defaults over state it never saw.
-	const CrowdyServiceApi::FVoxelChunkRead NoList =
-		CrowdyServiceApi::ReadVoxelChunk(MakeResult(TEXT(R"({ "getVoxelList": { "coordinates": { "x": "12" } } })")));
-	TestFalse(TEXT("a chunk with no voxels field is not a read"), NoList.bRead);
-
-	// A blob larger than any push could have produced is refused rather than handed to a struct deserializer.
-	TArray<uint8> Oversized;
-	Oversized.SetNumZeroed(CrowdyServiceApi::MaxVoxelStateBytes + 1);
-	const CrowdyServiceApi::FVoxelChunkRead TooBig = CrowdyServiceApi::ReadVoxelChunk(MakeResult(FString::Printf(
-		TEXT(R"({ "getVoxelList": { "voxels": [ { "location": { "x": "3" }, "state": "%s" } ] } })"),
-		*EncodeState(Oversized))));
-	TestTrue(TEXT("the oversized answer still counts as read"), TooBig.bRead);
-	TestEqual(TEXT("but the oversized blob is refused"), TooBig.StateBySlot.Num(), 0);
-
-	return true;
-}
 
 // The generated documents take a single input wrapper where the hand-written queries passed flat scalars, and every
 // id is a BigInt the API wants as a string. Getting either wrong is rejected by the server rather than by the
@@ -447,32 +349,6 @@ bool FCrowdyAvatarVariableShapeTest::RunTest(const FString& Parameters)
 	// A public-only update must not name privateState at all: naming it with an empty value would clear it.
 	TestTrue(TEXT("a public-only update carries publicState"), (*StateWrapped)->HasField(TEXT("publicState")));
 	TestFalse(TEXT("and leaves privateState unnamed"), (*StateWrapped)->HasField(TEXT("privateState")));
-
-	return true;
-}
-
-// A level-placed actor is stored under its path, and a PIE world prefixes that path where a packaged build does not.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyPersistenceInstanceKeyStripsPIEPrefixTest,
-	"CrowdySDK.CrowdyServices.PersistenceInstanceKeyStripsPIEPrefix", ServiceTestFlags)
-bool FCrowdyPersistenceInstanceKeyStripsPIEPrefixTest::RunTest(const FString& Parameters)
-{
-	UPackage* PlainPackage = CreatePackage(TEXT("/Temp/PersistKeyMap"));
-	UPackage* PIEPackage = CreatePackage(TEXT("/Temp/UEDPIE_0_PersistKeyMap"));
-	if (!TestNotNull(TEXT("both packages exist"), PlainPackage) || !TestNotNull(TEXT("both packages exist"), PIEPackage))
-	{
-		return false;
-	}
-
-	const FName SubjectName = MakeUniqueObjectName(PlainPackage, UObjectRedirector::StaticClass(), TEXT("Subject"));
-	const UObject* Plain = NewObject<UObjectRedirector>(PlainPackage, SubjectName, RF_Transient);
-	const UObject* InPIE = NewObject<UObjectRedirector>(PIEPackage, SubjectName, RF_Transient);
-
-	const FString PlainKey = UCrowdyPersistenceSubsystem::DeriveInstanceKey(Plain);
-	const FString PIEKey = UCrowdyPersistenceSubsystem::DeriveInstanceKey(InPIE);
-
-	TestTrue(TEXT("the PIE object really has a PIE path"), InPIE->GetPathName().Contains(TEXT("UEDPIE_0_")));
-	TestEqual(TEXT("the plain path is the key"), PlainKey, Plain->GetPathName());
-	TestEqual(TEXT("a PIE path and the plain path derive the same key"), PIEKey, PlainKey);
 
 	return true;
 }

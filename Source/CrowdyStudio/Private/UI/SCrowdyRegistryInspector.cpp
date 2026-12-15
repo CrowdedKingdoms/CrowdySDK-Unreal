@@ -22,10 +22,7 @@
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SNullWidget.h"
-#include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
-#include "Widgets/Views/SListView.h"
-#include "Widgets/Views/STableRow.h"
 
 #define LOCTEXT_NAMESPACE "CrowdyStudio"
 
@@ -208,45 +205,6 @@ void SCrowdyRegistryInspector::Construct(const FArguments& InArgs)
 			];
 	};
 
-	// One struct list section as a card: a bound title header over a bounded, scrolling list with an
-	// empty-state shown when there are no entries.
-	auto StructCard = [this](const TCHAR* Icon, TAttribute<FText> Title,
-		TSharedPtr<SListView<TSharedPtr<FString>>>& OutList, TArray<TSharedPtr<FString>>* Source,
-		const FText& EmptyMessage) -> TSharedRef<SWidget>
-	{
-		return CrowdyStudioWidgets::Card(
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
-				[ CrowdyStudioWidgets::Icon(Icon, 16.0f, FSlateColor(FCrowdyStudioStyle::TextSecondary())) ]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-				[ SNew(STextBlock).Text(Title).TextStyle(&FCrowdyStudioStyle::Get(), "Crowdy.Text.Heading") ]
-			]
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SBox).MaxDesiredHeight(120.0f)
-				[
-					SNew(SOverlay)
-					+ SOverlay::Slot()
-					[
-						SAssignNew(OutList, SListView<TSharedPtr<FString>>)
-						.ListItemsSource(Source)
-						.OnGenerateRow(this, &SCrowdyRegistryInspector::OnGenerateStructRow)
-						.SelectionMode(ESelectionMode::None)
-					]
-					+ SOverlay::Slot()
-					[
-						SNew(SBox)
-						.Visibility_Lambda([Source]() { return Source->Num() == 0 ? EVisibility::Visible : EVisibility::Collapsed; })
-						[ CrowdyStudioWidgets::EmptyState(TEXT("cube"), EmptyMessage) ]
-					]
-				]
-			],
-			FMargin(14.0f, 12.0f));
-	};
-
 	ChildSlot
 	[
 		SNew(SVerticalBox)
@@ -334,26 +292,6 @@ void SCrowdyRegistryInspector::Construct(const FArguments& InArgs)
 			[ StatPill(TAttribute<FText>::CreateLambda([this]() { return FText::Format(LOCTEXT("FnStat", "{0} functions"), FText::AsNumber(AllRpcRows.Num())); }), FCrowdyStudioStyle::TextSecondary()) ]
 			+ SHorizontalBox::Slot().AutoWidth()
 			[ StatPill(TAttribute<FText>::CreateLambda([this]() { return FText::Format(LOCTEXT("RepStat", "{0} rep props"), FText::AsNumber(AllRepRows.Num())); }), FCrowdyStudioStyle::TextSecondary()) ]
-		]
-
-		// Persistent / singleton struct cards, side by side to save vertical space.
-		+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 14.0f)
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 5.0f, 0.0f)
-			[
-				StructCard(TEXT("cube"),
-					TAttribute<FText>::Create(TAttribute<FText>::FGetter::CreateSP(this, &SCrowdyRegistryInspector::GetPersistentTitle)),
-					PersistentStructListView, &PersistentStructItems,
-					LOCTEXT("NoPersistent", "No persistent structs."))
-			]
-			+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(5.0f, 0.0f, 0.0f, 0.0f)
-			[
-				StructCard(TEXT("cube"),
-					TAttribute<FText>::Create(TAttribute<FText>::FGetter::CreateSP(this, &SCrowdyRegistryInspector::GetSingletonTitle)),
-					SingletonStructListView, &SingletonStructItems,
-					LOCTEXT("NoSingleton", "No singleton structs."))
-			]
 		]
 
 		// Search filter + Cards/Table view toggle.
@@ -452,8 +390,6 @@ void SCrowdyRegistryInspector::RefreshData()
 {
 	AllRpcRows.Reset();
 	AllRepRows.Reset();
-	PersistentStructItems.Reset();
-	SingletonStructItems.Reset();
 
 	const UCrowdyBakedRegistry* Registry = UCrowdyBakedRegistry::Get();
 	bResolved = (Registry != nullptr);
@@ -469,8 +405,6 @@ void SCrowdyRegistryInspector::RefreshData()
 		const TArray<FCrowdyBakedRpcFunction> RpcFunctions = Registry->RpcFunctions;
 		const TArray<FCrowdyBakedRepProperty> RepProperties = Registry->RepProperties;
 		const TArray<FCrowdyBakedRepLayoutHash> RepLayoutHashes = Registry->RepLayoutHashes;
-		const TArray<FSoftObjectPath> PersistentStructs = Registry->PersistentStructs;
-		const TArray<FSoftObjectPath> SingletonStructs = Registry->SingletonStructs;
 
 		for (const FCrowdyBakedRpcFunction& Fn : RpcFunctions)
 		{
@@ -555,15 +489,6 @@ void SCrowdyRegistryInspector::RefreshData()
 		{
 			return A->ClassPath != B->ClassPath ? A->ClassPath < B->ClassPath : A->LayoutOrder < B->LayoutOrder;
 		});
-
-		for (const FSoftObjectPath& Path : PersistentStructs)
-		{
-			PersistentStructItems.Add(MakeShared<FString>(Path.ToString()));
-		}
-		for (const FSoftObjectPath& Path : SingletonStructs)
-		{
-			SingletonStructItems.Add(MakeShared<FString>(Path.ToString()));
-		}
 	}
 
 	// Distinct classes across both member kinds, for the summary pill.
@@ -573,9 +498,6 @@ void SCrowdyRegistryInspector::RefreshData()
 	NumClasses = ClassPaths.Num();
 
 	RebuildContent();
-
-	if (PersistentStructListView.IsValid()) PersistentStructListView->RequestListRefresh();
-	if (SingletonStructListView.IsValid())  SingletonStructListView->RequestListRefresh();
 }
 
 TArray<FCrowdyClassGroupPtr> SCrowdyRegistryInspector::BuildFilteredGroups() const
@@ -1112,23 +1034,6 @@ TSharedRef<SWidget> SCrowdyRegistryInspector::MakeTableRepRow(const FCrowdyRepPr
 	return MakeTableRowSkeleton(Kind, Name, Detail, Flags, Id);
 }
 
-TSharedRef<ITableRow> SCrowdyRegistryInspector::OnGenerateStructRow(
-	TSharedPtr<FString> Item, const TSharedRef<STableViewBase>& OwnerTable)
-{
-	const FString Path = Item.IsValid() ? *Item : FString();
-	return SNew(STableRow<TSharedPtr<FString>>, OwnerTable)
-		.Style(&FCrowdyStudioStyle::Get(), "Crowdy.TableRow")
-		[
-			SNew(SBox).Padding(FMargin(8.0f, 3.0f))
-			[
-				SNew(STextBlock)
-				.Text(FText::FromString(ShortName(Path)))
-				.ToolTipText(FText::FromString(Path))
-				.TextStyle(&FCrowdyStudioStyle::Get(), "Crowdy.Text.Body")
-			]
-		];
-}
-
 FText SCrowdyRegistryInspector::GetStatusText() const
 {
 	if (!bResolved)
@@ -1136,18 +1041,6 @@ FText SCrowdyRegistryInspector::GetStatusText() const
 		return LOCTEXT("StatusNone", "No baked registry asset found - click Rebuild to create it.");
 	}
 	return FText::Format(LOCTEXT("StatusFmt", "Asset: {0}"), FText::FromString(ResolvedAssetPath));
-}
-
-FText SCrowdyRegistryInspector::GetPersistentTitle() const
-{
-	return FText::Format(LOCTEXT("PersistentTitle", "Persistent Structs ({0})"),
-		FText::AsNumber(PersistentStructItems.Num()));
-}
-
-FText SCrowdyRegistryInspector::GetSingletonTitle() const
-{
-	return FText::Format(LOCTEXT("SingletonTitle", "Singleton Structs ({0})"),
-		FText::AsNumber(SingletonStructItems.Num()));
 }
 
 #undef LOCTEXT_NAMESPACE

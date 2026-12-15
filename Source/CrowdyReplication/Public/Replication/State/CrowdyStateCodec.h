@@ -14,13 +14,13 @@ struct FCrowdyStateDelta;
 // misparsing. Separate from CrowdyRpcParamBlobVersion: the two blobs share the persistent-archive value
 // encoding but not the selector/keyframe framing, so they version independently.
 //
-// Version 2 carries an enum leaf as its underlying integer instead of its entry name (see
-// EnumValueProperty in the .cpp). That is a value-framing change and nothing else, so it moves this
+// Version 2 carries an enum leaf as its underlying integer instead of its entry name. That is a value-framing change and nothing else, so it moves this
 // version and NOT the layout hash: the hash is computed from a type's canonical name, which is unchanged,
 // and moving it would drag every RPC function id with it for a difference the RPC plane does not have.
 // A version-1 peer and a version-2 peer therefore drop each other's deltas here rather than reading a
 // length-prefixed string as an integer.
-inline constexpr uint8 CrowdyStateBlobVersion = 2;
+// Version 3 writes values through the SDK's own field plans, tags by name included.
+inline constexpr uint8 CrowdyStateBlobVersion = 3;
 
 // Payload-kind tag prefixed to a CrowdyState channel payload (EncodeChannelStateDelta) so
 // UCrowdyChannels::ForwardChannelRpc can discriminate it from an RPC channel payload by peeking the first
@@ -116,11 +116,9 @@ private:
  *   - SelectorMode 0 (bitmask): ceil(N/8) bytes, LSB-first, bit i set == layout index i present.
  *   - SelectorMode 1 (index-list): a varint count, then that many STRICTLY-ASCENDING varint layout
  *     indices. The encoder picks whichever selector is smaller for the given dirty set.
- * Present values follow in ascending layout-index order, one per present index, byte-identical to the
- * RPC/event value encoding (FProperty::SerializeItem on a persistent archive)  except an
- * FStructProperty whose struct has a native net serializer, which is carried as a length-prefixed
- * NetSerializeItem sub-blob (quantization). Encode and decode branch on the same net-serialized test so
- * the framing always matches.
+ * Present values follow in ascending layout-index order, one per present index, written by the layout's
+ * wire plan (the RPC/event value encoding, with enums by value), except an engine struct with a native
+ * net serializer, which is carried as a length-prefixed NetSerializeItem sub-blob (quantization).
  *
  * This is the codec layer only: no networking, dispatch, dirty-tracking, or shadow diffing.
  */

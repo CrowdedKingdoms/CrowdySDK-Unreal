@@ -8,6 +8,9 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Kismet/GameplayStatics.h"
+#include "Security/FCrowdySecretFile.h"
+#include "Subsystem/Data/CrowdyAuthSaveGame.h"
 #include "Subsystem/CrowdyAuthDevCommands.h"
 #include "Subsystem/CrowdyAuthentication.h"
 #include "Subsystem/CrowdyGameSession.h"
@@ -862,6 +865,128 @@ bool FCrowdyAuthCancelSignInKeepsTheSavedSessionTest::RunTest(const FString& Par
 		Rig.Listener->FlowErrors.Num() == 1 && Rig.Listener->FlowErrors[0] == TEXT("Sign-in cancelled."));
 	TestTrue(TEXT("the restore's session stays installed, so a later Logout can end it on the server"),
 		Rig.Session->GetSessionToken().Equals(TEXT("session-new"), ESearchCase::CaseSensitive));
+
+	Rig.Auth->ClearSavedSession();
+	return true;
+}
+
+namespace
+{
+	/** Points the developer settings at a custom backend for its lifetime, then restores them. */
+	struct FBackendSettingScope
+	{
+		UCrowdySDKDeveloperSettings* Settings = GetMutableDefault<UCrowdySDKDeveloperSettings>();
+		ECrowdyEnvironment PreviousEnvironment = Settings->Environment;
+		FString PreviousDiscoveryUrl = Settings->DiscoveryUrl;
+
+		explicit FBackendSettingScope(const TCHAR* Url)
+		{
+			Settings->Environment = ECrowdyEnvironment::Custom;
+			Settings->DiscoveryUrl = Url;
+		}
+
+		~FBackendSettingScope()
+		{
+			Settings->Environment = PreviousEnvironment;
+			Settings->DiscoveryUrl = PreviousDiscoveryUrl;
+		}
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAuthSavedSessionRefusedOnBackendMismatchTest,
+	"CrowdySDK.Auth.SavedSessionRefusedOnBackendMismatch", ConsentTestFlags)
+
+bool FCrowdyAuthSavedSessionRefusedOnBackendMismatchTest::RunTest(const FString& Parameters)
+{
+	FConsentRig Rig(0, false);
+	if (!TestTrue(TEXT("the scripted client was built"), Rig.Client.IsValid()))
+	{
+		return false;
+	}
+	const FAppIdSettingScope NoDiscovery(0);
+	Rig.Auth->SetInstanceSuffixForTest(TEXT(".autotest-backend-mismatch"));
+
+	TArray<TPair<int32, FString>> SignIn;
+	SignIn.Emplace(200, FString(PasswordSignInAnswer));
+	SignInWithPassword(Rig, MoveTemp(SignIn));
+	Rig.Drain();
+	if (!TestTrue(TEXT("the sign-in saved its session"), Rig.Auth->HasSavedSession()))
+	{
+		return false;
+	}
+	Rig.Session->SetGameToken(FString());
+
+	{
+		const FString SameBackend = GetDefault<UCrowdySDKDeveloperSettings>()->GetDiscoveryUrl().ToUpper() + TEXT("/ ");
+		const FBackendSettingScope SameWithSlash(*SameBackend);
+		TestTrue(TEXT("the same backend written with a trailing slash still offers the session"), Rig.Auth->HasSavedSession());
+	}
+
+	{
+		const FBackendSettingScope OtherBackend(TEXT("https://other-backend.test"));
+		TestFalse(TEXT("a session saved for another backend is not offered"), Rig.Auth->HasSavedSession());
+		TestFalse(TEXT("nor restored"), Rig.Auth->RestoreSession(FOnAuthSuccess(), FOnAuthError()));
+		TestEqual(TEXT("and no request is sent"), Rig.Client->NumPendingRequests(), 0);
+	}
+
+	TestTrue(TEXT("back on its own backend the session is accepted again"), Rig.Auth->HasSavedSession());
+	TArray<TPair<int32, FString>> Mint;
+	Mint.Emplace(200, FString(MintAnswer));
+	Rig.Client->SetTestResponseScript(MoveTemp(Mint));
+	TestTrue(TEXT("and restored"), Rig.Auth->RestoreSession(FOnAuthSuccess(), FOnAuthError()));
+	Rig.Drain();
+
+	Rig.Auth->ClearSavedSession();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyAuthUnstampedSavedSessionAcceptedTest,
+	"CrowdySDK.Auth.UnstampedSavedSessionAccepted", ConsentTestFlags)
+
+bool FCrowdyAuthUnstampedSavedSessionAcceptedTest::RunTest(const FString& Parameters)
+{
+	FConsentRig Rig(0, false);
+	if (!TestTrue(TEXT("the scripted client was built"), Rig.Client.IsValid()))
+	{
+		return false;
+	}
+	const FAppIdSettingScope NoDiscovery(0);
+	const FString Suffix = TEXT(".autotest-backend-unstamped");
+	Rig.Auth->SetInstanceSuffixForTest(Suffix);
+
+	UCrowdyAuthSaveGame* Old = Cast<UCrowdyAuthSaveGame>(UGameplayStatics::CreateSaveGameObject(UCrowdyAuthSaveGame::StaticClass()));
+	if (!TestNotNull(TEXT("a save object"), Old))
+	{
+		return false;
+	}
+	Old->SessionToken = TEXT("session-old");
+	Old->SessionGameTokenID = 41;
+	Old->UserID = 7781;
+	const FString VaultPath = FPaths::ProjectSavedDir() / FString::Printf(TEXT("CrowdySDK/session%s.bin"), *Suffix);
+	TArray<uint8> Blob;
+	if (!TestTrue(TEXT("the older save was written"),
+		UGameplayStatics::SaveGameToMemory(Old, Blob) && FCrowdySecretFile::SaveBytes(VaultPath, Blob)))
+	{
+		return false;
+	}
+
+	TestTrue(TEXT("a save without a backend is accepted"), Rig.Auth->HasSavedSession());
+
+	TArray<TPair<int32, FString>> Mint;
+	Mint.Emplace(200, FString(MintAnswer));
+	Rig.Client->SetTestResponseScript(MoveTemp(Mint));
+	Rig.Session->SetGameToken(FString());
+	TestTrue(TEXT("and restored"), Rig.Auth->RestoreSession(FOnAuthSuccess(), FOnAuthError()));
+	Rig.Drain();
+
+	TArray<uint8> Rewritten;
+	const UCrowdyAuthSaveGame* Stamped = FCrowdySecretFile::LoadBytes(VaultPath, Rewritten)
+		? Cast<UCrowdyAuthSaveGame>(UGameplayStatics::LoadGameFromMemory(Rewritten)) : nullptr;
+	if (TestNotNull(TEXT("the restore re-saved the vault"), Stamped))
+	{
+		TestEqual(TEXT("stamped with the current backend"), Stamped->Backend,
+			GetDefault<UCrowdySDKDeveloperSettings>()->GetDiscoveryUrl().ToLower());
+	}
 
 	Rig.Auth->ClearSavedSession();
 	return true;

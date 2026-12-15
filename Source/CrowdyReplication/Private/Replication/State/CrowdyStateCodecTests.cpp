@@ -2,11 +2,14 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Core/CrowdyCategory/FCrowdyTypeIDGenerator.h"
 #include "CrowdyReplicationLog.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
 #include "Replication/State/CrowdyStateCodec.h"
+#include "Replication/State/CrowdyStateWireTestTypes.h"
 #include "Replication/State/FCrowdyRepLayout.h"
+#include "Utils/CrowdyPodCopyPlan.h"
 #include "Subsystem/CrowdyStateHeartbeatAdvisoryTestTypes.h"
 #include "UObject/Class.h"
 #include "UObject/UnrealType.h"
@@ -476,13 +479,11 @@ bool FCrowdyStateCodecForgedStringLengthDropsTest::RunTest(const FString& Parame
 	Dest->RepString = TEXT("untouched");
 	TArray<int32> Changed;
 
-	// The bounded reader pins ArMaxSerializeSize so the engine's FString load guard rejects the forged
-	// length before any allocation. That guard emits a LogCore Error ("String is too large"); an
-	// unhandled Error-level log fails the running automation test, so whitelist it here (0 = must fire >=1x).
-	AddExpectedError(TEXT("String is too large"), EAutomationExpectedErrorFlags::Contains, 0);
-
+	// The wire plan bounds the length by the bytes left before allocating, and says nothing at Error level:
+	// a forged packet is an ordinary event on an open network.
 	const bool bOk = FCrowdyStateCodec::Decode(Layout, Layout.LayoutHash, Forged, Dest, Changed);
 	TestFalse(TEXT("forged string length dropped, no giant allocation, no crash"), bOk);
+	TestEqual(TEXT("and the live value is untouched"), Dest->RepString, FString(TEXT("untouched")));
 	return true;
 }
 
@@ -861,58 +862,68 @@ bool FCrowdyStateCodecScratchMatchesUnscratchedTest::RunTest(const FString& Para
 	return true;
 }
 
-// A slot in a persistent scratch is returned to the property's default before each decode, so a value the
-// sender did not carry reads as the default and never as what the previous delta left in that slot.
-// FCrowdyStatePartialNetStruct carries its second member only while the first is positive, so the second
-// delta below says nothing about it: the value that lands must be 0, and the slot must therefore report no
-// change against a target that is already 0.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyStateCodecScratchSlotIsResetTest,
-	"CrowdySDK.State.DecodeScratchSlotIsResetBetweenDeltas", CrowdyStateCodecTestFlags)
-bool FCrowdyStateCodecScratchSlotIsResetTest::RunTest(const FString& Parameters)
+// A net-serialized struct from outside the engine is refused when the layout is built: its NetSerialize would
+// read forged bytes, and only the engine's own were written to. The fixture's struct carries its second member
+// only while the first is positive, the ordinary shape of a hand-written NetSerialize.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyStateCodecForeignNetSerializerRefusedTest,
+	"CrowdySDK.State.ForeignNetSerializerRefused", CrowdyStateCodecTestFlags)
+bool FCrowdyStateCodecForeignNetSerializerRefusedTest::RunTest(const FString& Parameters)
 {
+	AddExpectedErrorPlain(TEXT("is not the engine's own"), EAutomationExpectedErrorFlags::Contains, 1);
+
 	FCrowdyRepLayout Layout;
-	TestTrue(TEXT("layout built"),
-		FCrowdyStateLayoutBuilder::BuildLayout(UCrowdyStatePartialNetTarget::StaticClass(), Layout));
-	const int32 N = Layout.Properties.Num();
-	if (!TestEqual(TEXT("the fixture carries exactly one replicated property"), N, 1))
+	FCrowdyStateLayoutBuilder::BuildLayout(UCrowdyStatePartialNetTarget::StaticClass(), Layout);
+	TestEqual(TEXT("the property is omitted from the layout"), Layout.Properties.Num(), 0);
+
+	// The engine's own net-serialized structs still ride their NetSerialize.
+	const FStructProperty* Quantized = CastField<FStructProperty>(
+		UCrowdyStateCodecTarget::StaticClass()->FindPropertyByName(TEXT("RepRotator")));
+	FString Refusal;
+	TestTrue(TEXT("an engine struct is carried"), Quantized
+		&& CrowdyWirePlan::CanCarry(Quantized, ECrowdyWireForm::State, Refusal));
+	TestTrue(TEXT("with no refusal"), Refusal.IsEmpty());
+	return true;
+}
+
+// A gameplay tag is carried in CrowdyState by name; an instanced struct, whose NetSerialize would take its type
+// from the bytes, is refused there by name.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyStateCodecEngineNetSerializersTest,
+	"CrowdySDK.State.GameplayTagCarriedInstancedStructRefused", CrowdyStateCodecTestFlags)
+bool FCrowdyStateCodecEngineNetSerializersTest::RunTest(const FString& Parameters)
+{
+	const UScriptStruct* Types = FCrowdyStateWireTestTypes::StaticStruct();
+	const FProperty* Tag = Types->FindPropertyByName(TEXT("Tag"));
+	const FProperty* Instance = Types->FindPropertyByName(TEXT("Instance"));
+	if (!TestNotNull(TEXT("Tag exists"), Tag) || !TestNotNull(TEXT("Instance exists"), Instance))
 	{
 		return false;
 	}
 
-	FCrowdyStateDecodeScratch Scratch;
+	FString Refusal;
+	TestTrue(TEXT("a gameplay tag is carried in CrowdyState"), CrowdyWirePlan::CanCarry(Tag, ECrowdyWireForm::State, Refusal));
+	TestTrue(FString::Printf(TEXT("with no refusal (%s)"), *Refusal), Refusal.IsEmpty());
 
-	// First delta: Wire positive, so Conditional rides the wire and lands in the slot.
-	UCrowdyStatePartialNetTarget* FirstSource = NewObject<UCrowdyStatePartialNetTarget>();
-	FirstSource->RepPartial.Wire = 5;
-	FirstSource->RepPartial.Conditional = 7;
-	TArray<uint8> FirstBlob;
-	FCrowdyStateCodec::Encode(Layout, FirstSource, TBitArray<>(true, N), /*bKeyframe=*/true, FirstBlob);
+	Refusal.Reset();
+	TestFalse(TEXT("an instanced struct is not"), CrowdyWirePlan::CanCarry(Instance, ECrowdyWireForm::State, Refusal));
+	TestTrue(FString::Printf(TEXT("and the refusal names it (%s)"), *Refusal), Refusal.Contains(TEXT("Instance")));
 
-	UCrowdyStatePartialNetTarget* FirstDest = NewObject<UCrowdyStatePartialNetTarget>();
-	TArray<int32> FirstChanged;
-	TestTrue(TEXT("first delta decodes"),
-		FCrowdyStateCodec::Decode(Layout, Layout.LayoutHash, FirstBlob, FirstDest, FirstChanged,
-			/*OutPresentIndices=*/nullptr, &Scratch));
-	TestEqual(TEXT("first delta carried Wire"), FirstDest->RepPartial.Wire, 5);
-	TestEqual(TEXT("first delta carried Conditional"), FirstDest->RepPartial.Conditional, 7);
+	// A tag's NetSerialize makes any name the bytes spell, so a tag slot reads through the plan, which only finds names.
+	const FCrowdyWirePlanRef TagPlan = CrowdyWirePlan::FindForProperties(nullptr, 0, ECrowdyWireForm::State,
+		[Tag](TArray<const FProperty*>& Out) { Out.Add(Tag); });
+	TestTrue(TEXT("a tag slot reads through the plan, not the tag's NetSerialize"),
+		TagPlan.IsValid() && TagPlan->Roots.Num() == 1 && TagPlan->Roots[0].Key != INDEX_NONE);
 
-	// Second delta over the SAME scratch: Wire is zero, so Conditional is not carried at all.
-	UCrowdyStatePartialNetTarget* SecondSource = NewObject<UCrowdyStatePartialNetTarget>();
-	SecondSource->RepPartial.Wire = 0;
-	SecondSource->RepPartial.Conditional = 99;
-	TArray<uint8> SecondBlob;
-	FCrowdyStateCodec::Encode(Layout, SecondSource, TBitArray<>(true, N), /*bKeyframe=*/true, SecondBlob);
-
-	UCrowdyStatePartialNetTarget* SecondDest = NewObject<UCrowdyStatePartialNetTarget>();
-	TArray<int32> SecondChanged;
-	TestTrue(TEXT("second delta decodes"),
-		FCrowdyStateCodec::Decode(Layout, Layout.LayoutHash, SecondBlob, SecondDest, SecondChanged,
-			/*OutPresentIndices=*/nullptr, &Scratch));
-
-	TestEqual(TEXT("the uncarried member reads as the default, not as the previous delta's value"),
-		SecondDest->RepPartial.Conditional, 0);
-	TestEqual(TEXT("the carried member reads as sent"), SecondDest->RepPartial.Wire, 0);
-	TestEqual(TEXT("a delta equal to the target's own value reports no change"), SecondChanged.Num(), 0);
+	// A slot the engine's NetSerialize carries kept its bytes, so it keeps the spelling earlier layouts hashed.
+	const FProperty* Quantized = Types->FindPropertyByName(TEXT("Quantized"));
+	if (!TestNotNull(TEXT("Quantized exists"), Quantized))
+	{
+		return false;
+	}
+	FCrowdyRepProperty QuantizedSlot;
+	QuantizedSlot.Property = Quantized;
+	TestEqual(TEXT("a net-serialized slot hashes by its struct's path alone"),
+		FCrowdyStateLayoutBuilder::ComputeLayoutHash({ QuantizedSlot }),
+		FCrowdyTypeIDGenerator::GenerateFromString(TEXT("Quantized:/Script/Engine.Vector_NetQuantize")));
 	return true;
 }
 

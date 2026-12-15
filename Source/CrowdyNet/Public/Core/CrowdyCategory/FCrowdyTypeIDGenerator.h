@@ -40,7 +40,7 @@ struct FCrowdyTypeIDGenerator
 		return TypeID == CrowdyKitEvent::Emote;
 	}
 
-	// Maps a hash into 1..65535. Persistence and actor state key on this number, so it never changes.
+	// Maps a hash into 1..65535. Actor state keys on this number, so it never changes.
 	static constexpr FCrowdyTypeID TypeIDFromHash(const uint32 Hash)
 	{
 		return static_cast<FCrowdyTypeID>((Hash % 65535u) + 1u);

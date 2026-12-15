@@ -5,7 +5,5 @@
 namespace CrowdyMetaKeys
 {
 	const FName CrowdyEvent(TEXT("CrowdyEvent"));
-	const FName CrowdyPersistent(TEXT("CrowdyPersistent"));
-	const FName CrowdySingleton(TEXT("CrowdySingleton"));
 	const FName CrowdyEntity(TEXT("CrowdyEntity"));
 }

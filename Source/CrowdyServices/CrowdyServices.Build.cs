@@ -22,7 +22,6 @@ public class CrowdyServices : ModuleRules
 				"UMG",
 				"GameplayTags",
 				"DeveloperSettings",
-				"AssetRegistry",
 				"Json",
 				"JsonUtilities",
 				"Slate",

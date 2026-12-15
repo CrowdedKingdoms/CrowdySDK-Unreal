@@ -20,6 +20,7 @@ public class CrowdyReplication : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"CrowdyCppBridge",
+			"GameplayTags",
 			// IPluginManager, used by the vendored-version drift test to locate VENDOR.txt.
 			"Projects"
 		});

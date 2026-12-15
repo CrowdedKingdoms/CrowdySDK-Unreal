@@ -42,9 +42,10 @@ bool FCrowdyStateDiscoveryFindsAnnotatedTest::RunTest(const FString& Parameters)
 	// fixtures' errors (Occurrences 0 means one or more).
 	Registry->SetSweepIncludesTestFixturesForTest(true);
 	AddExpectedError(TEXT("object/interface/delegate reference"), EAutomationExpectedErrorFlags::Contains, 0);
-	AddExpectedError(TEXT("CrowdyState does not replicate containers"), EAutomationExpectedErrorFlags::Contains, 0);
+	AddExpectedError(TEXT("is a container; CrowdyState does not replicate containers"), EAutomationExpectedErrorFlags::Contains, 0);
 	AddExpectedError(TEXT("transitively contains a container"), EAutomationExpectedErrorFlags::Contains, 0);
 	AddExpectedError(TEXT("is a fixed-size array"), EAutomationExpectedErrorFlags::Contains, 0);
+	AddExpectedError(TEXT("is not the engine's own"), EAutomationExpectedErrorFlags::Contains, 0);
 	AddExpectedError(TEXT("also lives in its executor state struct"), EAutomationExpectedErrorFlags::Contains, 0);
 	AddExpectedError(TEXT("is not a valid CrowdyOnRep notify"), EAutomationExpectedErrorFlags::Contains, 0);
 

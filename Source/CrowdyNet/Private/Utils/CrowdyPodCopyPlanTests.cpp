@@ -736,9 +736,9 @@ bool FCrowdyPodCopyPlanEventStateUsesThePlanTest::RunTest(const FString& Paramet
 		return false;
 	}
 
-	// Under the property walk this would be the tag plus 8.
+	// Under the property walk this would be the header plus 8.
 	TestEqual(TEXT("the event body is the sentinel plan's width"), WrittenBytes,
-		static_cast<int32>(sizeof(FCrowdyTypeID) + sizeof(int32)));
+		CROWDY_EVENT_HEADER_BYTES + static_cast<int32>(sizeof(int32)));
 
 	if (!TestTrue(TEXT("the payload decodes"), bDecoded) || !TestNotNull(TEXT("as the registered struct"), Value))
 	{

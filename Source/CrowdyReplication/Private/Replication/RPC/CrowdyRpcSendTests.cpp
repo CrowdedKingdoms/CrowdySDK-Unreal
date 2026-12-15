@@ -15,7 +15,7 @@ namespace
 
 // A CrowdyEvent receiver is an ordinary reflected UFUNCTION carrying its routing in
 // metadata; CROWDY_EVENT only adds the call-site thunk. This confirms the receiver
-// reflects and its routing resolves to the values declared on the UFUNCTION — the
+// reflects and its routing resolves to the values declared on the UFUNCTION: the
 // front door cannot resolve or dispatch a call otherwise.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyRpcEventReceiverReflectedTest,
 	"CrowdySDK.RPC.EventReceiverReflected", CrowdyRpcSendTestFlags)

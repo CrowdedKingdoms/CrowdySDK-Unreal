@@ -28,11 +28,22 @@ class CancelToken {
  public:
   CancelToken() : state_(std::make_shared<std::atomic<bool>>(false)) {}
 
+  /// A child token that reports cancelled when either it or `parent` is
+  /// cancelled, without cancelling `parent` when the child is cancelled.
+  static CancelToken linked(const CancelToken& parent) {
+    CancelToken child;
+    child.parent_ = std::make_shared<CancelToken>(parent);
+    return child;
+  }
+
   void cancel() const noexcept { state_->store(true, std::memory_order_release); }
-  bool cancelled() const noexcept { return state_->load(std::memory_order_acquire); }
+  bool cancelled() const noexcept {
+    return state_->load(std::memory_order_acquire) || (parent_ && parent_->cancelled());
+  }
 
  private:
   std::shared_ptr<std::atomic<bool>> state_;
+  std::shared_ptr<const CancelToken> parent_;
 };
 
 }  // namespace crowdy::graphql

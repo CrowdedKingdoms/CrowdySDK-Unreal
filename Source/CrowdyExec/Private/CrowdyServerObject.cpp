@@ -13,6 +13,7 @@
 #include "Subsystem/CrowdyGameSession.h"
 #include "UObject/PropertyOptional.h"
 #include "UObject/UnrealType.h"
+#include "Utils/CrowdyNameBudget.h"
 
 namespace CrowdyServerObjectDetail
 {
@@ -292,7 +293,7 @@ namespace CrowdyServerObjectDetail
 	/** A Game Kit starter refuses with a code: Refused, but for the codes that mean an outcome a call already has. */
 	void ApplyKitRefusal(FCrowdyServerCallResult& Result, const FCrowdyNativeExecReply& Reply, const FString& Code, const FString& Function)
 	{
-		Result.Code = FName(*Code);
+		CrowdyNameBudget::TryMake(Code, Result.Code);
 		const bool bCooldown = Code.Equals(TEXT("cooldown"), ESearchCase::CaseSensitive);
 		const bool bUnavailable = Code.Equals(TEXT("unavailable"), ESearchCase::CaseSensitive);
 		Result.Outcome = bCooldown || Code.Equals(TEXT("forbidden"), ESearchCase::CaseSensitive) ? ECrowdyServerCallOutcome::Denied

@@ -1,52 +1,14 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Codec/CrowdyStructCodecInternal.h"
 #include "StructUtils/InstancedStruct.h"
 #include "Templates/Function.h"
 
-class FBoolProperty;
 class FProperty;
-struct FCrowdyExecLayout;
 class UCrowdyServerObjectDefinition;
-class UEnum;
 class UScriptStruct;
 class UStruct;
-
-enum class ECrowdyExecKind : uint8
-{
-	Bool,
-	Int8,
-	Int16,
-	Int32,
-	Int64,
-	UInt8,
-	UInt16,
-	UInt32,
-	UInt64,
-	Float,
-	Double,
-	String,
-	Name,
-	Enum,
-	Struct,
-	Array,
-	Set,
-	Map,
-	Optional,
-	Vector,
-	Vector2D,
-	IntPoint,
-	IntVector,
-	Rotator,
-	Quat,
-	LinearColor,
-	Color,
-	DateTime,
-	Timespan,
-	Guid,
-	GameplayTag,
-	SoftPath
-};
 
 /** Which watched-values message is being read: a full read of every watched value, or a change pushed by the server. */
 enum class ECrowdyExecStateMessage : uint8
@@ -151,12 +113,17 @@ namespace CrowdyExec
 	/** The longest record id or team the server keeps, in bytes. */
 	constexpr int32 MaxRecordIdBytes = 64;
 
-	constexpr int32 MaxDepth = 16;
-	constexpr int32 MaxElements = 4096;
-	constexpr int32 MaxStringBytes = 65535;
-	constexpr int32 MaxNameChars = 1023;
+	constexpr int32 MaxDepth = FCrowdyStructCodecLimits().MaxDepth;
+	constexpr int32 MaxElements = FCrowdyStructCodecLimits().MaxElements;
 	/** Elements of every array, set and map in one decoded message together; a map entry counts once. */
-	constexpr int32 MaxMessageElements = 65536;
+	constexpr int32 MaxMessageElements = FCrowdyStructCodecLimits().MaxMessageElements;
+
+	using CrowdyStructCodec::ClassifyProperty;
+	using CrowdyStructCodec::DisplayName;
+	using CrowdyStructCodec::GetPropertyEnum;
+	using CrowdyStructCodec::IsKeyKind;
+	using CrowdyStructCodec::IsTravellingProperty;
+	using CrowdyStructCodec::SafeText;
 
 	/** The longest a timer's Seconds or a function's Cooldown may be: 30 days. */
 	constexpr int32 MaxWaitSeconds = 2592000;
@@ -234,21 +201,6 @@ namespace CrowdyExec
 		return Text.Len() > Start;
 	}
 
-	/** Sorts a property into the kind it travels as, or says why it cannot travel. */
-	bool ClassifyProperty(const FProperty* Property, ECrowdyExecKind& OutKind, FString& OutRefusal);
-
-	/** Set elements and map keys must be one of these, so their order on the wire can be fixed. */
-	bool IsKeyKind(ECrowdyExecKind Kind);
-
-	/** Properties that exist in every build and so can travel; editor-only, deprecated and transient ones never do. */
-	CROWDYEXEC_API bool IsTravellingProperty(const FProperty* Property);
-
-	/** The enum a property of kind Enum reads through. */
-	const UEnum* GetPropertyEnum(const FProperty* Property);
-
-	/** A struct's name as its author wrote it, for messages. */
-	CROWDYEXEC_API FString DisplayName(const UStruct* Struct);
-
 	/** The characters a default server name keeps from an authored name: ASCII letters, digits and underscores. */
 	FString KeepNameCharacters(const FString& Authored);
 
@@ -285,9 +237,6 @@ namespace CrowdyExec
 	/** Resolves a definition's baked tables against the loaded structs. */
 	bool BuildLayout(const UCrowdyServerObjectDefinition& Definition, FCrowdyExecLayout& Out, FString& OutError);
 
-	/** Characters of new names that decoding may add to the name table, which never shrinks, in the whole process; past it a new name reads as None. */
-	constexpr int64 MaxNewNameChars = 1024 * 1024;
-
 	/** Reads only the epoch and seq of a read reply or state push, skipping the fields, so they can be checked before a decode. */
 	bool ReadStateHeader(TConstArrayView<uint8> Bytes, FCrowdyExecStateHeader& OutHeader, FString& OutError);
 
@@ -319,9 +268,6 @@ namespace CrowdyExec
 	/** Decodes a Game Kit answer into one variable of State, Variable, a property of the definition's State struct, starting from its default; on failure State is untouched. */
 	bool DecodeKitVariable(const UCrowdyServerObjectDefinition& Definition, const FProperty& Variable, TConstArrayView<uint8> Bytes, void* State, FString& OutError);
 
-	/** Server text made safe for one line: at most MaxChars characters, control and direction-override characters replaced, a cut marked. */
-	FString SafeText(const FString& Text, int32 MaxChars);
-
 	/** Whether Text is the platform's reason for ending a player's access: "access ended: <why>", or "access ended" alone. */
 	inline bool IsAccessEndedText(const FString& Text)
 	{
@@ -348,136 +294,6 @@ namespace CrowdyExec
 	}
 
 #if WITH_DEV_AUTOMATION_TESTS
-	/** Forgets which unknown enum names were reported, so a test sees every report again. */
-	void ResetUnknownEnumReportsForTest();
-
-	/** Sets how many characters of new names the process has spent, and warns again when it runs out; 0 restores the whole budget. */
-	void ResetNewNameBudgetForTest(int64 SpentChars = 0);
-
-	/** How many characters of new names the process has spent. */
-	int64 NewNameCharsSpentForTest();
+	using CrowdyStructCodec::ResetUnknownEnumReportsForTest;
 #endif
 }
-
-struct FCrowdyExecType
-{
-	const FProperty* Property = nullptr;
-	ECrowdyExecKind Kind = ECrowdyExecKind::Bool;
-	/** The nested struct's or the enum's index in the layout. */
-	int32 Target = INDEX_NONE;
-	/** The element, key, or optional value type. */
-	int32 Inner = INDEX_NONE;
-	/** A map's value type. */
-	int32 Value = INDEX_NONE;
-};
-
-struct FCrowdyExecField
-{
-	FString Name;
-	TArray<uint8> Key;
-	int32 Type = INDEX_NONE;
-	bool bWatched = false;
-	/** Sent only to the record's owner or team, for a type that holds a record per entity. */
-	bool bRestricted = false;
-	/** The struct's bool that says whether this field arrived with a value, when it pairs one; null otherwise. */
-	const FBoolProperty* Presence = nullptr;
-};
-
-struct FCrowdyExecStruct
-{
-	const UScriptStruct* Struct = nullptr;
-	FString DisplayName;
-	TArray<FCrowdyExecField> Fields;
-	/** Whether any field has a Presence flag. */
-	bool bHasPresence = false;
-};
-
-struct FCrowdyExecEnum
-{
-	const UEnum* Enum = nullptr;
-	TArray<int64> Values;
-	TArray<FString> Names;
-	TArray<TArray<uint8>> Keys;
-};
-
-struct FCrowdyExecLayout
-{
-	TArray<FCrowdyExecStruct> Structs;
-	TArray<FCrowdyExecEnum> Enums;
-	TArray<FCrowdyExecType> Types;
-	int32 StateStruct = INDEX_NONE;
-	/** The struct a record holds: a Game Kit starter's Record struct, else the State. */
-	int32 RecordStruct = INDEX_NONE;
-
-	CROWDYEXEC_API int32 FindStruct(const UScriptStruct* Struct) const;
-};
-
-/** Writes MessagePack in its smallest forms. Never writes bin, ext, or the 32-bit string and container forms. */
-class FCrowdyExecWriter
-{
-public:
-	explicit FCrowdyExecWriter(TArray<uint8>& InOut) : Out(InOut) {}
-
-	void Nil();
-	void Bool(bool bValue);
-	void Int(int64 Value);
-	void UInt(uint64 Value);
-	void Float(float Value);
-	void Double(double Value);
-	/** Callers keep Bytes at or under MaxStringBytes. */
-	void String(TConstArrayView<uint8> Bytes);
-	void ArrayHeader(int32 Count);
-	void MapHeader(int32 Count);
-
-private:
-	void BigEndian(uint64 Value, int32 Bytes);
-
-	TArray<uint8>& Out;
-};
-
-enum class ECrowdyExecToken : uint8
-{
-	Nil,
-	Bool,
-	/** A negative integer; non-negative ones are UInt whatever form they were written in. */
-	Int,
-	UInt,
-	Float,
-	String,
-	Binary,
-	Array,
-	Map
-};
-
-struct FCrowdyExecToken
-{
-	ECrowdyExecToken Type = ECrowdyExecToken::Nil;
-	bool bBool = false;
-	int64 Int = 0;
-	uint64 UInt = 0;
-	double Float = 0.0;
-	/** String or Binary bytes, inside the reader's buffer. */
-	const uint8* Data = nullptr;
-	/** Byte count for String and Binary, element count for Array and Map. */
-	int32 Count = 0;
-};
-
-/** Reads untrusted MessagePack one value header at a time, refusing ext and anything past the size limits. */
-class CROWDYEXEC_API FCrowdyExecReader
-{
-public:
-	explicit FCrowdyExecReader(TConstArrayView<uint8> InBytes) : Bytes(InBytes) {}
-
-	bool Next(FCrowdyExecToken& Out, FString& OutError);
-	/** Skips one whole value, following at most Depth levels of nesting. */
-	bool Skip(int32 Depth, FString& OutError);
-	bool AtEnd() const { return Offset == Bytes.Num(); }
-	int32 Tell() const { return Offset; }
-
-private:
-	bool Take(int32 Count, const uint8*& OutData);
-	bool ReadBigEndian(int32 Count, uint64& OutValue);
-
-	TConstArrayView<uint8> Bytes;
-	int32 Offset = 0;
-};
