@@ -87,6 +87,9 @@ namespace CrowdyMassNearTier
 	 */
 	CROWDYMASS_API bool ShouldStartHeldAction(bool bIsBeingShownNow, bool bHasStartedAnAction, int32 StartedSerial,
 		int32 IncomingSerial);
+
+	/** Adds a frame to the time since an actor last moved its trace collision, and answers whether it is due again. */
+	bool AdvanceTraceBodyClock(float& InOutSeconds, float DeltaSeconds, float RefreshesPerSecond);
 }
 
 /**
@@ -208,6 +211,17 @@ public:
 	FVector GetLocalVelocity() const { return LocalVelocity; }
 
 	/**
+	 * Which way the entity moves compared with where it faces, in degrees: 0 is forward, 90 is right, -90 is left. The
+	 * same smoothed value a crowd row's blend space reads, so feed it to the shell's own blend space to match the crowd.
+	 */
+	UFUNCTION(BlueprintPure, Category="Crowdy Mass|Near Tier", meta=(BlueprintThreadSafe))
+	float GetMovementDirection() const { return MovementDirection; }
+
+	/** How fast the entity turns, in degrees per second. Reads 0 unless its anim set plays on layers. */
+	UFUNCTION(BlueprintPure, Category="Crowdy Mass|Near Tier", meta=(BlueprintThreadSafe))
+	float GetTurnRate() const { return TurnRate; }
+
+	/**
 	 * The gait the crowd has selected for this entity, as a one-based row in its animation set.
 	 *
 	 * 0 means NO gait was resolved, which is a real answer and not an error: an entity whose animation set
@@ -269,6 +283,13 @@ public:
 	// slot is DefaultSlot; a graph with no slot of this name plays nothing and says so once.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Near Tier")
 	FName ActionSlotName = TEXT("DefaultSlot");
+
+	/**
+	 * The montage slot an action that plays on its own layer uses, such as an upper-body slot in this actor's Animation
+	 * Blueprint. None uses Action Slot Name.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Near Tier")
+	FName LayeredActionSlotName;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Near Tier", meta=(ClampMin="0.0"))
 	float ActionBlendInSeconds = 0.1f;
@@ -384,6 +405,13 @@ private:
 	// and probe halves as they were found. The exact inverse of the push above.
 	void ClearAppliedTraceCollision();
 
+	// Takes over moving the mesh's collision bodies to where it is drawn, then moves them when due. The engine would do it
+	// twice a frame, for the pose and for the move.
+	void MoveTraceBodies(bool bDue);
+
+	// Hands them back to the engine.
+	void ReleaseTraceBodies();
+
 	void PlayActionFromFragment(int32 InActionId, float InPlayRate, float ElapsedSecondsSinceTrigger, float DurationSeconds);
 	void StopActiveActionMontage();
 
@@ -401,6 +429,8 @@ private:
 	float SmoothedSpeed = 0.0f;
 	FVector WorldVelocity = FVector::ZeroVector;
 	FVector LocalVelocity = FVector::ZeroVector;
+	float MovementDirection = 0.0f;
+	float TurnRate = 0.0f;
 
 	int32 GaitId = 0;
 	FName GaitName;
@@ -437,6 +467,11 @@ private:
 
 	// Every component a push has written to since the last clear, so a clear undoes exactly those.
 	TArray<TWeakObjectPtr<UPrimitiveComponent>> AppliedTraceComponents;
+
+	// The mesh that answers traces, and whether this component moves its collision bodies in the engine's place.
+	TWeakObjectPtr<USkeletalMeshComponent> TraceBodyMesh;
+	bool bMovesTraceBodies = false;
+	float SecondsSinceTraceBodies = 0.0f;
 
 	TWeakObjectPtr<const UCrowdyMassAnimSet> ResolvedAnimSet;
 	TWeakObjectPtr<USkeletalMeshComponent> ActionMesh;

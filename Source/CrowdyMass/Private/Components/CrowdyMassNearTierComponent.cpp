@@ -6,7 +6,6 @@
 #include "Assets/CrowdyMassAnimSet.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Engine/World.h"
 #include "Fragments/CrowdyMassAnimFragments.h"
@@ -21,6 +20,7 @@
 #include "MassRepresentationFragments.h"
 #include "MassRepresentationSubsystem.h"
 #include "MassSkinnedMeshRepresentationTypes.h"
+#include "Settings/CrowdyMassDeveloperSettings.h"
 #include "Subsystems/CrowdyMassEntitySubsystem.h"
 #include "Subsystems/CrowdyMassServerRecordsSubsystem.h"
 #include "UObject/ObjectKey.h"
@@ -29,6 +29,23 @@
 
 namespace CrowdyMassNearTier
 {
+	bool AdvanceTraceBodyClock(float& InOutSeconds, const float DeltaSeconds, const float RefreshesPerSecond)
+	{
+		InOutSeconds += DeltaSeconds;
+		if (RefreshesPerSecond <= 0.0f)
+		{
+			return true;
+		}
+
+		const float Interval = 1.0f / RefreshesPerSecond;
+		if (InOutSeconds < Interval)
+		{
+			return false;
+		}
+		InOutSeconds = FMath::Fmod(InOutSeconds, Interval);
+		return true;
+	}
+
 	FTransform ResolveShellMeshTransform(const FSkinnedMeshInstanceVisualizationDesc& Desc, const FTransform& Authored)
 	{
 		// COMPOSED, never chosen between. The description says where the crowd puts this mesh, and a
@@ -177,6 +194,9 @@ UCrowdyMassNearTierComponent::UCrowdyMassNearTierComponent()
 	// that expires actions is allowed off the game thread, so reading them during PrePhysics is a data
 	// race rather than a frame-ordering preference. Do not move this earlier.
 	PrimaryComponentTick.TickGroup = TG_PostPhysics;
+
+	// Spread out, so actors promoted together do not all move their collision on the same frame.
+	SecondsSinceTraceBodies = (GetUniqueID() % 16) / 480.0f;
 }
 
 void UCrowdyMassNearTierComponent::BeginPlay()
@@ -506,7 +526,7 @@ void UCrowdyMassNearTierComponent::ApplyMeshTransformFromBoundEntity(const FMass
 	const FMassRepresentationSubsystemSharedFragment* SharedFragment =
 		EntityManager.GetSharedFragmentDataPtr<FMassRepresentationSubsystemSharedFragment>(BoundEntity);
 	UMassRepresentationSubsystem* RepresentationSubsystem =
-		SharedFragment ? CrowdyMassEngineCompat::GetRepresentationSubsystem(*SharedFragment) : nullptr;
+		SharedFragment ? SharedFragment->GetRepresentationSubsystem() : nullptr;
 	if (!Representation || !RepresentationSubsystem)
 	{
 		return;
@@ -543,6 +563,8 @@ void UCrowdyMassNearTierComponent::ClearAnimationInputs()
 	SmoothedSpeed = 0.0f;
 	WorldVelocity = FVector::ZeroVector;
 	LocalVelocity = FVector::ZeroVector;
+	MovementDirection = 0.0f;
+	TurnRate = 0.0f;
 	GaitId = 0;
 	GaitName = NAME_None;
 	NamedGaitId = 0;
@@ -686,6 +708,8 @@ void UCrowdyMassNearTierComponent::TickComponent(const float DeltaTime, const EL
 	// Not the frame this actor starts being drawn on, so an action already under way is left running where
 	// it has got to and only a new one starts.
 	UpdateAnimationStateFromEntity(*EntityManager, /*bIsBeingShownNow=*/false);
+
+	MoveTraceBodies(CrowdyMassNearTier::AdvanceTraceBodyClock(SecondsSinceTraceBodies, DeltaTime, GetDefault<UCrowdyMassDeveloperSettings>()->NearTierCollisionRate));
 }
 
 void UCrowdyMassNearTierComponent::UpdateAnimationStateFromEntity(const FMassEntityManager& EntityManager,
@@ -705,6 +729,11 @@ void UCrowdyMassNearTierComponent::UpdateAnimationStateFromEntity(const FMassEnt
 
 	const FCrowdyMassAnimStateFragment* AnimState = EntityManager.GetFragmentDataPtr<FCrowdyMassAnimStateFragment>(BoundEntity);
 	SmoothedSpeed = AnimState ? AnimState->SmoothedSpeed : 0.0f;
+
+	const FCrowdyMassAnimLayerFragment* LayerState = EntityManager.GetFragmentDataPtr<FCrowdyMassAnimLayerFragment>(BoundEntity);
+	const FVector2f Heading = LayerState ? LayerState->SmoothedLocalVelocity : FVector2f(FVector2D(LocalVelocity));
+	MovementDirection = Heading.IsNearlyZero() ? MovementDirection : FMath::RadiansToDegrees(FMath::Atan2(Heading.Y, Heading.X));
+	TurnRate = LayerState ? LayerState->SmoothedTurnRate : 0.0f;
 
 	// 0 is a real answer meaning no gait was resolved, and is passed on as it stands. Nudging it to row 1
 	// would show the slowest authored gait for an entity whose set resolved nothing, which reads as a
@@ -780,6 +809,8 @@ void UCrowdyMassNearTierComponent::PrimeAnimationForDisplay()
 	// one out of the pool, and a locomotion graph with every input still at zero on both.
 	UpdateAnimationStateFromEntity(*EntityManager, /*bIsBeingShownNow=*/true);
 
+	// The engine moves this actor into place after this call, so the bodies are the engine's until the next tick.
+	ReleaseTraceBodies();
 	ForceCurrentPose();
 }
 
@@ -888,7 +919,7 @@ void UCrowdyMassNearTierComponent::ApplyTraceCollisionFromFragment(const bool bE
 		return;
 	}
 
-	const USkeletalMeshComponent* TraceMesh = CrowdyMassNearTier::ChooseActionMesh(*Owner);
+	USkeletalMeshComponent* TraceMesh = CrowdyMassNearTier::ChooseActionMesh(*Owner);
 
 	TInlineComponentArray<UPrimitiveComponent*> Primitives(Owner);
 	for (UPrimitiveComponent* Primitive : Primitives)
@@ -912,10 +943,57 @@ void UCrowdyMassNearTierComponent::ApplyTraceCollisionFromFragment(const bool bE
 	bAppliedTraceCollisionEnabled = bEnable;
 	AppliedTraceObjectType = ObjectType;
 	AppliedTraceResponses = Responses;
+
+	ReleaseTraceBodies();
+	TraceBodyMesh = bEnable ? TraceMesh : nullptr;
+}
+
+void UCrowdyMassNearTierComponent::MoveTraceBodies(const bool bDue)
+{
+	USkeletalMeshComponent* Mesh = TraceBodyMesh.Get();
+	if (!Mesh)
+	{
+		return;
+	}
+
+	// A mesh with physics, or one hit against its drawn triangles, needs what the engine does every frame.
+	if (Mesh->bEnablePerPolyCollision || CollisionEnabledHasPhysics(Mesh->BodyInstance.GetCollisionEnabled(/*bCheckOwner=*/false)))
+	{
+		ReleaseTraceBodies();
+		return;
+	}
+
+	// A class that chose how its bodies follow the mesh keeps its choice.
+	if (!bMovesTraceBodies && Mesh->KinematicBonesUpdateType != EKinematicBonesUpdateToPhysics::SkipSimulatingBones)
+	{
+		return;
+	}
+	if (bMovesTraceBodies && !bDue)
+	{
+		return;
+	}
+
+	bMovesTraceBodies = true;
+	Mesh->KinematicBonesUpdateType = EKinematicBonesUpdateToPhysics::SkipSimulatingBones;
+	Mesh->UpdateKinematicBonesToAnim(Mesh->GetComponentSpaceTransforms(), ETeleportType::TeleportPhysics, /*bNeedsSkinning=*/false);
+	Mesh->KinematicBonesUpdateType = EKinematicBonesUpdateToPhysics::SkipAllBones;
+}
+
+void UCrowdyMassNearTierComponent::ReleaseTraceBodies()
+{
+	USkeletalMeshComponent* Mesh = TraceBodyMesh.Get();
+	if (Mesh && bMovesTraceBodies)
+	{
+		Mesh->KinematicBonesUpdateType = EKinematicBonesUpdateToPhysics::SkipSimulatingBones;
+	}
+	bMovesTraceBodies = false;
 }
 
 void UCrowdyMassNearTierComponent::ClearAppliedTraceCollision()
 {
+	ReleaseTraceBodies();
+	TraceBodyMesh.Reset();
+
 	if (AppliedTraceComponents.IsEmpty())
 	{
 		return;
@@ -990,8 +1068,10 @@ void UCrowdyMassNearTierComponent::PlayActionFromFragment(const int32 InActionId
 	const float BlendInSeconds = CrowdyMassNearTier::ActionBlendInForSeek(ActionBlendInSeconds,
 		StartSecondsIntoAction);
 
+	const bool bOnOwnLayer = AnimSet->Actions.IsValidIndex(InActionId - 1) && AnimSet->Actions[InActionId - 1].Layer > 0;
+	const FName SlotName = bOnOwnLayer && !LayeredActionSlotName.IsNone() ? LayeredActionSlotName : ActionSlotName;
 	ActiveActionMontage = UCrowdyMassActionLibrary::PlayCrowdyMassActionFromSet(Mesh, AnimSet, InActionId,
-		ActionVariant, InPlayRate, ActionSlotName, BlendInSeconds, ActionBlendOutSeconds,
+		ActionVariant, InPlayRate, SlotName, BlendInSeconds, ActionBlendOutSeconds,
 		StartSecondsIntoAction);
 
 	// The blend is in the line because it is the only place the choice above is visible from outside: the

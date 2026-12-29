@@ -3,6 +3,7 @@
 #include "Assets/CrowdyMassAnimSet.h"
 #include "CrowdyMassLog.h"
 #include "Fragments/CrowdyMassAnimFragments.h"
+#include "Mass/EntityFragments.h"
 #include "MassEntityTemplateRegistry.h"
 #include "MassEntityUtils.h"
 #include "MassMovementFragments.h"
@@ -55,6 +56,19 @@ void UCrowdyMassAnimationTrait::BuildTemplate(FMassEntityTemplateBuildContext& B
 	if (AnimSet.IsNull() == false && AnimSetSharedFragment.AnimSet == nullptr)
 	{
 		UE_LOG(LogCrowdyMass, Error, TEXT("UCrowdyMassAnimationTrait: AnimSet '%s' failed to load. Entities built from this trait will have no animation bank to select from."), *AnimSet.ToString());
+	}
+
+	// Fixed when the entity is built, so using a layer never moves it to another archetype. A set with no layer rows still
+	// needs it on a bank that has layers: the renderer redraws a row every frame while a layer has never been given a clip.
+	const UAnimSequenceTransformProviderData* Bank = AnimSetSharedFragment.AnimSet ? AnimSetSharedFragment.AnimSet->Bank.LoadSynchronous() : nullptr;
+	if (AnimSetSharedFragment.AnimSet && (AnimSetSharedFragment.AnimSet->UsesLayers() || (Bank && Bank->GetNumLayers() > 1)))
+	{
+		BuildContext.AddFragment<FCrowdyMassAnimLayerFragment>();
+		BuildContext.RequireFragment<FTransformFragment>();
+	}
+	if (AnimSetSharedFragment.AnimSet && !AnimSetSharedFragment.AnimSet->BlendLayers.IsEmpty())
+	{
+		BuildContext.AddFragment<FMassRepresentationAnimationBlendSpaceLayersFragment>();
 	}
 
 	FMassEntityManager& EntityManager = UE::Mass::Utils::GetEntityManagerChecked(World);

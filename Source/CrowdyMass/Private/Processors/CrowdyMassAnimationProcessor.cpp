@@ -1,12 +1,13 @@
 #include "Processors/CrowdyMassAnimationProcessor.h"
 
 #include "Assets/CrowdyMassAnimSet.h"
-#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Engine/World.h"
 #include "Fragments/CrowdyMassAnimFragments.h"
 #include "HAL/IConsoleManager.h"
+#include "Mass/EntityFragments.h"
 #include "MassExecutionContext.h"
+#include "MassLODFragments.h"
 #include "MassMovementFragments.h"
 #include "MassRepresentationFragments.h"
 #include "MassRepresentationSubsystem.h"
@@ -67,6 +68,168 @@ namespace CrowdyMassAnimDebug
 	}
 }
 
+namespace CrowdyMassAnimLayers
+{
+	// One mesh component's animation tracks, reached once per chunk rather than once per entity.
+	struct FTrackSource
+	{
+		UAnimSequenceTransformProviderDataInstance* Instance = nullptr;
+		const FMassInstancedSkinnedMeshComponentSharedData::FEntityToTrackIdMap* Tracks = nullptr;
+	};
+
+	// What every layer of one entity should be doing this frame.
+	struct FTargets
+	{
+		const FCrowdyMassResolvedAction* Action = nullptr;
+		float ActionPlayRate = 1.0f;
+		float ActionElapsedSeconds = 0.0f;
+		bool bRestartAction = false;
+		bool bHideLoops = false;
+		float BlendLayerWeight = 0.0f;
+		float BlendSeconds = 0.0f;
+		float DeltaSeconds = 0.0f;
+	};
+
+	void GatherTrackSources(FMassLODInstancedSkinnedMeshSignificanceRange* Range, TArray<FTrackSource, TInlineAllocator<4>>& Out)
+	{
+		Out.Reset();
+		if (!Range || !Range->InstancedSkinnedMeshSharedDataPtr)
+		{
+			return;
+		}
+
+		for (const FInstancedSkinnedMeshComponentSharedDataKey& ComponentRef : Range->SkinnedMeshComponentRefs)
+		{
+			const FMassInstancedSkinnedMeshComponentSharedData* SharedData = Range->InstancedSkinnedMeshSharedDataPtr->Find(ComponentRef);
+			const UInstancedSkinnedMeshComponent* Component = SharedData ? SharedData->GetInstancedSkinnedMeshComponent() : nullptr;
+			UAnimSequenceTransformProviderDataInstance* Instance = Component ? Cast<UAnimSequenceTransformProviderDataInstance>(Component->GetTransformProvider()) : nullptr;
+			if (Instance)
+			{
+				Out.Add({Instance, &SharedData->GetEntityToTrackMap()});
+			}
+		}
+	}
+
+	void AdvanceMotion(FCrowdyMassAnimLayerFragment& State, const FTransform& Transform, const FVector& Velocity,
+		const float SmoothingAlpha, const float DeltaSeconds)
+	{
+		const FVector Local = Transform.InverseTransformVectorNoScale(Velocity);
+		State.SmoothedLocalVelocity.X = UCrowdyMassAnimSet::AdvanceSmoothedSpeed(State.SmoothedLocalVelocity.X, static_cast<float>(Local.X), SmoothingAlpha);
+		State.SmoothedLocalVelocity.Y = UCrowdyMassAnimSet::AdvanceSmoothedSpeed(State.SmoothedLocalVelocity.Y, static_cast<float>(Local.Y), SmoothingAlpha);
+
+		const FVector Forward = Transform.GetUnitAxis(EAxis::X);
+		const float YawDegrees = static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(Forward.Y, Forward.X)));
+		const bool bHasPreviousYaw = State.BlendLayerWeight >= 0.0f && DeltaSeconds > UE_KINDA_SMALL_NUMBER;
+		const float TurnRate = bHasPreviousYaw ? FMath::FindDeltaAngleDegrees(State.PreviousYawDegrees, YawDegrees) / DeltaSeconds : 0.0f;
+		State.SmoothedTurnRate = UCrowdyMassAnimSet::AdvanceSmoothedSpeed(State.SmoothedTurnRate, TurnRate, SmoothingAlpha);
+		State.PreviousYawDegrees = YawDegrees;
+	}
+
+	void WriteBlendLayers(const FCrowdyMassResolvedAnimSet& Resolved, const FCrowdyMassLayerMotion& Motion,
+		TArray<FMassBlendSpaceLayerData, TInlineAllocator<1>>& Out)
+	{
+		for (int32 LayerIndex = 1; LayerIndex < Resolved.ResolvedLayers.Num(); ++LayerIndex)
+		{
+			const FCrowdyMassResolvedLayer& Layer = Resolved.ResolvedLayers[LayerIndex];
+			if (Layer.Use != ECrowdyMassLayerUse::BlendSpace)
+			{
+				continue;
+			}
+
+			FMassBlendSpaceLayerData& Written = Out.AddDefaulted_GetRef();
+			Written.LayerIndex = static_cast<uint8>(LayerIndex);
+			Written.Data.BlendSpaceIndex = Layer.BankIndex;
+			Written.Data.BlendPosition.X = ReadCrowdyMassBlendInput(Layer.HorizontalInput, Motion);
+			Written.Data.BlendPosition.Y = ReadCrowdyMassBlendInput(Layer.VerticalInput, Motion);
+			Written.Data.PlayRate = Layer.PlayRate;
+		}
+	}
+
+	// Whether a track already shows every blend in Wanted closely enough.
+	bool HoldsBlendLayers(const UAnimSequenceTransformProviderDataInstance& Instance, const int32 Track,
+		const FCrowdyMassResolvedAnimSet& Resolved, const TArray<FMassBlendSpaceLayerData, TInlineAllocator<1>>& Wanted)
+	{
+		for (const FMassBlendSpaceLayerData& Layer : Wanted)
+		{
+			if (Instance.GetBlendSpaceIndex(Track, Layer.LayerIndex) != Layer.Data.BlendSpaceIndex
+				|| !HoldsCrowdyMassBlend(Instance.GetBlendSpacePosition(Track, Layer.LayerIndex), Layer.Data.BlendPosition, Resolved.ResolvedLayers[Layer.LayerIndex].BlendTolerance))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Compares each layer with what its track already holds and writes only a difference, so a settled row costs nothing
+	// and a track the renderer has just made is filled in the same way. Returns how many layers it wrote.
+	int32 DriveTrack(UAnimSequenceTransformProviderDataInstance& Instance, const int32 Track,
+		const FCrowdyMassResolvedAnimSet& Resolved, const FTargets& Targets)
+	{
+		int32 Writes = 0;
+		for (int32 LayerIndex = 1; LayerIndex < Resolved.ResolvedLayers.Num(); ++LayerIndex)
+		{
+			const FCrowdyMassResolvedLayer& Layer = Resolved.ResolvedLayers[LayerIndex];
+			const float Weight = Instance.GetLayerWeight(Track, LayerIndex);
+
+			FAnimSequenceTrackAutoPlayData Play;
+			Play.SequenceIndex = INDEX_NONE;
+			float TargetWeight = 0.0f;
+			float NextWeight = 0.0f;
+			bool bRestart = false;
+
+			if (Layer.Use == ECrowdyMassLayerUse::BlendSpace)
+			{
+				NextWeight = TargetWeight = Targets.BlendLayerWeight;
+			}
+			else
+			{
+				float BlendSeconds = Targets.BlendSeconds;
+				if (Layer.Use == ECrowdyMassLayerUse::Loop)
+				{
+					Play.SequenceIndex = Layer.BankIndex;
+					Play.PlayRate = Layer.PlayRate;
+					TargetWeight = Targets.bHideLoops ? 0.0f : Layer.Weight;
+				}
+				else if (Targets.Action && Targets.Action->Layer == LayerIndex)
+				{
+					BlendSeconds = Targets.Action->BlendSeconds;
+					Play.SequenceIndex = Targets.Action->PrimaryBankIndex;
+					Play.PlayRate = Targets.ActionPlayRate;
+					Play.Position = GetCrowdyMassActionCorrectedPosition(Targets.ActionElapsedSeconds, Targets.Action->DurationSeconds);
+					Play.LoopMode = EAnimSequenceTrackLoopMode::Clamp;
+					TargetWeight = GetCrowdyMassLayeredActionTarget(Targets.ActionElapsedSeconds, Targets.Action->DurationSeconds, BlendSeconds);
+					bRestart = Targets.bRestartAction;
+				}
+
+				const bool bAutoPlays = Instance.GetTrackMode(Track, LayerIndex) == EAnimSequenceTrackMode::AutoPlay;
+				const bool bHoldsClip = bAutoPlays && (Play.SequenceIndex == INDEX_NONE || Instance.GetSequenceIndex(Track, LayerIndex) == Play.SequenceIndex);
+				if (bRestart || !bHoldsClip)
+				{
+					// A row that has just appeared already holds its loop, rather than raising its arms into it.
+					BlendSeconds = Layer.Use == ECrowdyMassLayerUse::Loop ? 0.0f : BlendSeconds;
+					Play.SequenceIndex = Play.SequenceIndex != INDEX_NONE ? Play.SequenceIndex : Layer.IdleBankIndex;
+					Play.BlendTime = Weight > 0.0f ? BlendSeconds : 0.0f;
+					Writes += Play.SequenceIndex != INDEX_NONE && Instance.SetAutoPlayData(Track, LayerIndex, Play) ? 1 : 0;
+				}
+				NextWeight = AdvanceCrowdyMassLayerWeight(Weight, TargetWeight, Targets.DeltaSeconds, BlendSeconds);
+			}
+
+			// The engine keeps a weight at half precision, so an exact comparison would never settle.
+			if (!FMath::IsNearlyEqual(Weight, TargetWeight, 0.001f))
+			{
+				Instance.SetLayerWeight(Track, LayerIndex, NextWeight);
+				++Writes;
+			}
+		}
+
+		// The renderer only re-evaluates a track's layers when its first layer changed.
+		if (Writes > 0)
+		{
+			Instance.DirtyTrackLayer(Track, 0);
+		}
+		return Writes;
+	}
+}
 
 UCrowdyMassAnimationProcessor::UCrowdyMassAnimationProcessor()
 	: EntityQuery(*this)
@@ -131,6 +294,11 @@ void UCrowdyMassAnimationProcessor::ConfigureQueries(const TSharedRef<FMassEntit
 	EntityQuery.AddRequirement<FMassRepresentationAnimationFragment>(EMassFragmentAccess::ReadWrite);
 	EntityQuery.AddRequirement<FMassRepresentationFragment>(EMassFragmentAccess::ReadOnly);
 	EntityQuery.AddRequirement<FMassVelocityFragment>(EMassFragmentAccess::ReadOnly);
+	// Present only on entities whose anim set plays on layers.
+	EntityQuery.AddRequirement<FCrowdyMassAnimLayerFragment>(EMassFragmentAccess::ReadWrite, EMassFragmentPresence::Optional);
+	EntityQuery.AddRequirement<FMassRepresentationAnimationBlendSpaceLayersFragment>(EMassFragmentAccess::ReadWrite, EMassFragmentPresence::Optional);
+	EntityQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+	EntityQuery.AddRequirement<FMassRepresentationLODFragment>(EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
 	EntityQuery.AddConstSharedRequirement<FCrowdyMassAnimSetSharedFragment>();
 	// Needed to look up the animation bank each entity renders through, which is what turns an
 	// authored sequence into the index the renderer expects.
@@ -172,11 +340,14 @@ void UCrowdyMassAnimationProcessor::Execute(FMassEntityManager& EntityManager, F
 	int32 SkinnedMeshInstances = 0;
 	int32 SequenceIndexWrites = 0;
 	int32 UnresolvedEntities = 0;
+	int32 LayeredEntities = 0;
+	int32 LayerWrites = 0;
+	int32 HeldBlends = 0;
 	TArray<const UCrowdyMassAnimSet*, TInlineAllocator<4>> AnimSets;
 
 	EntityQuery.ForEachEntityChunk(Context, [&](FMassExecutionContext& Context)
 	{
-		UMassRepresentationSubsystem* RepresentationSubsystem = CrowdyMassEngineCompat::GetRepresentationSubsystem(Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>());
+		UMassRepresentationSubsystem* RepresentationSubsystem = Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>().GetRepresentationSubsystem();
 		if (!RepresentationSubsystem)
 		{
 			return;
@@ -190,6 +361,17 @@ void UCrowdyMassAnimationProcessor::Execute(FMassEntityManager& EntityManager, F
 		TArrayView<FCrowdyMassAnimStateFragment> AnimStates = Context.GetMutableFragmentView<FCrowdyMassAnimStateFragment>();
 		TArrayView<FCrowdyMassActionFragment> ActionStates = Context.GetMutableFragmentView<FCrowdyMassActionFragment>();
 		const TConstArrayView<FCrowdyMassViewPoseFragment> ViewPoses = Context.GetFragmentView<FCrowdyMassViewPoseFragment>();
+
+		TArrayView<FCrowdyMassAnimLayerFragment> LayerStates = Context.GetMutableFragmentView<FCrowdyMassAnimLayerFragment>();
+		TArrayView<FMassRepresentationAnimationBlendSpaceLayersFragment> BlendLayers = Context.GetMutableFragmentView<FMassRepresentationAnimationBlendSpaceLayersFragment>();
+		const TConstArrayView<FTransformFragment> Transforms = Context.GetFragmentView<FTransformFragment>();
+		const TConstArrayView<FMassRepresentationLODFragment> RepresentationLODs = Context.GetFragmentView<FMassRepresentationLODFragment>();
+		const bool bHasLayers = !LayerStates.IsEmpty() && !Transforms.IsEmpty() && !RepresentationLODs.IsEmpty();
+		LayeredEntities += bHasLayers ? Context.GetNumEntities() : 0;
+
+		// Which mesh components the tracks below came from. Neighbours almost always share them.
+		const FMassLODInstancedSkinnedMeshSignificanceRange* TrackRange = nullptr;
+		TArray<CrowdyMassAnimLayers::FTrackSource, TInlineAllocator<4>> TrackSources;
 
 		const UCrowdyMassAnimSet* AnimSet = Context.GetConstSharedFragment<FCrowdyMassAnimSetSharedFragment>().AnimSet.Get();
 		MatchedEntities += Context.GetNumEntities();
@@ -248,6 +430,78 @@ void UCrowdyMassAnimationProcessor::Execute(FMassEntityManager& EntityManager, F
 			else
 			{
 				++UnresolvedEntities;
+			}
+
+			// An action on its own layer never becomes the pushed index, so its length is recorded here for the pass
+			// that expires it, whether or not the entity is on screen.
+			if (Composed.LayeredAction && ActionState.AppliedSerial != ActionState.Serial)
+			{
+				ActionState.AppliedSerial = ActionState.Serial;
+				ActionState.DurationSeconds = Composed.LayeredAction->DurationSeconds;
+			}
+
+			if (bHasLayers && Resolved)
+			{
+				FCrowdyMassAnimLayerFragment& LayerState = LayerStates[EntityIt];
+				CrowdyMassAnimLayers::AdvanceMotion(LayerState, Transforms[EntityIt].GetTransform(), Velocities[EntityIt].Value, SmoothingAlpha, DeltaTimeSeconds);
+
+				const float BlendTarget = Composed.bIsLocomotion ? 1.0f : 0.0f;
+				LayerState.BlendLayerWeight = LayerState.BlendLayerWeight < 0.0f
+					? BlendTarget
+					: AdvanceCrowdyMassLayerWeight(LayerState.BlendLayerWeight, BlendTarget, DeltaTimeSeconds, BlendSeconds);
+
+				if (!BlendLayers.IsEmpty())
+				{
+					// A layer that is not handed over is hidden by the renderer, so a held pose costs no blending.
+					BlendLayers[EntityIt].BlendSpaceLayers.Reset();
+					if (LayerState.BlendLayerWeight > 0.0f)
+					{
+						CrowdyMassAnimLayers::WriteBlendLayers(*Resolved, {LayerState.SmoothedLocalVelocity, AnimState.SmoothedSpeed, LayerState.SmoothedTurnRate}, BlendLayers[EntityIt].BlendSpaceLayers);
+					}
+				}
+
+				if (Representation.CurrentRepresentation == EMassRepresentationType::SkinnedMeshInstance)
+				{
+					FMassLODInstancedSkinnedMeshSignificanceRange* Range = MeshInfos[MeshInfoIndex].GetLODSignificanceRange(RepresentationLODs[EntityIt].LODSignificance);
+					if (Range != TrackRange)
+					{
+						TrackRange = Range;
+						CrowdyMassAnimLayers::GatherTrackSources(Range, TrackSources);
+					}
+
+					CrowdyMassAnimLayers::FTargets Targets;
+					Targets.Action = Composed.LayeredAction;
+					Targets.ActionPlayRate = ActionState.PlayRate;
+					Targets.ActionElapsedSeconds = ActionState.ElapsedSecondsSinceTrigger;
+					Targets.bRestartAction = Composed.LayeredAction && LayerState.StartedSerial != ActionState.Serial;
+					Targets.bHideLoops = Composed.bIsAboveActionsPose;
+					Targets.BlendLayerWeight = LayerState.BlendLayerWeight;
+					Targets.BlendSeconds = BlendSeconds;
+					Targets.DeltaSeconds = DeltaTimeSeconds;
+
+					bool bHoldsBlends = !TrackSources.IsEmpty() && !BlendLayers.IsEmpty();
+					for (const CrowdyMassAnimLayers::FTrackSource& Source : TrackSources)
+					{
+						const Experimental::FHashElementId TrackId = Source.Tracks->FindId(Context.GetEntity(EntityIt));
+						if (!TrackId.IsValid())
+						{
+							bHoldsBlends = false;
+							continue;
+						}
+						const int32 Track = Source.Tracks->GetByElementId(TrackId).Value;
+						LayerWrites += CrowdyMassAnimLayers::DriveTrack(*Source.Instance, Track, *Resolved, Targets);
+						LayerState.StartedSerial = Targets.Action ? ActionState.Serial : LayerState.StartedSerial;
+						bHoldsBlends = bHoldsBlends && CrowdyMassAnimLayers::HoldsBlendLayers(*Source.Instance, Track, *Resolved, BlendLayers[EntityIt].BlendSpaceLayers);
+					}
+
+					// The renderer works a blend out again whenever it is handed one, but hides a layer it is not handed.
+					// An index that names no blend space does neither.
+					for (int32 Entry = 0; bHoldsBlends && Entry < BlendLayers[EntityIt].BlendSpaceLayers.Num(); ++Entry)
+					{
+						BlendLayers[EntityIt].BlendSpaceLayers[Entry].Data.BlendSpaceIndex = INDEX_NONE;
+						++HeldBlends;
+					}
+				}
 			}
 
 			const int32 DesiredSequenceIndex = bForcing ? ForcedSequenceIndex : Composed.BankIndex;
@@ -311,6 +565,9 @@ void UCrowdyMassAnimationProcessor::Execute(FMassEntityManager& EntityManager, F
 	const bool bSummarise = bDump || (bForcing && CrowdyMassAnimDebug::HasThrottleElapsed(NextForcedSummaryTimeSeconds));
 	UE_CLOG(bSummarise, LogCrowdyMass, Log, TEXT("Crowdy Mass animation: %d entities matched, %d drawn as instanced skinned meshes, %d with no animation bank resolved, forced sequence index %d, %d sequence index writes this frame"),
 		MatchedEntities, SkinnedMeshInstances, UnresolvedEntities, ForcedSequenceIndex, SequenceIndexWrites);
+
+	UE_CLOG(bSummarise && LayeredEntities > 0, LogCrowdyMass, Log, TEXT("Crowdy Mass animation layers: %d entities with layers, %d layer writes this frame, %d blends left as they were"),
+		LayeredEntities, LayerWrites, HeldBlends);
 
 	// Zero writes is the expected steady state once every entity holds the index it wants, so it
 	// cannot be read as a fault on its own. Entities that resolved nothing are a fault and would
@@ -398,12 +655,14 @@ const FCrowdyMassResolvedAnimSet* UCrowdyMassAnimationProcessor::FindOrResolveAn
 	// index means while leaving the provider asset and the length alone, so the comparison is over the
 	// contents. And a change to the set itself (a pose row added, a gait's speeds retyped, the state enum
 	// repointed) leaves the bank identical while changing which rows this table has at all.
-	if (Entry.MatchesSource(AnimSet, BankSequences))
+	if (Entry.MatchesSource(AnimSet, BankSequences) && Entry.BankLayersHash == FCrowdyMassResolvedAnimSet::HashBankLayers(*Provider))
 	{
 		return &Entry;
 	}
 
 	Entry.Build(AnimSet, BankSequences);
+	Entry.BuildLayers(*AnimSet, *Provider);
+	AnimSet->ForEachLayerProblem(*Provider, [](const FString& Problem) { UE_LOG(LogCrowdyMass, Warning, TEXT("%s"), *Problem); });
 	// The one place a bank is first paired with an anim set on the game thread, which is where
 	// authoring mistakes are worth reporting. The return value is deliberately unused: a set that
 	// resolves only some of its entries still animates those, and refusing to use it would turn a
@@ -448,7 +707,7 @@ void UCrowdyMassAnimationBatchAuditProcessor::Execute(FMassEntityManager& Entity
 
 	EntityQuery.ForEachEntityChunk(Context, [&RepresentationSubsystems](FMassExecutionContext& Context)
 	{
-		UMassRepresentationSubsystem* RepresentationSubsystem = CrowdyMassEngineCompat::GetRepresentationSubsystem(Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>());
+		UMassRepresentationSubsystem* RepresentationSubsystem = Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>().GetRepresentationSubsystem();
 		if (RepresentationSubsystem)
 		{
 			RepresentationSubsystems.AddUnique(RepresentationSubsystem);
@@ -488,7 +747,7 @@ void UCrowdyMassAnimationBatchAuditProcessor::Execute(FMassEntityManager& Entity
 
 			const int32 InstanceUpdateCount = SharedData->GetEntitiesRequiringUpdate().Num();
 			const int32 TransformCount = SharedData->GetMeshInstanceTransforms().Num();
-			const int32 AnimationCount = CrowdyMassEngineCompat::GetMeshInstanceAnimationCount(*SharedData);
+			const int32 AnimationCount = SharedData->GetMeshInstanceAutoPlayData().Num();
 
 			// The batching appends an instance's handle and its transform in one step, and drops them
 			// in one step, so these two counts describe the same instances and cannot legitimately
