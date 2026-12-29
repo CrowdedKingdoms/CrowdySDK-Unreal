@@ -28,6 +28,8 @@ public class CrowdyModScriptRuntime : ModuleRules
 
 		PrivateDependencyModuleNames.Add("OpenSSL");
 		PublicAdditionalLibraries.Add(Path.Combine(Wasmtime, "lib", "Win64", "wasmtime.lib"));
+		RuntimeDependencies.Add(Path.Combine(Wasmtime, "LICENSE"), StagedFileType.NonUFS);
+		RuntimeDependencies.Add(Path.Combine(Wasmtime, "THIRD-PARTY-NOTICES.txt"), StagedFileType.NonUFS);
 		PublicSystemLibraries.AddRange(new string[]
 		{
 			"advapi32.lib",

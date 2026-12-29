@@ -949,7 +949,7 @@ bool FCrowdyVoiceChannelVoiceTest::RunTest(const FString& Parameters)
 	// A speaker already known on one stream is known on the next, so a muted user's channel voice is held from its first packet.
 	UVoiceChatSubsystem* Known = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
 	int32 Lookups = 0;
-	Known->ResolveSpeakerUser = [&Lookups](const FGuid&, TFunction<void(int64)> OnResolved) { ++Lookups; OnResolved(77); };
+	Known->ResolveSpeakerUser = [&Lookups](const FString&, TFunction<void(int64)> OnResolved) { ++Lookups; OnResolved(77); };
 	Known->SetUserMuted(77, true);
 	TestFalse(TEXT("CONTROL: the muted user's spatial voice is held"), Known->AdmitSpeakerForTest(Uuid, 1000));
 	TestEqual(TEXT("once their user is known"), Known->TrackedUserIdForTest(Uuid), static_cast<int64>(77));
@@ -960,7 +960,7 @@ bool FCrowdyVoiceChannelVoiceTest::RunTest(const FString& Parameters)
 	// Both streams can start before either lookup answers; the first answer is the user on both.
 	UVoiceChatSubsystem* Pending = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
 	TArray<TFunction<void(int64)>> Answers;
-	Pending->ResolveSpeakerUser = [&Answers](const FGuid&, TFunction<void(int64)> OnResolved) { Answers.Add(MoveTemp(OnResolved)); };
+	Pending->ResolveSpeakerUser = [&Answers](const FString&, TFunction<void(int64)> OnResolved) { Answers.Add(MoveTemp(OnResolved)); };
 	Pending->AdmitSpeakerForTest(Uuid, 1000);
 	Pending->AdmitSpeakerForTest(Key, 1000, 812);
 	if (TestEqual(TEXT("both streams asked"), Answers.Num(), 2))
@@ -1166,7 +1166,7 @@ bool FCrowdyVoiceChannelBusSendTest::RunTest(const FString& Parameters)
 	constexpr int64 DueMs = 500;
 
 	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
-	VoiceChat->ResolveSpeakerUser = [](const FGuid&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
+	VoiceChat->ResolveSpeakerUser = [](const FString&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
 	VoiceChat->StartPlaybackForTest();
 	ON_SCOPE_EXIT
 	{
@@ -1294,7 +1294,7 @@ bool FCrowdyVoiceSpatialMuteTest::RunTest(const FString& Parameters)
 	constexpr int64 DueMs = 500;
 
 	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
-	VoiceChat->ResolveSpeakerUser = [](const FGuid&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
+	VoiceChat->ResolveSpeakerUser = [](const FString&, TFunction<void(int64)> OnResolved) { OnResolved(77); };
 	VoiceChat->SetMapDistance(1);
 	VoiceChat->StartPlaybackForTest();
 	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
@@ -1356,8 +1356,8 @@ bool FCrowdyVoiceSpatialMuteUnknownSpeakerTest::RunTest(const FString& Parameter
 	constexpr int64 DueMs = 500;
 
 	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
-	TMap<FGuid, TFunction<void(int64)>> Pending;
-	VoiceChat->ResolveSpeakerUser = [&Pending](const FGuid& SpeakerId, TFunction<void(int64)> OnResolved) { Pending.Add(SpeakerId, MoveTemp(OnResolved)); };
+	TMap<FString, TFunction<void(int64)>> Pending;
+	VoiceChat->ResolveSpeakerUser = [&Pending](const FString& SpeakerUuid, TFunction<void(int64)> OnResolved) { Pending.Add(SpeakerUuid, MoveTemp(OnResolved)); };
 	VoiceChat->SetMapDistance(1);
 	VoiceChat->StartPlaybackForTest();
 	VoiceChat->SetListenerChunkForTest(FInt64Vector(10, 20, 0));
@@ -1391,7 +1391,7 @@ bool FCrowdyVoiceSpatialMuteUnknownSpeakerTest::RunTest(const FString& Parameter
 	VoiceChat->UpdatePlaybackForTest(Receive(PastHold) + DueMs);
 	TestTrue(TEXT("CONTROL: an unknown speaker plays once the hold passes"), VoiceChat->PlaysOutputForTest(Spatial));
 
-	TFunction<void(int64)>* Answer = Pending.Find(VoiceChat->TrackedSpeakerIdForTest(Spatial));
+	TFunction<void(int64)>* Answer = Pending.Find(Spatial);
 	TestNotNull(TEXT("CONTROL: their user was asked for"), Answer);
 	if (Answer)
 	{
@@ -1770,6 +1770,41 @@ bool FCrowdyVoiceLocalTapDeviceChangeTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("flagged last"), Fixture.Tapped[1].bLast);
 	TestEqual(TEXT("holding what was captured"), Fixture.Tapped[1].Samples[0], CrowdyVoiceTestRampValue(FCrowdyVoiceMic::FrameSamples));
 	TestEqual(TEXT("padded with silence"), Fixture.Tapped[1].Samples[FCrowdyVoiceMic::FrameSamples - 1], static_cast<int16>(0));
+	return true;
+}
+
+// The server tells ids apart by their octets and the maps ignore case, so a lowercase twin must not talk as the player it copies.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVoiceSpeakerKeyTest, "CrowdySDK.CrowdyVoice.ALowercaseIdIsAnotherSpeaker", CrowdyVoiceTestFlags)
+bool FCrowdyVoiceSpeakerKeyTest::RunTest(const FString& Parameters)
+{
+	const FString Upper = TEXT("0123456789ABCDEF0123456789ABCDEF");
+	const FString Lower = Upper.ToLower();
+	const FString NotHex = TEXT("player-web-000000000000000000000");
+	TestEqual(TEXT("a player's key is its actor id"), UVoiceChatSubsystem::SpeakerKeyOf(Upper), Upper);
+	const FString LowerKey = UVoiceChatSubsystem::SpeakerKeyOf(Lower);
+	TestNotEqual(TEXT("its lowercase twin has another"), LowerKey, Upper);
+	TestNotEqual(TEXT("which a sender cannot take by using it as an id"), UVoiceChatSubsystem::SpeakerKeyOf(LowerKey), LowerKey);
+	TestEqual(TEXT("an id that is not hex keeps its text"), UVoiceChatSubsystem::SpeakerKeyOf(NotHex), NotHex);
+
+	UVoiceChatSubsystem* VoiceChat = NewObject<UVoiceChatSubsystem>(GetTransientPackage());
+	TArray<FString> AskedAbout;
+	VoiceChat->ResolveSpeakerUser = [&AskedAbout](const FString& SpeakerUuid, TFunction<void(int64)>) { AskedAbout.Add(SpeakerUuid); };
+	VoiceChat->StartPlaybackForTest();
+	ON_SCOPE_EXIT
+	{
+		VoiceChat->EndPlaybackForTest();
+		VoiceChat->ResolveSpeakerUser = nullptr;
+	};
+	VoiceChat->SetChannelVoice(812, true, ECrowdyChannelVoiceMode::Listen);
+	FCrowdyVoiceTestTalker Talker;
+	VoiceChat->ReceiveChannelAudioForTest(812, Lower, Talker.PacketAt(*this, 0), 0);
+	VoiceChat->UpdatePlaybackForTest(500);
+	TestTrue(TEXT("whose user is looked up by the id it sends with"), AskedAbout.Num() == 1 && AskedAbout[0].Equals(Lower, ESearchCase::CaseSensitive));
+	const TArray<FString> Talkers = VoiceChat->WaitingTalkersForTest();
+	if (TestEqual(TEXT("a talker is announced once"), Talkers.Num(), 1))
+	{
+		TestTrue(TEXT("under the id it sends with, which the server knows, not under the key"), Talkers[0].Equals(Lower, ESearchCase::CaseSensitive));
+	}
 	return true;
 }
 

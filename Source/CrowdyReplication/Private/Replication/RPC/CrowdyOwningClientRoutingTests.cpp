@@ -144,7 +144,7 @@ bool FCrowdyEventNamesNobodyOnAStaleOwnerTest::RunTest(const FString& Parameters
 	const FGuid NewOwner = FGuid::NewGuid();
 	UCrowdyEntitySubsystem* Entities = MakeEntitySubsystem(FGuid::NewGuid());
 	TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->SetupQueuesForTest();
+	Tracker->StartForTest();
 
 	const FGuid NetID = RegisterRemote(Entities, false, OldOwner);
 	TestEqual(TEXT("with nothing heard the record decides"), Entities->ResolveEventAddresseeForTest(NetID, OldOwner, Tracker.Get()), OldOwner);
@@ -165,7 +165,6 @@ bool FCrowdyEventNamesNobodyOnAStaleOwnerTest::RunTest(const FString& Parameters
 	Tracker->HandleEntityOwnerChangedForTest(NetID, NewOwner);
 	TestFalse(TEXT("an id naming another owner names nobody"), Entities->ResolveEventAddresseeForTest(NetID, OldOwner, Tracker.Get()).IsValid());
 
-	Tracker->ReleaseQueuesForTest();
 	return true;
 }
 
@@ -274,7 +273,7 @@ bool FCrowdyWireIdUnheardTest::RunTest(const FString& Parameters)
 	const FGuid Owner = FGuid::NewGuid();
 	UCrowdyEntitySubsystem* Entities = MakeEntitySubsystem(FGuid::NewGuid());
 	TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->SetupQueuesForTest();
+	Tracker->StartForTest();
 
 	const auto RegisterAvatar = [Entities](const FGuid& WriterID) -> FGuid
 	{
@@ -317,7 +316,6 @@ bool FCrowdyWireIdUnheardTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("and the next move starts over"), Entities->IsWireIdUnheardForTest(Moved, Tracker.Get()));
 
 	TestFalse(TEXT("no tracker means no opinion"), Entities->IsWireIdUnheardForTest(Leader, nullptr));
-	Tracker->ReleaseQueuesForTest();
 	return true;
 }
 

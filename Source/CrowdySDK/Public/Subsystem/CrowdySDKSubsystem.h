@@ -290,7 +290,7 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Voice")
 	FOnVoiceMicStateChanged OnVoiceMicStateChanged;
 
-	/** Fires when a player starts or stops talking: their voice rose above the silence gate, or stayed below it for about 0.3 s. Speaker Uuid is that player's actor id. */
+	/** Fires when a player starts or stops talking: their voice rose above the silence gate, or stayed below it for about 0.3 s. Speaker Uuid is that player's actor id, where letter case matters: to find the player, compare To Guid of it with an entity id, or use Get Voice Speaker User Id, never the text itself. */
 	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Voice")
 	FOnVoiceSpeakerTalking OnVoiceSpeakerTalking;
 
@@ -374,7 +374,7 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Crowdy SDK|Voice|Channels")
 	UAudioBus* GetVoiceChannelBusSend(int64 ChannelId, float& SendLevel, bool& bOutputToBusOnly) const;
 
-	/** A speaker started or stopped talking on a channel whose voice you joined. Channel voice plays flat, and someone near you on a shared channel is heard on both. */
+	/** A speaker started or stopped talking on a channel whose voice you joined. Find the player by To Guid of Speaker Uuid, as in On Voice Speaker Talking. Channel voice plays flat, and someone near you on a shared channel is heard on both. */
 	UPROPERTY(BlueprintAssignable, Category = "Crowdy SDK|Voice|Channels")
 	FOnVoiceChannelSpeakerTalking OnVoiceChannelSpeakerTalking;
 
@@ -395,6 +395,8 @@ public:
 	 *
 	 * Extras are entries built with CrowdyUpdateExtras::AppendEntry, sent after the state; receivers before 2.25
 	 * ignore them. They are left off when they would not fit in one datagram beside the state.
+	 *
+	 * bAsync has no effect: the update goes out during the call, so a sender's updates leave in the order it made them.
 	 */
 	void DispatchActorUpdate(const int64 ChunkX, const int64 ChunkY, const int64 ChunkZ,
 	                         const ECrowdyDecayRate DecayRate, const ECrowdyReplicationDistance ReplicationDistance,
@@ -412,6 +414,7 @@ public:
 	/**
 	 * Dispatch a game event. The EventPayload pin accepts any struct type directly.
 	 * Target/TargetID address the event; Everyone broadcasts (legacy behavior).
+	 * Async has no effect: the event goes out during the call, so events arrive in the order they were sent.
 	 */
 	UFUNCTION(BlueprintCallable, CustomThunk, Category="Crowdy SDK|Replication|Events",
 		meta=(DisplayName="Dispatch Game Event", CustomStructureParam="EventPayload", AutoCreateRefTerm="TargetID"))
@@ -423,6 +426,7 @@ public:
 
 	/**
 	 * Dispatch a game event from C++. Pass any USTRUCT directly, no FInstancedStruct wrapper needed.
+	 * bAsync has no effect: the event goes out during the call.
 	 */
 	template<typename T>
 	void DispatchGameEvent(
@@ -447,11 +451,8 @@ public:
 
 	/**
 	 * The whole of putting one game event on the wire, from a BORROWED view of the payload. Every other
-	 * entry point ends here, including the FInstancedStruct one above, which owns the value and optionally
-	 * defers before calling this; so there is a single send and a single description of the frame.
-	 *
-	 * The view is read during the call only, which is why this takes no bAsync: deferring it would outlive
-	 * the value it points at. A caller that needs to defer owns the payload and uses the overload above.
+	 * entry point ends here, so there is a single send and a single description of the frame. The view is
+	 * read during the call only.
 	 */
 	void DispatchGameEventView_Internal(int64 ChunkX, int64 ChunkY, int64 ChunkZ,
 	                                    ECrowdyDecayRate DecayRate, ECrowdyReplicationDistance ReplicationDistance,
@@ -563,16 +564,6 @@ private:
 
 	/** Kept out of line so the templated overload above does not pull the log category into every consumer. */
 	static void WarnNoRegistry(FName SubscriberName);
-
-	/**
-	 * Builds one actor update and sends it. Split out of DispatchActorUpdate so the synchronous caller reaches
-	 * it through references rather than through the deferring lambda's copies, which is what makes the id and
-	 * the payload a contract: both are read in place, so both must outlive the call and stay unmutated in it.
-	 */
-	void BuildAndSendActorUpdate(const int64 ChunkX, const int64 ChunkY, const int64 ChunkZ,
-	                             const ECrowdyDecayRate DecayRate, const ECrowdyReplicationDistance ReplicationDistance,
-	                             const FString& InstigatorID, const FInstancedStruct& ActorStatePayload,
-	                             FCrowdyClassID ClassID, TConstArrayView<uint8> Extras);
 
 	UPROPERTY()
 	UCrowdyWorkerThreadsSubsystem* WorkerThreadsSubsystem;

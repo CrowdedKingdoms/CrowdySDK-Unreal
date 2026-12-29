@@ -1,6 +1,6 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
-#include "Hash/xxhash.h"
+#include "Hash/Blake3.h"
 #include "Misc/AutomationTest.h"
 #include "Messages/GameObjects/FGameEventNotification.h"
 #include "Messages/GameObjects/FGameObjectActivationNotification.h"
@@ -153,7 +153,7 @@ bool FCrowdyMessageFieldsGameEventNotificationTest::RunTest(const FString& Param
 		const uint8 State[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
 		Data.Append(State, 4);
 		Data.Add(static_cast<uint8>(ECrowdyTarget::Owner)); // Target byte
-		EventFieldsTestAppendAscii(Data, "aaaabbbbccccddddeeeeffff00001111"); // TargetID, 32 hex chars
+		EventFieldsTestAppendAscii(Data, "AAAABBBBCCCCDDDDEEEEFFFF00001111"); // TargetID, 32 hex chars
 		Data.Append(USerializationFunctionLibrary::SerializeValue<int64>(888888888)); // Timestamp
 		Data.Add(42);                                                                 // SequenceNumber
 		TestEqual(TEXT("vector C length"), Data.Num(), 119);
@@ -173,7 +173,7 @@ bool FCrowdyMessageFieldsGameEventNotificationTest::RunTest(const FString& Param
 
 	// Vector C2: the same envelope as vector C, but the target id holds octets that are not text. The
 	// key is derived from the 32 octets themselves, so an id outside the hexadecimal alphabet keys on
-	// a 128-bit xxHash of all 32.
+	// a 128-bit hash of all 32.
 	//
 	// This is the vector that tells the two derivations apart. Reading the same octets as a string
 	// first loses them: 0xff cannot begin a UTF-8 sequence, the continuation octets behind it are
@@ -204,11 +204,31 @@ bool FCrowdyMessageFieldsGameEventNotificationTest::RunTest(const FString& Param
 			TArray<uint8> TargetOctets;
 			EventFieldsTestAppendAscii(TargetOctets, "aaaabbbbccccddddeeeeffff00");
 			TargetOctets.Append(NonTextTail, 6);
-			const FXxHash128 Hash = FXxHash128::HashBuffer(TargetOctets.GetData(), TargetOctets.Num());
-			const FGuid ExpectedTargetID(static_cast<uint32>(Hash.HashHigh >> 32), static_cast<uint32>(Hash.HashHigh),
-				static_cast<uint32>(Hash.HashLow >> 32), static_cast<uint32>(Hash.HashLow));
+			const FBlake3Hash Hash = FBlake3::HashBuffer(TargetOctets.GetData(), TargetOctets.Num());
+			FGuid ExpectedTargetID;
+			FMemory::Memcpy(&ExpectedTargetID, Hash.GetBytes(), sizeof(ExpectedTargetID));
+			ExpectedTargetID.A = 0x7C1E5A3D;
 			TestTrue(TEXT("C2: TargetID is derived from the octets"), Message.TargetID == ExpectedTargetID);
 			TestTrue(TEXT("C2: TargetID is a usable key"), Message.TargetID.IsValid());
+		}
+	}
+
+	// Vector C3: an event for an entity whose id is hashed names it by the key's digits, and arrives for that entity.
+	{
+		const FGuid HashedKey = USerializationFunctionLibrary::ToGuid(FString(TEXT("aaaabbbbccccddddeeeeffff00001111")));
+		TArray<uint8> Data;
+		EventFieldsTestAppendMetadataHeader(Data, 64, -1, 2, -3, 8, 0, 0, Uuid);
+		Data.Append(USerializationFunctionLibrary::SerializeValue<uint16>(0x0abc));
+		Data.Append(USerializationFunctionLibrary::SerializeValue<int32>(0));
+		Data.Add(static_cast<uint8>(ECrowdyTarget::Entity));
+		FCrowdyActorId::FromGuid(HashedKey).AppendTo(Data);
+		Data.Append(USerializationFunctionLibrary::SerializeValue<int64>(777777777));
+		Data.Add(7);
+
+		FGameEventNotification Message;
+		if (TestTrue(TEXT("vector C3 (hashed target id) decodes"), CrowdyWireParity::DecodeStrippedPayload(Message, Data)))
+		{
+			TestEqual(TEXT("C3: TargetID"), Message.TargetID, HashedKey);
 		}
 	}
 

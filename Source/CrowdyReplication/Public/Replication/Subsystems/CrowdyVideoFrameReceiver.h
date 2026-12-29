@@ -26,8 +26,8 @@ struct FCrowdyVideoFrame
 	/**
 	 * The key derived from the sender's wire id, which is what the rest of the SDK addresses an actor by.
 	 *
-	 * Two senders whose hexadecimal ids differ only in case derive the same key. Use SenderId to tell two
-	 * senders apart for certain.
+	 * It can name more than one sender, since an entity that changed hands is sent under an id made from its own.
+	 * Compare SenderId to tell two senders apart for certain, with a compare that respects letter case.
 	 */
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy SDK|Video")
 	FGuid SenderUUID;

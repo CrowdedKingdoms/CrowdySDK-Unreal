@@ -204,7 +204,7 @@ bool FCrowdyMovedEntitySurvivesItsOldIdTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	Fixture.Tracker->SetupQueuesForTest();
+	Fixture.Tracker->StartForTest();
 
 	const FGuid NetID = FGuid::NewGuid();
 	const FGuid NewOwner = FGuid::NewGuid();
@@ -252,7 +252,6 @@ bool FCrowdyMovedEntitySurvivesItsOldIdTest::RunTest(const FString& Parameters)
 	Deliver(OldId);
 	TestEqual(TEXT("the move is forgotten with the entity"), Fixture.Tracker->GetGatheredForTest().Num(), 2);
 
-	Fixture.Tracker->ReleaseQueuesForTest();
 	return true;
 }
 
@@ -315,7 +314,7 @@ bool FCrowdyInventedIdCannotSpeakForAnEntityTest::RunTest(const FString& Paramet
 	{
 		return false;
 	}
-	Fixture.Tracker->SetupQueuesForTest();
+	Fixture.Tracker->StartForTest();
 
 	const FGuid NetID = FGuid::NewGuid();
 	const FCrowdyActorId RealId = FCrowdyActorId::FromGuid(NetID);
@@ -363,7 +362,6 @@ bool FCrowdyInventedIdCannotSpeakForAnEntityTest::RunTest(const FString& Paramet
 	Deliver(FCrowdyActorId::ForOwner(NetID, FGuid::NewGuid()));
 	TestEqual(TEXT("after which an owner id is heard again"), Fixture.Tracker->GetGatheredForTest().Num(), 2);
 
-	Fixture.Tracker->ReleaseQueuesForTest();
 	return true;
 }
 
@@ -378,7 +376,7 @@ bool FCrowdyTrackedRemoteEntitiesListTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	Fixture.Tracker->SetupQueuesForTest();
+	Fixture.Tracker->StartForTest();
 	TestEqual(TEXT("CONTROL: nothing is tracked before anything appears"), Fixture.Tracker->GetTrackedRemoteEntities().Num(), 0);
 
 	const FGuid Staying = FGuid::NewGuid();
@@ -401,7 +399,6 @@ bool FCrowdyTrackedRemoteEntitiesListTest::RunTest(const FString& Parameters)
 	Fixture.Tracker->CheckTimeoutsForTest();
 	TestEqual(TEXT("one that timed out is no longer listed either"), Fixture.Tracker->GetTrackedRemoteEntities().Num(), 0);
 
-	Fixture.Tracker->ReleaseQueuesForTest();
 	return true;
 }
 

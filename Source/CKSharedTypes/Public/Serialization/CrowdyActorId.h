@@ -12,7 +12,7 @@
  * The 32 octets that address an actor on the wire.
  *
  * The server treats these as 32 opaque bytes with no interior structure and no terminator. They are
- * lowercase hexadecimal by convention, which is what makes a 128-bit key derivable from them, but that
+ * uppercase hexadecimal by convention, which is what makes a 128-bit key derivable from them, but that
  * is a convention and not a guarantee: a server-originated event writes two binary GUIDs into the same
  * region, and a server-originated channel notification leaves it empty or filled with something that is
  * not text. So the value is carried as octets and read as text only where a layout says it is text.

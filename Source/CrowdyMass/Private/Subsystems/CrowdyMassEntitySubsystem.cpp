@@ -4235,6 +4235,7 @@ UMassEntityConfigAsset* UCrowdyMassEntitySubsystem::GetOrBuildDerivedEntityConfi
 		// MassCrowd's LOD processor gives viewers only to LOD settings with its tag; without it these entities stay at Off and never promote.
 		VisualizationTrait->LODParams.FilterTag = FMassCrowdTag::StaticStruct();
 		VisualizationTrait->Params.RepresentationActorManagementClass = UCrowdyMassRepresentationActorManagement::StaticClass();
+		RemoteEntityTrait->bUseVisibleDistances = true;
 
 		// The three levels below the nearest keep drawing as skinned instances, and the engine reads the
 		// first non-actor entry in that table as what to draw while a spawn is still in flight, so the crowd
@@ -4265,6 +4266,8 @@ UMassEntityConfigAsset* UCrowdyMassEntitySubsystem::GetOrBuildDerivedEntityConfi
 
 		VisualizationTrait->LODParams.BaseLODDistance[EMassLOD::Medium] = NearTierDistance;
 		VisualizationTrait->LODParams.VisibleLODDistance[EMassLOD::Medium] = NearTierVisibleDistance;
+		VisualizationTrait->LODParams.DistanceToFrustum = FCrowdyMassNearTierDerivation::VisibleMarginCm;
+		VisualizationTrait->LODParams.DistanceToFrustumHysteresis = FCrowdyMassNearTierDerivation::VisibleMarginKeptCm;
 
 		// The ceiling on how many of these actors exist at once. The nearest entities take them and the rest
 		// stay crowd rows however close they come, which is what stops a crowd walking into the camera from

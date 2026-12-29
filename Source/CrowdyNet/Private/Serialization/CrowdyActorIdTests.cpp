@@ -18,7 +18,7 @@ namespace
 	/** 32 octets of text, the form an id takes in practice. */
 	FCrowdyActorId TextActorId()
 	{
-		return FCrowdyActorId::FromAnsiLiteral("0123456789abcdef0123456789abcdef");
+		return FCrowdyActorId::FromAnsiLiteral("0123456789ABCDEF0123456789ABCDEF");
 	}
 
 	/** 32 octets that are not text: two binary GUIDs, which is what a server-originated event puts there. */
@@ -251,7 +251,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyActorIdGuidDerivationTest,
 	"CrowdySDK.Wire.ActorIdGuidDerivationIsUnchanged", CrowdyActorIdTestFlags)
 bool FCrowdyActorIdGuidDerivationTest::RunTest(const FString& Parameters)
 {
-	const FString Text = TEXT("0123456789abcdef0123456789abcdef");
+	const FString Text = TEXT("0123456789ABCDEF0123456789ABCDEF");
 	const FCrowdyActorId Id = TextActorId();
 
 	const FGuid KeyFromOctets = USerializationFunctionLibrary::ToGuid(Id);
@@ -265,6 +265,11 @@ bool FCrowdyActorIdGuidDerivationTest::RunTest(const FString& Parameters)
 	// the same key.
 	TestEqual(TEXT("a key round trips through its own 32 hex digits"),
 		USerializationFunctionLibrary::ToGuid(KeyFromOctets.ToString(EGuidFormats::Digits)), KeyFromOctets);
+
+	// The server tells ids apart by their octets, so a lowercase spelling is another actor and must not take this one's key.
+	const FGuid KeyFromLowercase = USerializationFunctionLibrary::ToGuid(Text.ToLower());
+	TestNotEqual(TEXT("a lowercase spelling keys apart from its uppercase twin"), KeyFromLowercase, KeyFromText);
+	TestTrue(TEXT("and names an actor of its own"), KeyFromLowercase.IsValid());
 
 	// Text that is not 32 octets describes no actor, so it derives no key rather than reading past its end.
 	TestEqual(TEXT("text too short to be an id derives no key"),
@@ -292,12 +297,12 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyActorIdGuidRejectsAtAnyPositionTest,
 	"CrowdySDK.Wire.ActorIdGuidKeysANonHexIdOnAllItsOctets", CrowdyActorIdTestFlags)
 bool FCrowdyActorIdGuidRejectsAtAnyPositionTest::RunTest(const FString& Parameters)
 {
-	const FGuid Hex = USerializationFunctionLibrary::ToGuid(FCrowdyActorId::FromAnsiLiteral("0123456789abcdef0123456789abcdef"));
+	const FGuid Hex = USerializationFunctionLibrary::ToGuid(FCrowdyActorId::FromAnsiLiteral("0123456789ABCDEF0123456789ABCDEF"));
 	TSet<FGuid> Keys;
 
 	for (int32 Position = 0; Position < FCrowdyActorId::NumOctets; ++Position)
 	{
-		char Text[FCrowdyActorId::NumOctets + 1] = "0123456789abcdef0123456789abcdef";
+		char Text[FCrowdyActorId::NumOctets + 1] = "0123456789ABCDEF0123456789ABCDEF";
 		Text[Position] = 'Z';
 
 		const FGuid Key = USerializationFunctionLibrary::ToGuid(FCrowdyActorId::FromAnsiLiteral(Text));
@@ -316,6 +321,26 @@ bool FCrowdyActorIdGuidRejectsAtAnyPositionTest::RunTest(const FString& Paramete
 	};
 	TestNotEqual(TEXT("two kit mobs key apart"), USerializationFunctionLibrary::ToGuid(KitId("M10,-4@3")), USerializationFunctionLibrary::ToGuid(KitId("M10,-4@4")));
 
+	return true;
+}
+
+// Anyone can work out the key of a hashed id, so no other id may produce it: not its digits, and not an owner-tagged id carrying it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyActorIdHashedKeyCannotBeSentTest,
+	"CrowdySDK.Wire.AHashedActorIdsKeyCannotBeSentAsAnId", CrowdyActorIdTestFlags)
+bool FCrowdyActorIdHashedKeyCannotBeSentTest::RunTest(const FString& Parameters)
+{
+	const FCrowdyActorId Victims[] = { FCrowdyActorId::FromAnsiLiteral("0123456789abcdef0123456789abcdef"), FCrowdyActorId::FromAnsiLiteral("M10,-4@3 a game kit mob, padded ") };
+	for (const FCrowdyActorId& Victim : Victims)
+	{
+		const FGuid Key = USerializationFunctionLibrary::ToGuid(Victim);
+		const FGuid FromDigits = USerializationFunctionLibrary::ToGuid(FCrowdyActorId::FromGuid(Key));
+		const FGuid FromOwnerTag = USerializationFunctionLibrary::ToGuid(FCrowdyActorId::ForOwner(Key, FGuid::NewGuid()));
+		TestNotEqual(TEXT("the key's own digits are another actor"), FromDigits, Key);
+		TestNotEqual(TEXT("and so is an owner-tagged id carrying it"), FromOwnerTag, Key);
+		TestNotEqual(TEXT("whose digits name a third"), USerializationFunctionLibrary::ToGuid(FCrowdyActorId::FromGuid(FromDigits)), FromDigits);
+		TestEqual(TEXT("a message can still be addressed to it by those digits"), USerializationFunctionLibrary::TargetToGuid(FCrowdyActorId::FromGuid(Key)), Key);
+		TestEqual(TEXT("or by its own id"), USerializationFunctionLibrary::TargetToGuid(Victim), Key);
+	}
 	return true;
 }
 

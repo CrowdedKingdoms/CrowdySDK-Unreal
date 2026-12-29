@@ -11,6 +11,7 @@
 #include "Subsystem/CrowdyGameSession.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Utils/SerializationFunctionLibrary.h"
 
 namespace CrowdyActorOwnersTest
 {
@@ -306,6 +307,48 @@ bool FCrowdyActorOwnersSendsDigitsTest::RunTest(const FString& Parameters)
 	Rig.Ask(PlayerActor);
 	Rig.Drain();
 	TestTrue(TEXT("the 32-digit id"), Rig.SentBody().Contains(FString::Printf(TEXT("\"uuids\":[\"%s\"]"), *DigitsOf(PlayerActor))));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyActorOwnersAsksInTheSendersSpellingTest,
+	"CrowdySDK.Services.ActorOwners.ALowercaseIdIsAskedAndAnsweredAsItIsSpelled", ActorOwnersTestFlags)
+
+bool FCrowdyActorOwnersAsksInTheSendersSpellingTest::RunTest(const FString& Parameters)
+{
+	const FString Upper = DigitsOf(PlayerActor);
+	const FString Lower = Upper.ToLower();
+	FActorOwnersRig Rig(OneRecord(Lower, TEXT("42")));
+	if (!TestTrue(TEXT("client built"), Rig.Client.IsValid()))
+	{
+		return false;
+	}
+	const auto Ask = [&Rig](const FString& Uuid)
+	{
+		Rig.Owners->ResolveActorOwner(Uuid, [&Rig](const FCrowdyActorOwner& Owner) { Rig.Answers.Add(Owner); });
+	};
+	Rig.Ask(USerializationFunctionLibrary::ToGuid(Lower));
+	TestTrue(TEXT("its entity id alone names no one"), Rig.Answers.Num() == 1 && Rig.Answers[0].Result == ECrowdyActorOwnerResult::Unknown);
+	Rig.Answers.Reset();
+	Ask(Lower);
+	Ask(Upper);
+	Rig.Drain();
+	const FString Body = Rig.SentBody();
+	TestTrue(TEXT("both spellings are asked for"), Body.Contains(Lower, ESearchCase::CaseSensitive) && Body.Contains(Upper, ESearchCase::CaseSensitive));
+	if (TestEqual(TEXT("both are answered"), Rig.Answers.Num(), 2))
+	{
+		TestEqual(TEXT("the lowercase one with its record's user"), Rig.Answers[0].UserId, 42LL);
+		TestEqual(TEXT("its uppercase twin with no one"), Rig.Answers[1].UserId, 0LL);
+	}
+	Ask(Lower);
+	TestTrue(TEXT("a known one is answered at once"), Rig.Answers.Num() == 3 && Rig.Answers[2].UserId == 42);
+
+	const FCrowdyActorId Tagged = FCrowdyActorId::ForOwner(OtherActor, PlayerActor);
+	FActorOwnersRig Forged(OneRecord(Tagged.ToString(), TEXT("43")));
+	Forged.Owners->ResolveActorOwner(Tagged.ToString(), [&Forged](const FCrowdyActorOwner& Owner) { Forged.Answers.Add(Owner); });
+	Forged.Ask(OtherActor);
+	Forged.Drain();
+	TestTrue(TEXT("an owner-tagged id names no one, and never the entity it carries"), Forged.Answers.Num() == 2
+		&& Forged.Answers[0].UserId == 0 && Forged.Answers[1].UserId == 0 && !Forged.SentBody().Contains(Tagged.ToString()));
 	return true;
 }
 

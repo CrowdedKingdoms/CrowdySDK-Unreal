@@ -8,6 +8,7 @@
 #include "HAL/PlatformTime.h"
 #include "Network/CrowdyCpp/CrowdyCppClientSubsystem.h"
 #include "Subsystem/CrowdyGameSession.h"
+#include "Utils/SerializationFunctionLibrary.h"
 
 using namespace CrowdyServiceApi;
 
@@ -35,8 +36,22 @@ namespace
 		return UserId > 0 && FGuid::ParseExact(Uuid, EGuidFormats::Digits, Parsed) && Parsed.IsValid();
 	}
 
+	// Whether an entity id's own digits are an id its actor could send under, which a hashed id's are not.
+	bool IsSpelledByItsDigits(const FGuid& ActorId)
+	{
+		return USerializationFunctionLibrary::ToGuid(FCrowdyActorId::FromGuid(ActorId)) == ActorId;
+	}
+
+	// Case-sensitive, because the server tells ids apart by it.
+	struct FActorUuidKeyFuncs : TDefaultMapHashableKeyFuncs<FString, int64, false>
+	{
+		static bool Matches(const FString& A, const FString& B) { return A.Equals(B, ESearchCase::CaseSensitive); }
+		static uint32 GetKeyHash(const FString& Key) { return FCrc::StrCrc32(*Key); }
+	};
+	using FOwnersByUuid = TMap<FString, int64, FDefaultSetAllocator, FActorUuidKeyFuncs>;
+
 	// Every record that names its owner by a positive userId; false when the answer cannot be read at all.
-	bool ReadRegisteredOwners(const FCrowdyCppJsonResult& Result, TMap<FGuid, int64>& OutOwners)
+	bool ReadRegisteredOwners(const FCrowdyCppJsonResult& Result, FOwnersByUuid& OutOwners)
 	{
 		const TArray<TSharedPtr<FJsonValue>>* Records = nullptr;
 		if (!Result.bTransportOk || !Result.Data.IsValid() || !Result.Data->TryGetArrayField(TEXT("batchLookupActors"), Records))
@@ -48,16 +63,14 @@ namespace
 		{
 			const TSharedPtr<FJsonObject>* Record = nullptr;
 			FString Uuid;
-			FGuid RecordId;
 			int64 UserId = 0;
-			if (!Value.IsValid() || !Value->TryGetObject(Record) || !(*Record)->TryGetStringField(TEXT("uuid"), Uuid)
-				|| !FGuid::ParseExact(Uuid, EGuidFormats::Digits, RecordId))
+			if (!Value.IsValid() || !Value->TryGetObject(Record) || !(*Record)->TryGetStringField(TEXT("uuid"), Uuid))
 			{
 				continue;
 			}
 			if (ReadWholeInt64(*Record, TEXT("userId"), UserId) && UserId > 0)
 			{
-				OutOwners.Add(RecordId, UserId);
+				OutOwners.Add(Uuid, UserId);
 			}
 		}
 		return true;
@@ -205,6 +218,12 @@ void UCrowdyActorOwners::ResolveActorOwner(const FGuid& ActorId, FOwnerCallback 
 		OnResolved(UnknownActorOwner());
 		return;
 	}
+	// A hashed id's digits are not its actor's id, so only its text can ask. Not remembered, or it would answer for the text too.
+	if (!AskedAs.Contains(ActorId) && !IsSpelledByItsDigits(ActorId))
+	{
+		OnResolved(UnknownActorOwner());
+		return;
+	}
 
 	Pending.FindOrAdd(ActorId).Add(MoveTemp(OnResolved));
 	if (InFlight.Contains(ActorId) || FlushHandle.IsValid())
@@ -217,6 +236,32 @@ void UCrowdyActorOwners::ResolveActorOwner(const FGuid& ActorId, FOwnerCallback 
 		FlushLookups();
 		return false;
 	}));
+}
+
+void UCrowdyActorOwners::ResolveActorOwner(const FString& ActorUuid, FOwnerCallback OnResolved)
+{
+	const FGuid ActorId = USerializationFunctionLibrary::ToGuid(ActorUuid);
+	if (ActorId.IsValid() && !ActorUuid.Equals(ActorId.ToString(EGuidFormats::Digits), ESearchCase::CaseSensitive))
+	{
+		// An owner-tagged id is no player's own, and its answer would be kept as that of the entity it carries.
+		if (IsSpelledByItsDigits(ActorId))
+		{
+			OnResolved(UnknownActorOwner());
+			return;
+		}
+		AskedAs.Add(ActorId, ActorUuid);
+	}
+	ResolveActorOwner(ActorId, MoveTemp(OnResolved));
+	if (!Pending.Contains(ActorId))
+	{
+		AskedAs.Remove(ActorId);
+	}
+}
+
+FString UCrowdyActorOwners::UuidToAsk(const FGuid& ActorId) const
+{
+	const FString* Uuid = AskedAs.Find(ActorId);
+	return Uuid ? *Uuid : ActorId.ToString(EGuidFormats::Digits);
 }
 
 void UCrowdyActorOwners::FlushLookups()
@@ -258,7 +303,7 @@ void UCrowdyActorOwners::SendLookup(FCrowdyCppClient& Client, TArray<FGuid> Acto
 	for (const FGuid& ActorId : ActorIds)
 	{
 		InFlight.Add(ActorId);
-		Uuids.Add(MakeShared<FJsonValueString>(ActorId.ToString(EGuidFormats::Digits)));
+		Uuids.Add(MakeShared<FJsonValueString>(UuidToAsk(ActorId)));
 	}
 	const TSharedPtr<FJsonObject> Input = MakeShared<FJsonObject>();
 	Input->SetArrayField(TEXT("uuids"), Uuids);
@@ -277,7 +322,7 @@ void UCrowdyActorOwners::SendLookup(FCrowdyCppClient& Client, TArray<FGuid> Acto
 
 void UCrowdyActorOwners::HandleLookup(const TArray<FGuid>& ActorIds, int64 AppId, const FCrowdyCppJsonResult& Result)
 {
-	TMap<FGuid, int64> Registered;
+	FOwnersByUuid Registered;
 	const bool bRead = ReadRegisteredOwners(Result, Registered);
 	const FCrowdyActorOwner Failed = MakeActorOwner(ECrowdyActorOwnerResult::Failed,
 		Result.bTransportOk ? FString(TEXT("The server's answer could not be read.")) : FailureMessage(Result));
@@ -287,7 +332,7 @@ void UCrowdyActorOwners::HandleLookup(const TArray<FGuid>& ActorIds, int64 AppId
 	for (const FGuid& ActorId : ActorIds)
 	{
 		InFlight.Remove(ActorId);
-		const int64* UserId = Registered.Find(ActorId);
+		const int64* UserId = Registered.Find(UuidToAsk(ActorId));
 		const FCrowdyActorOwner Owner = !bRead ? Failed
 			: UserId ? MakeActorOwner(ECrowdyActorOwnerResult::Confirmed, FString(), *UserId) : UnknownActorOwner();
 		if (bSameApp)
@@ -345,6 +390,7 @@ void UCrowdyActorOwners::AnswerWaiters(const FGuid& ActorId, const FCrowdyActorO
 {
 	TArray<FOwnerCallback> Waiters;
 	Pending.RemoveAndCopyValue(ActorId, Waiters);
+	AskedAs.Remove(ActorId);
 	for (const FOwnerCallback& Waiter : Waiters)
 	{
 		Waiter(Owner);

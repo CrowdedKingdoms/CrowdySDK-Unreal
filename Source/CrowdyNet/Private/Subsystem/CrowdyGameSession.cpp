@@ -50,10 +50,33 @@ FGuid UCrowdyGameSession::ReplaceActorID()
 	return GameSessionInfo.ID;
 }
 
+namespace
+{
+	// Everything this client sends spells its id as an entity id's uppercase digits, so an id set as other text becomes such digits here.
+	FString SendableActorId(const FString& Text)
+	{
+		FGuid Id;
+		if (!FGuid::ParseExact(Text, EGuidFormats::Digits, Id))
+		{
+			Id = USerializationFunctionLibrary::ToGuid(Text);
+			if (!Id.IsValid())
+			{
+				return Text;
+			}
+		}
+		// Digits other clients would not read back as this id, which a hashed key's are not.
+		if (USerializationFunctionLibrary::ToGuid(FCrowdyActorId::FromGuid(Id)) != Id)
+		{
+			Id.A = ~Id.A;
+		}
+		return Id.ToString(EGuidFormats::Digits);
+	}
+}
+
 void UCrowdyGameSession::SetUUID(FString InUUID)
 {
 	// A change mid-sign-in would re-key the player under an id nothing recorded.
-	if (bSignedIn && USerializationFunctionLibrary::ToGuid(InUUID) != GameSessionInfo.ID)
+	if (bSignedIn && USerializationFunctionLibrary::ToGuid(SendableActorId(InUUID)) != GameSessionInfo.ID)
 	{
 		UE_CLOG(!bWarnedSetUUIDWhileSignedIn, LogCrowdyNet, Warning,
 			TEXT("Set UUID ignored: the SDK mints a signed-in player's actor id itself, and keeps %s for this sign-in."), *GameSessionInfo.UUID);
@@ -65,16 +88,17 @@ void UCrowdyGameSession::SetUUID(FString InUUID)
 
 void UCrowdyGameSession::SetActorID(const FString& InUUID, const bool bMinted)
 {
-	const FGuid NewID = USerializationFunctionLibrary::ToGuid(InUUID);
+	const FString ActorID = SendableActorId(InUUID);
+	const FGuid NewID = USerializationFunctionLibrary::ToGuid(ActorID);
 	if (NewID != GameSessionInfo.ID)
 	{
 		bActorIDOfSignIn = bSignedIn;
 		bActorIDMinted = bMinted;
 		CloseConnectionBeforeRekey();
 	}
-	GameSessionInfo.UUID = InUUID;
+	GameSessionInfo.UUID = ActorID;
 	GameSessionInfo.ID = NewID;
-	OnOwnerUUIDUpdated.Broadcast(InUUID);
+	OnOwnerUUIDUpdated.Broadcast(ActorID);
 }
 
 void UCrowdyGameSession::CloseConnectionBeforeRekey() const
