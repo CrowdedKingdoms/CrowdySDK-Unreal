@@ -812,6 +812,9 @@ struct FCrowdyMassNearTierTraceCollisionTestAccess
 
 	static void Clear(UCrowdyMassNearTierComponent& View) { View.ClearAppliedTraceCollision(); }
 
+	static void MoveBodies(UCrowdyMassNearTierComponent& View) { View.MoveTraceBodies(false); }
+	static void ReleaseBodies(UCrowdyMassNearTierComponent& View) { View.ReleaseTraceBodies(); }
+
 	static bool HasApplied(const UCrowdyMassNearTierComponent& View) { return View.bHasAppliedTraceCollision; }
 };
 
@@ -857,6 +860,60 @@ bool FCrowdyMassNearTierTraceCollisionStaysOffDecorationTest::RunTest(const FStr
 	TestFalse(TEXT("and the tagged component's"),
 		CollisionEnabledHasQuery(HitBox->BodyInstance.GetCollisionEnabled(false)));
 	TestTrue(TEXT("and still leaves the decoration alone"), Decoration->BodyInstance.GetCollisionEnabled(false) == ECollisionEnabled::NoCollision);
+	return true;
+}
+
+/** The view moves the mesh's collision bodies itself while it answers traces for an entity, and hands them back after. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyMassNearTierMovesItsOwnTraceBodiesTest,
+	"CrowdySDK.Mass.NearTierMovesItsOwnTraceBodies", CrowdyMassNearTierViewTestFlags)
+bool FCrowdyMassNearTierMovesItsOwnTraceBodiesTest::RunTest(const FString& Parameters)
+{
+	using FFixture = FCrowdyMassNearTierViewTestFixture;
+	using FAccess = FCrowdyMassNearTierTraceCollisionTestAccess;
+
+	const TStrongObjectPtr<ACrowdyMassNearTierActor> Shell(FFixture::MakeShell());
+	USkeletalMeshComponent* Mesh = Shell->Mesh;
+	Mesh->SetSkinnedAssetAndUpdate(FFixture::MakeStandInAsset(Shell.Get()));
+
+	Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	const auto EngineMovesThem = [Mesh]() { return Mesh->KinematicBonesUpdateType == EKinematicBonesUpdateToPhysics::SkipSimulatingBones; };
+	FAccess::Apply(*Shell->NearTier, true);
+	TestTrue(TEXT("the engine still moves the bodies until the view's first tick, so a move into place carries them"), EngineMovesThem());
+	FAccess::MoveBodies(*Shell->NearTier);
+	TestTrue(TEXT("then leaves them alone while the view moves them"),
+		Mesh->KinematicBonesUpdateType == EKinematicBonesUpdateToPhysics::SkipAllBones);
+	FAccess::ReleaseBodies(*Shell->NearTier);
+	TestTrue(TEXT("and has them back when the actor is shown somewhere else"), EngineMovesThem());
+
+	FAccess::MoveBodies(*Shell->NearTier);
+	FAccess::Clear(*Shell->NearTier);
+	TestTrue(TEXT("and once the view lets go"), EngineMovesThem());
+
+	FAccess::Apply(*Shell->NearTier, true);
+	FAccess::MoveBodies(*Shell->NearTier);
+	Mesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	FAccess::MoveBodies(*Shell->NearTier);
+	TestTrue(TEXT("a mesh that gains physics goes back to the engine"), EngineMovesThem());
+
+	Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+	Mesh->bEnablePerPolyCollision = true;
+	FAccess::MoveBodies(*Shell->NearTier);
+	TestTrue(TEXT("a mesh hit against its triangles is never taken over"), EngineMovesThem());
+
+	Mesh->bEnablePerPolyCollision = false;
+	Mesh->KinematicBonesUpdateType = EKinematicBonesUpdateToPhysics::SkipAllBones;
+	FAccess::MoveBodies(*Shell->NearTier);
+	FAccess::Clear(*Shell->NearTier);
+	TestFalse(TEXT("and a class's own choice survives"), EngineMovesThem());
+
+	float Seconds = 0.0f;
+	int32 Refreshes = 0;
+	for (int32 Frame = 0; Frame < 100; ++Frame)
+	{
+		Refreshes += CrowdyMassNearTier::AdvanceTraceBodyClock(Seconds, 0.01f, 30.0f) ? 1 : 0;
+	}
+	TestTrue(TEXT("a second at 100 frames refreshes 30 times"), FMath::Abs(Refreshes - 30) <= 1);
+	TestTrue(TEXT("a rate of zero refreshes every frame"), CrowdyMassNearTier::AdvanceTraceBodyClock(Seconds, 0.001f, 0.0f));
 	return true;
 }
 

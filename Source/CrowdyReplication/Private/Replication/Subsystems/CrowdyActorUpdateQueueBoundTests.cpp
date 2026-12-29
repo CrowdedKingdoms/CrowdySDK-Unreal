@@ -3,15 +3,16 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Data/CrowdyRenderingBackendTestTypes.h"
-#include "HAL/IConsoleManager.h"
+#include "GameFramework/Actor.h"
 #include "Misc/AutomationTest.h"
+#include "Replication/Executor/ActorUpdateExecutor.h"
 #include "Replication/Subsystems/CrowdyActorManager.h"
 #include "Replication/Subsystems/CrowdyActorTracker.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 
-// A remote sender decides how fast actor updates arrive, so every queue they wait in has a ceiling. Past it an
-// update is dropped and counted rather than held, and the queue takes updates again as soon as it drains.
+// A remote sender decides how fast actor updates arrive and for how many entities, so everything they wait in has a
+// ceiling, and takes updates again as soon as there is room.
 namespace
 {
 	constexpr EAutomationTestFlags CrowdyActorUpdateQueueBoundTestFlags =
@@ -24,67 +25,80 @@ namespace
 		Update.ServerTimestamp = 1000;
 		return Update;
 	}
-
-	// Sets the tracker's queue ceiling for one case and puts the project's value back afterwards.
-	struct FScopedQueuedUpdateCeiling
-	{
-		IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(TEXT("crowdy.replication.tracker.maxqueuedupdates"));
-		int32 Previous = Variable ? Variable->GetInt() : 0;
-
-		explicit FScopedQueuedUpdateCeiling(const int32 Ceiling)
-		{
-			if (Variable)
-			{
-				Variable->Set(Ceiling, ECVF_SetByCode);
-			}
-		}
-
-		~FScopedQueuedUpdateCeiling()
-		{
-			if (Variable)
-			{
-				Variable->Set(Previous, ECVF_SetByCode);
-			}
-		}
-	};
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyTrackerQueueDropsPastItsCeilingTest,
-	"CrowdySDK.Replication.TrackerQueueDropsPastItsCeiling",
+// An entity waiting to appear counts toward the ceiling, and one refused is not remembered, so it appears later.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyTrackerRefusesPastItsCeilingTest,
+	"CrowdySDK.Replication.TrackerRefusesEntitiesPastMaxTrackedActors",
 	CrowdyActorUpdateQueueBoundTestFlags)
 
-bool FCrowdyTrackerQueueDropsPastItsCeilingTest::RunTest(const FString&)
+bool FCrowdyTrackerRefusesPastItsCeilingTest::RunTest(const FString&)
 {
-	const FScopedQueuedUpdateCeiling Ceiling(4);
-	if (!TestNotNull(TEXT("the ceiling is a console variable"), Ceiling.Variable))
-	{
-		return false;
-	}
-
-	// No worker pool stands behind this tracker, which is exactly the state in which nothing drains the queues.
-	AddExpectedMessagePlain(TEXT("worker pool is not accepting work"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
-	AddExpectedMessagePlain(TEXT("dropped in total"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	AddExpectedMessagePlain(TEXT("which is the configured Max Tracked Actors"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
 
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->SetupQueuesForTest();
+	Tracker->Configure(4, 3.0f);
+	Tracker->StartForTest();
 
+	TArray<FGuid> Ids;
 	for (int32 Index = 0; Index < 6; ++Index)
 	{
-		Tracker->EnqueueUpdateForTest(MakeUpdate(FGuid::NewGuid()));
+		Ids.Add(FGuid::NewGuid());
+		Tracker->EnqueueUpdateForTest(MakeUpdate(Ids.Last()));
 	}
 
-	TestEqual(TEXT("the queues hold no more than the ceiling"), Tracker->NumQueuedUpdatesForTest(), 4);
-	TestEqual(TEXT("and count what they refused"), Tracker->NumQueuedUpdatesDroppedForTest(), 2);
+	TestEqual(TEXT("no more than the ceiling wait to appear"), Tracker->NumPendingAppearancesForTest(), 4);
+	TestFalse(TEXT("and one refused is not remembered as heard"), Tracker->IsHeardForTest(Ids[5]));
 
-	// Consumers taking updates out is what gives the ceiling back.
-	Tracker->ProcessAllShardsForTest();
-	TestEqual(TEXT("a drained queue counts nothing waiting"), Tracker->NumQueuedUpdatesForTest(), 0);
+	Tracker->EnqueueUpdateForTest(MakeUpdate(Ids[0]));
+	TestEqual(TEXT("a second update from one that waits adds nothing"), Tracker->NumPendingAppearancesForTest(), 4);
 
-	Tracker->EnqueueUpdateForTest(MakeUpdate(FGuid::NewGuid()));
-	TestEqual(TEXT("and takes updates again"), Tracker->NumQueuedUpdatesForTest(), 1);
-	TestEqual(TEXT("without counting another drop"), Tracker->NumQueuedUpdatesDroppedForTest(), 2);
+	Tracker->FlushAppearancesForTest();
+	TestTrue(TEXT("those that waited are tracked once they appeared"), Tracker->IsTrackedForTest(Ids[0]) && Tracker->IsTrackedForTest(Ids[3]));
 
-	Tracker->ReleaseQueuesForTest();
+	Tracker->EnqueueUpdateForTest(MakeUpdate(Ids[5]));
+	TestEqual(TEXT("a full tracker still refuses"), Tracker->NumPendingAppearancesForTest(), 0);
+
+	Tracker->ForgetTrackedActorForTest(Ids[0]);
+	Tracker->EnqueueUpdateForTest(MakeUpdate(Ids[5]));
+	TestEqual(TEXT("and takes a new one as soon as one is gone"), Tracker->NumPendingAppearancesForTest(), 1);
+	return true;
+}
+
+// An entity that goes before the tick that would announce it never appears, so nothing is left standing with no updates.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyTrackerGoneBeforeItAppearsTest,
+	"CrowdySDK.Replication.TrackerAnnouncesNothingForAnEntityGoneBeforeItsTick",
+	CrowdyActorUpdateQueueBoundTestFlags)
+
+bool FCrowdyTrackerGoneBeforeItAppearsTest::RunTest(const FString&)
+{
+	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
+	const TStrongObjectPtr<UCrowdyActorManager> Manager(NewObject<UCrowdyActorManager>(GetTransientPackage()));
+	const TStrongObjectPtr<UCrowdyRecordingBackend> Backend(NewObject<UCrowdyRecordingBackend>(GetTransientPackage()));
+	Manager->SetBackend(Backend.Get());
+	Manager->BindToTrackerForTest(Tracker.Get());
+	Manager->RegisterStateClass(FCrowdyActorState::StaticStruct(), AActor::StaticClass());
+	Tracker->StartForTest();
+
+	FCrowdyActorUpdate Gone = MakeUpdate(FGuid::NewGuid());
+	Gone.State = FInstancedStruct::Make(FCrowdyActorState());
+	Tracker->EnqueueUpdateForTest(Gone);
+	TestFalse(TEXT("it was never announced, so it is not reported gone"), Tracker->ForgetTrackedActorForTest(Gone.UUID));
+
+	FCrowdyActorUpdate Quiet = Gone;
+	Quiet.UUID = FGuid::NewGuid();
+	Tracker->EnqueueUpdateForTest(Quiet);
+	Tracker->BackdateHeardForTest(Quiet.UUID, 3600.0);
+	Tracker->CheckTimeoutsForTest();
+
+	Tracker->FlushAppearancesForTest();
+	TestEqual(TEXT("neither the one that left nor the one that timed out appears"), Backend->ActivatedSlots.Num(), 0);
+
+	FCrowdyActorUpdate Here = Gone;
+	Here.UUID = FGuid::NewGuid();
+	Tracker->EnqueueUpdateForTest(Here);
+	Tracker->FlushAppearancesForTest();
+	TestEqual(TEXT("CONTROL: one that stayed does"), Backend->ActivatedSlots.Num(), 1);
 	return true;
 }
 
@@ -96,10 +110,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyTrackerDropsItsOwnRetiredIdTest,
 
 bool FCrowdyTrackerDropsItsOwnRetiredIdTest::RunTest(const FString&)
 {
-	AddExpectedMessagePlain(TEXT("worker pool is not accepting work"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
-
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->SetupQueuesForTest();
+	Tracker->StartForTest();
 	Tracker->ToggleOwnerTracking(false);
 	const FGuid Old = FGuid::NewGuid();
 	const FGuid New = FGuid::NewGuid();
@@ -108,11 +120,9 @@ bool FCrowdyTrackerDropsItsOwnRetiredIdTest::RunTest(const FString&)
 
 	Tracker->EnqueueUpdateForTest(MakeUpdate(Old));
 	Tracker->EnqueueUpdateForTest(MakeUpdate(New));
-	TestEqual(TEXT("its own updates, under either id, are not taken in"), Tracker->NumQueuedUpdatesForTest(), 0);
+	TestEqual(TEXT("its own updates, under either id, are not taken in"), Tracker->NumPendingAppearancesForTest(), 0);
 	Tracker->EnqueueUpdateForTest(MakeUpdate(FGuid::NewGuid()));
-	TestEqual(TEXT("a peer's is"), Tracker->NumQueuedUpdatesForTest(), 1);
-
-	Tracker->ReleaseQueuesForTest();
+	TestEqual(TEXT("a peer's is"), Tracker->NumPendingAppearancesForTest(), 1);
 	return true;
 }
 
@@ -125,16 +135,14 @@ bool FCrowdyTrackerConfigureAfterSetupKeepsItsSetsTest::RunTest(const FString&)
 	AddExpectedMessagePlain(TEXT("Configure was ignored"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
 
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->SetupQueuesForTest();
+	Tracker->StartForTest();
 
 	const FGuid UUID = FGuid::NewGuid();
 	Tracker->MarkActorTrackedForTest(UUID);
 	TestTrue(TEXT("the actor is tracked before the call"), Tracker->IsTrackedForTest(UUID));
 
-	Tracker->Configure(8, 2, 0.5f, 3.0f);
+	Tracker->Configure(8, 3.0f);
 	TestTrue(TEXT("a running tracker keeps the sets it was tracking in"), Tracker->IsTrackedForTest(UUID));
-
-	Tracker->ReleaseQueuesForTest();
 	return true;
 }
 

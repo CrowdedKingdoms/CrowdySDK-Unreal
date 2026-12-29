@@ -909,13 +909,18 @@ FCrowdyMassComposedAnimation ComposeCrowdyMassAnimation(const FCrowdyMassAnimSta
 		Composed.BankIndex = Pose->BankIndex;
 		Composed.PlayRate = Pose->PlayRate;
 		Composed.LoopMode = Pose->LoopMode;
+		Composed.bIsAboveActionsPose = true;
 		return Composed;
 	}
 
 	if (ActionState.ActionId != 0)
 	{
 		const FCrowdyMassResolvedAction* Action = Resolved.FindResolvedAction(ActionState.ActionId);
-		if (Action && Action->PrimaryBankIndex != INDEX_NONE)
+		if (Action && Action->Layer > 0)
+		{
+			Composed.LayeredAction = Action;
+		}
+		else if (Action && Action->PrimaryBankIndex != INDEX_NONE)
 		{
 			// Whether the renderer is already showing THIS trigger, which is the question the slot
 			// choice turns on. Both halves matter: the Serial says the trigger has been handed over,
@@ -947,8 +952,8 @@ FCrowdyMassComposedAnimation ComposeCrowdyMassAnimation(const FCrowdyMassAnimSta
 			return Composed;
 		}
 
-		// ActionId is set but did not resolve (unauthored, or a broken slot pair): fall through to
-		// the sources below exactly as an unresolved pose would, rather than showing nothing.
+		// The action plays on its own layer, or its id did not resolve (unauthored, or a broken slot pair): fall
+		// through to the sources below exactly as an unresolved pose would, rather than showing nothing.
 	}
 
 	// Every pose that resolves outranks locomotion. A pose ranked below actions has simply had its
@@ -970,6 +975,7 @@ FCrowdyMassComposedAnimation ComposeCrowdyMassAnimation(const FCrowdyMassAnimSta
 		Composed.PlayRate = Gait->PlayRate;
 	}
 
+	Composed.bIsLocomotion = true;
 	return Composed;
 }
 
@@ -1375,9 +1381,19 @@ EDataValidationResult UCrowdyMassAnimSet::IsDataValid(FDataValidationContext& Co
 			Result = EDataValidationResult::Invalid;
 			Context.AddError(FText::FromString(Problem));
 		});
+		ForEachLayerProblem(*Bank.Get(), [&Result, &Context](const FString& Problem)
+		{
+			Result = EDataValidationResult::Invalid;
+			Context.AddError(FText::FromString(Problem));
+		});
 	}
 	else if (Bank.IsNull())
 	{
+		if (UsesLayers())
+		{
+			Context.AddWarning(FText::FromString(TEXT("Bank is not set, so the rows that play on a layer cannot be checked. Point it at the same transform provider the mesh description for this crowd uses.")));
+		}
+
 		// Narrowed to action rows on purpose, and this is the bound rather than a claim of completeness.
 		// Without a bank NO bank-dependent rule runs, pose and gait slot collisions included, but a slot
 		// PAIR is the only authored data here that nothing else can check at all: a gait or pose names an
@@ -1448,22 +1464,48 @@ bool UCrowdyMassAnimSet::GatherBankSequences(TArray<UAnimSequence*>& OutBankSequ
 // panel, so the engine exposes no C++ way to write it. Reached through its own reflection data instead,
 // with the element type checked, so an engine upgrade that renames or retypes the array fails here
 // loudly rather than writing a differently shaped array into it.
-static TArray<FAnimSequenceTransformProviderSequence>* CrowdyMassFindProviderSequences(UAnimSequenceTransformProviderData& Provider)
+template<typename EntryType>
+static TArray<EntryType>* CrowdyMassFindProviderArray(UAnimSequenceTransformProviderData& Provider, const TCHAR* PropertyName)
 {
 	FArrayProperty* ArrayProperty = FindFProperty<FArrayProperty>(
-		UAnimSequenceTransformProviderData::StaticClass(), TEXT("Sequences"));
+		UAnimSequenceTransformProviderData::StaticClass(), PropertyName);
 	if (!ArrayProperty)
 	{
 		return nullptr;
 	}
 
 	const FStructProperty* Inner = CastField<FStructProperty>(ArrayProperty->Inner);
-	if (!Inner || Inner->Struct != FAnimSequenceTransformProviderSequence::StaticStruct())
+	if (!Inner || Inner->Struct != EntryType::StaticStruct())
 	{
 		return nullptr;
 	}
 
-	return ArrayProperty->ContainerPtrToValuePtr<TArray<FAnimSequenceTransformProviderSequence>>(&Provider);
+	return ArrayProperty->ContainerPtrToValuePtr<TArray<EntryType>>(&Provider);
+}
+
+// The bank's own blend space list has no accessor either, so it is reached the same way.
+static UAnimSequenceTransformProviderBlendSpaceList* CrowdyMassFindBlendSpaceList(const UAnimSequenceTransformProviderData& Provider)
+{
+	const FObjectProperty* Property = FindFProperty<FObjectProperty>(UAnimSequenceTransformProviderData::StaticClass(), TEXT("BlendSpaceList"));
+	return Property ? Cast<UAnimSequenceTransformProviderBlendSpaceList>(Property->GetObjectPropertyValue_InContainer(&Provider)) : nullptr;
+}
+
+// Writes the blend spaces only. The caller announces the change once the clips they sample are in the bank too.
+static bool CrowdyMassWriteBlendSpaces(UAnimSequenceTransformProviderData& Provider, const TArray<FAnimSequenceTransformProviderBlendSpace>& BlendSpaces)
+{
+	TArray<FAnimSequenceTransformProviderBlendSpace>* Entries = CrowdyMassFindProviderArray<FAnimSequenceTransformProviderBlendSpace>(Provider, TEXT("BlendSpaces"));
+	if (!Entries)
+	{
+		return false;
+	}
+	if (UAnimSequenceTransformProviderBlendSpaceList* List = CrowdyMassFindBlendSpaceList(Provider))
+	{
+		List->Modify();
+		List->SetBlendSpaces(BlendSpaces);
+	}
+	Provider.Modify();
+	*Entries = BlendSpaces;
+	return true;
 }
 
 namespace
@@ -1517,12 +1559,20 @@ void UCrowdyMassAnimSet::SyncActionsIntoBank()
 	// leaves no undo step for a button press that did nothing.
 	FCrowdyMassActionBankSync Sync;
 	ComputeActionBankSync(CurrentBank, Sync);
+	const UAnimSequenceTransformProviderBlendSpaceList* BlendSpaceList = CrowdyMassFindBlendSpaceList(*Provider);
+	ComputeLayerBankSync(BlendSpaceList ? BlendSpaceList->GetBlendSpaces() : Provider->GetBlendSpaces(), Provider, Sync);
 
 	// Reported BEFORE the nothing-to-do return, not after it. A row whose clip will not load moves neither
 	// counter, so the one case where the broken rows are the ONLY thing that happened is exactly the case
 	// where returning first would throw the list away and print "nothing needed doing".
 	UE_CLOG(!Sync.UnloadableActionNames.IsEmpty(), LogCrowdyMass, Warning, TEXT("CrowdyMassAnimSet %s: %d action row(s) name a Sequence that would not load and were left untouched: %s."),
 		*GetName(), Sync.UnloadableActionNames.Num(), *FString::Join(Sync.UnloadableActionNames, TEXT(", ")));
+
+	UE_CLOG(!Sync.RefusedBlendSpaces.IsEmpty(), LogCrowdyMass, Warning, TEXT("CrowdyMassAnimSet %s: %d blend space(s) were not added, because a bank that lists one of them animates nothing: %s."),
+		*GetName(), Sync.RefusedBlendSpaces.Num(), *FString::Join(Sync.RefusedBlendSpaces, TEXT("; ")));
+
+	UE_CLOG(Sync.AppendedBlendSpaces > 0 && BlendSpaceList, LogCrowdyMass, Warning, TEXT("CrowdyMassAnimSet %s: the blend spaces go into the shared list '%s'. Any other animation bank that uses the list needs their clips too, or nothing it draws animates: run Sync Actions Into Bank on its animation sets with the same Blend Layers."),
+		*GetName(), *GetNameSafe(BlendSpaceList));
 
 	UE_CLOG(!Sync.CrowdOnlyActionNames.IsEmpty(), LogCrowdyMass, Display, TEXT("CrowdyMassAnimSet %s: %d action row(s) name no Sequence and were left untouched, so their slot pairs stay hand-authored: %s. Give a row a Sequence if it should be synced."),
 		*GetName(), Sync.CrowdOnlyActionNames.Num(), *FString::Join(Sync.CrowdOnlyActionNames, TEXT(", ")));
@@ -1532,7 +1582,13 @@ void UCrowdyMassAnimSet::SyncActionsIntoBank()
 	{
 		// Says what it measured, which is that there was nothing it could do, rather than claiming every
 		// row is correct: the rows named above are neither synced nor correct.
-		UE_LOG(LogCrowdyMass, Display, TEXT("CrowdyMassAnimSet %s: Sync Actions Into Bank had nothing to change. Every action row naming a loadable sequence already has two bank slots and the indices to match."), *GetName());
+		UE_LOG(LogCrowdyMass, Display, TEXT("CrowdyMassAnimSet %s: Sync Actions Into Bank had nothing to change. Every action row naming a loadable sequence already has two bank slots and the indices to match, and the bank holds everything the layer rows play."), *GetName());
+		return;
+	}
+
+	if (Sync.AppendedBlendSpaces > 0 && !CrowdyMassWriteBlendSpaces(*Provider, Sync.BlendSpaces))
+	{
+		UE_LOG(LogCrowdyMass, Warning, TEXT("CrowdyMassAnimSet %s: Sync Actions Into Bank could not reach the Blend Spaces array on '%s', so nothing was changed. Add the blend spaces the Blend Layers rows name to that bank by hand."), *GetName(), *Provider->GetName());
 		return;
 	}
 
@@ -1576,7 +1632,7 @@ void UCrowdyMassAnimSet::SyncActionsIntoBank()
 		}
 		else
 		{
-			TArray<FAnimSequenceTransformProviderSequence>* ProviderSequences = CrowdyMassFindProviderSequences(*Provider);
+			TArray<FAnimSequenceTransformProviderSequence>* ProviderSequences = CrowdyMassFindProviderArray<FAnimSequenceTransformProviderSequence>(*Provider, TEXT("Sequences"));
 			if (!ProviderSequences)
 			{
 				// Names the clips, not just how many. A count is not a followable remedy: an author told
@@ -1599,7 +1655,7 @@ void UCrowdyMassAnimSet::SyncActionsIntoBank()
 			Provider->PostEditChangeProperty(ProviderChanged);
 		}
 	}
-	else if (SequenceList)
+	else if (SequenceList || Sync.AppendedBlendSpaces > 0)
 	{
 		// Pairs moved without the bank growing, and the indices were computed against the LIST. The
 		// provider's own copy is only refreshed on load and on a property edit, so without this the
@@ -1628,8 +1684,8 @@ void UCrowdyMassAnimSet::SyncActionsIntoBank()
 	// and a button that reports nothing is indistinguishable from one that did nothing. The count is the
 	// rows this run actually MOVED, not the rows it was allowed to look at, so a press that fixed one row
 	// among nine correct ones does not claim to have rewritten ten.
-	UE_LOG(LogCrowdyMass, Display, TEXT("CrowdyMassAnimSet %s: Sync Actions Into Bank appended %d slot(s) to '%s' and moved the slot pair on %d action row(s)."),
-		*GetName(), AppendedCount, *Provider->GetName(), Sync.ChangedPairCount);
+	UE_LOG(LogCrowdyMass, Display, TEXT("CrowdyMassAnimSet %s: Sync Actions Into Bank appended %d slot(s) and %d blend space(s) to '%s' and moved the slot pair on %d action row(s)."),
+		*GetName(), AppendedCount, Sync.AppendedBlendSpaces, *Provider->GetName(), Sync.ChangedPairCount);
 }
 
 void UCrowdyMassAnimSet::ComputeActionBankSync(const TArray<FAnimSequenceTransformProviderSequence>& CurrentBank,
@@ -1719,7 +1775,9 @@ void UCrowdyMassAnimSet::ComputeActionBankSync(const TArray<FAnimSequenceTransfo
 		int32 Second = INDEX_NONE;
 		for (int32 SlotIndex = 0; SlotIndex < OutSync.Bank.Num(); ++SlotIndex)
 		{
-			if (OutSync.Bank[SlotIndex].Sequence != Clip || IsClaimedSlot(SlotIndex))
+			// A mirrored slot is a blend space's, unless the row already names it.
+			const bool bSomebodyElsesMirror = OutSync.Bank[SlotIndex].bMirrored && SlotIndex != Action.PrimaryIndex && SlotIndex != Action.AlternateIndex;
+			if (OutSync.Bank[SlotIndex].Sequence != Clip || bSomebodyElsesMirror || IsClaimedSlot(SlotIndex))
 			{
 				continue;
 			}

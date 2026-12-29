@@ -297,7 +297,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyKitEmotesWireIdTest,
 bool FCrowdyKitEmotesWireIdTest::RunTest(const FString& Parameters)
 {
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->Configure(64, 8, 0.002f, 12.0f);
+	Tracker->Configure(64, 12.0f);
 
 	// A hex id in the case it arrived in, and an id that is not hex at all: neither can be rebuilt from its key.
 	const FCrowdyActorId Upper = FCrowdyActorId::FromAnsiLiteral("0123456789ABCDEF0123456789ABCDEF");

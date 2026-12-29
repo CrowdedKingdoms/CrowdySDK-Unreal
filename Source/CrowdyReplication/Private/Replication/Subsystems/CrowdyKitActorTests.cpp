@@ -122,7 +122,7 @@ bool FCrowdyKitActorTimeoutTest::RunTest(const FString& Parameters)
 {
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
 	// What Initialize does first: the sets a time-out clears.
-	Tracker->Configure(64, 8, 0.002f, 12.0f);
+	Tracker->Configure(64, 12.0f);
 	Tracker->SetKitActorTimeoutForTest(1.0f);
 	const FGuid SilentMob = FGuid::NewGuid();
 	const FGuid LiveMob = FGuid::NewGuid();
@@ -155,7 +155,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyKitActorForgedUpdateTest,
 bool FCrowdyKitActorForgedUpdateTest::RunTest(const FString& Parameters)
 {
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->Configure(64, 8, 0.002f, 12.0f);
+	Tracker->Configure(64, 12.0f);
 	const FGuid Player = FGuid::NewGuid();
 	const FGuid Mob = FGuid::NewGuid();
 	const FGuid Arriving = FGuid::NewGuid();
@@ -180,7 +180,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyKitActorHeardAsItAppearedTest,
 bool FCrowdyKitActorHeardAsItAppearedTest::RunTest(const FString& Parameters)
 {
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->Configure(64, 8, 0.002f, 12.0f);
+	Tracker->Configure(64, 12.0f);
 	const FGuid Player = FGuid::NewGuid();
 	const FGuid Mob = FGuid::NewGuid();
 	const FGuid Arriving = FGuid::NewGuid();

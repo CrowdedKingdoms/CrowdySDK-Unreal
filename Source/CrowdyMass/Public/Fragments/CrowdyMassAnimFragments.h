@@ -166,6 +166,29 @@ struct CROWDYMASS_API FCrowdyMassActionFragment : public FMassFragment
 };
 
 /**
+ * What an entity whose anim set plays on layers keeps between frames. Only entities of such a set carry it, so a crowd
+ * without layers pays nothing for them.
+ */
+USTRUCT()
+struct CROWDYMASS_API FCrowdyMassAnimLayerFragment : public FMassFragment
+{
+	GENERATED_BODY()
+
+	// Forward and right speed. Averaged as a vector, because the raw velocity reads zero between updates and its
+	// direction means nothing then.
+	FVector2f SmoothedLocalVelocity = FVector2f::ZeroVector;
+
+	float SmoothedTurnRate = 0.0f;
+	float PreviousYawDegrees = 0.0f;
+
+	// How strongly the blended layers show. Negative until the first pass, which jumps straight to its target.
+	float BlendLayerWeight = -1.0f;
+
+	// The action Serial the renderer was last given on a layer.
+	int32 StartedSerial = 0;
+};
+
+/**
  * Shared by every entity built from the same anim trait, so the resolved anim set lives once per
  * archetype instead of being copied onto every entity.
  */

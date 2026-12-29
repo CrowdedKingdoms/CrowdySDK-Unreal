@@ -114,6 +114,13 @@ namespace CrowdyMassCrowdSim
 		TEXT("to check extras arrive through the Mass backend. 0 (default) sends none."),
 		ECVF_Default);
 
+	int32 GStrafe = 0;
+	FAutoConsoleVariableRef CVarStrafe(
+		TEXT("crowdy.mass.crowdsim.strafe"),
+		GStrafe,
+		TEXT("Non-zero keeps every simulated player facing one way while it wanders, so it walks sideways and backwards too. 0 (default) faces the way it walks."),
+		ECVF_Default);
+
 	float PhaseDurationSeconds(FRandomStream& Random, ECrowdyMassCrowdSimPhase Phase)
 	{
 		switch (Phase)
@@ -585,6 +592,8 @@ void UCrowdyMassCrowdSimHarness::SpawnStateEntities()
 		Entity->FinishSpawning(SpawnTransform);
 		Entity->SetActorHiddenInGame(true);
 		Entity->SetActorTickEnabled(false);
+		// A hidden mesh or movement component still ticks, and that cost belongs to no real client.
+		Entity->ForEachComponent(false, [](UActorComponent* Component) { Component->SetComponentTickEnabled(false); });
 		Bot.StateEntity = Entity;
 	}
 
@@ -706,7 +715,7 @@ void UCrowdyMassCrowdSimHarness::EmitBot(FCrowdyMassCrowdSimBot& Bot, UCrowdySDK
 {
 	FCrowdyActorState State;
 	State.Location = Bot.Location;
-	State.Rotation = FRotator(0.0f, FMath::RadiansToDegrees(Bot.HeadingRadians), 0.0f);
+	State.Rotation = FRotator(0.0f, CrowdyMassCrowdSim::GStrafe != 0 ? 0.0f : FMath::RadiansToDegrees(Bot.HeadingRadians), 0.0f);
 
 	// The chunk comes from the SDK's own helper rather than from arithmetic here, so a change to how
 	// the world is divided moves the bots with it instead of silently addressing them to chunks that
@@ -736,7 +745,7 @@ void UCrowdyMassCrowdSimHarness::EmitBot(FCrowdyMassCrowdSimBot& Bot, UCrowdySDK
 		Bot.ActorId,
 		FInstancedStruct::Make(State),
 		BotClassID,
-		/*bAsync=*/true,
+		/*bAsync=*/false,
 		Extras);
 
 	++UpdatesEmitted;

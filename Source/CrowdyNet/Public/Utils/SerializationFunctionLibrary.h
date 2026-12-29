@@ -162,16 +162,23 @@ public:
 	static FGuid ToGuid(const FString& String);
 
 	/**
-	 * The 128 bits the 32 octets encode when they are hexadecimal, which is the convention they follow, and
-	 * otherwise a 128-bit hash of all 32 (a Game Kit starter's actor ids are text, such as "M10,-4@3").
+	 * The 128 bits the 32 octets encode when they are uppercase hexadecimal, as this SDK writes them, and
+	 * otherwise a 128-bit hash of all 32 (a Game Kit starter's actor ids are text, such as "M10,-4@3", and
+	 * CrowdyJS makes lowercase ids).
 	 *
-	 * The result is a comparison key, not the identity: hexadecimal digits read the same in either case, so
-	 * ids that differ only in case derive the same key. The 32 octets are what addresses an actor; this is
-	 * only a cheap way to look one up locally.
+	 * The result is a comparison key, not the identity: the server tells ids apart by their octets, so two that
+	 * differ only in case are two actors with two keys. A hashed key's own digits are not that actor's id. The 32
+	 * octets are what addresses an actor; this is only a cheap way to look one up locally.
 	 *
 	 * An id that is not set derives no key and returns an invalid guid.
 	 */
 	static FGuid ToGuid(const FCrowdyActorId& ActorId);
+
+	/**
+	 * ToGuid for an id that says whom a message is for, which this SDK writes as the entity id's digits. Those are
+	 * read as they stand even where ToGuid would not accept them from a sender. Never use it for a sender's id.
+	 */
+	static FGuid TargetToGuid(const FCrowdyActorId& TargetId);
 
 	/**
 	 * Generates a unique voxel ID based on the provided coordinates and layer information.

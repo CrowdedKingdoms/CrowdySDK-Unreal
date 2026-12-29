@@ -5,10 +5,13 @@
 #include "Actors/CrowdyMassNearTierActor.h"
 #include "Derivation/CrowdyMassNearTierAuthoredConfigTestTypes.h"
 #include "Derivation/CrowdyMassNearTierDerivation.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "MassCrowdFragments.h"
 #include "MassEntityConfigAsset.h"
+#include "MassEntityTemplateRegistry.h"
 #include "MassEntityTraitBase.h"
+#include "MassLODFragments.h"
 #include "MassMovableVisualizationTrait.h"
 #include "MassProcessingTypes.h"
 #include "MassRepresentationActorManagement.h"
@@ -16,6 +19,7 @@
 #include "MassVisualizationTrait.h"
 #include "Misc/AutomationTest.h"
 #include "Representation/CrowdyMassRepresentationActorManagement.h"
+#include "Traits/CrowdyMassRemoteEntityTrait.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -99,6 +103,56 @@ struct FCrowdyMassNearTierAuthoredConfigTestFixture
 			EProcessorExecutionFlags::All, OutRefusal);
 	}
 };
+
+/**
+ * The visible distances of a level table apply only to entities whose visibility is measured, which costs more than
+ * measuring distance alone, so it is on exactly where a near tier needs it and leaves the authored asset as it was.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyMassNearTierMeasuresVisibilityTest,
+	"CrowdySDK.Mass.NearTierPatchMeasuresWhatTheCameraSees", CrowdyMassNearTierAuthoredTestFlags)
+bool FCrowdyMassNearTierMeasuresVisibilityTest::RunTest(const FString& Parameters)
+{
+	using Fixture = FCrowdyMassNearTierAuthoredConfigTestFixture;
+
+	struct FOneTraitContext : FMassEntityTemplateBuildContext
+	{
+		using FMassEntityTemplateBuildContext::FMassEntityTemplateBuildContext;
+		using FMassEntityTemplateBuildContext::SetTraitBeingProcessed;
+	};
+
+	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, /*bInformEngineOfWorld=*/false);
+	const auto Build = [World](const UCrowdyMassRemoteEntityTrait& Trait)
+	{
+		FMassEntityTemplateData Data;
+		FOneTraitContext Context(Data);
+		Context.SetTraitBeingProcessed(&Trait);
+		Trait.BuildTemplate(Context, *World);
+		return TPair<bool, bool>(Data.HasTag<FMassCollectLODViewerInfoTag>(), Data.HasTag<FMassCollectDistanceLODViewerInfoTag>());
+	};
+
+	const TStrongObjectPtr<UMassEntityConfigAsset> Authored(Fixture::MakeConfig());
+	UMassMovableVisualizationTrait* Visualization = Fixture::AddVisualizationTrait(Authored.Get(), nullptr, EMassRepresentationType::SkinnedMeshInstance);
+	UCrowdyMassRemoteEntityTrait* Remote = NewObject<UCrowdyMassRemoteEntityTrait>(Authored.Get(), NAME_None, RF_Transient);
+	Authored->GetMutableConfig().AddTrait(*Remote);
+
+	const TStrongObjectPtr<UMassEntityConfigAsset> Patched(Fixture::Patch(*Authored, *Visualization));
+	const UCrowdyMassRemoteEntityTrait* Measuring = Patched.IsValid()
+		? Cast<UCrowdyMassRemoteEntityTrait>(Patched->FindTrait(UCrowdyMassRemoteEntityTrait::StaticClass())) : nullptr;
+	if (TestNotNull(TEXT("the patched config is a remote entity's"), Measuring))
+	{
+		TestTrue(TEXT("measured by distance and by what the camera sees, and by one pass only"), Build(*Measuring) == TPair<bool, bool>(true, false));
+	}
+	const UMassVisualizationTrait* Margins = Patched.IsValid() ? Cast<UMassVisualizationTrait>(Patched->FindTrait(UMassVisualizationTrait::StaticClass())) : nullptr;
+	TestTrue(TEXT("with a margin at the edge of the view, where the author set none"), Margins && Margins->LODParams.DistanceToFrustum > 0.0f && Margins->LODParams.DistanceToFrustumHysteresis > 0.0f);
+	Visualization->LODParams.DistanceToFrustum = 50.0f;
+	const TStrongObjectPtr<UMassEntityConfigAsset> Own(Fixture::Patch(*Authored, *Visualization));
+	const UMassVisualizationTrait* OwnMargins = Own.IsValid() ? Cast<UMassVisualizationTrait>(Own->FindTrait(UMassVisualizationTrait::StaticClass())) : nullptr;
+	TestTrue(TEXT("and the author's own where they set one"), OwnMargins && OwnMargins->LODParams.DistanceToFrustum == 50.0f && OwnMargins->LODParams.DistanceToFrustumHysteresis == 0.0f);
+	TestTrue(TEXT("one with no near tier is measured by distance alone"), Build(*Remote) == TPair<bool, bool>(false, true));
+
+	World->DestroyWorld(/*bInformEngineOfWorld=*/false);
+	return true;
+}
 
 /**
  * Whether an authored config already promotes takes BOTH halves of the answer.

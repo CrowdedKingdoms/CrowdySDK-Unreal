@@ -11,7 +11,6 @@
 #include "Templates/SharedPointer.h"
 #include "Data/FCrowdyGuidSet.h"
 #include "Misc/ScopeRWLock.h"
-#include "Replication/Subsystems/CrowdyShardScheduling.h"
 #include "Serialization/CrowdyActorId.h"
 
 #include <atomic>
@@ -19,9 +18,7 @@
 #include "CrowdyActorTracker.generated.h"
 
 
-class FEvent;
 class UCrowdyEntitySubsystem;
-class UCrowdyWorkerThreadsSubsystem;
 struct FActorUpdateNotificationMessage;
 struct FCrowdyDelivery;
 
@@ -198,10 +195,7 @@ public:
 	void ToggleBroadcastUpdatesToGameThread(const bool bEnable);
 	
 	// The tracker's limits, from the map profile's Remote Entities; ignored once the tracker runs.
-	void Configure(int32 InMaxTrackedActors,
-		int32 InMaxUpdatesPerBatch,
-		float InMaxBatchWaitTime,
-		float InActorTimeoutThreshold);
+	void Configure(int32 InMaxTrackedActors, float InActorTimeoutThreshold);
 
 	/**
 	 * The entity class a tracked UUID declared on the wire, or CROWDY_INVALID_CLASS_ID if it is not
@@ -243,33 +237,20 @@ public:
 	/**
 	 * Record an actor as being tracked, the way a completed spawn does.
 	 *
-	 * Whether this client is holding an actor decides which of the two departure delegates a leave reaches, and
-	 * the only production route to it runs through a shard consumer on the worker pool. This puts a tracker into
-	 * that state directly so a case can drive the departure that follows.
+	 * Whether this client is holding an actor decides which of the two departure delegates a leave reaches. This
+	 * puts a tracker into that state directly so a case can drive the departure that follows.
 	 */
 	void MarkActorTrackedForTest(const FGuid& UUID);
 
 	// What the game thread records for a batch of appearing entities before announcing them.
 	void RecordAppearancesForTest(const TArray<FCrowdyActorUpdate>& Appeared) { RecordAppearances(Appeared); }
 	bool ForgetTrackedActorForTest(const FGuid& UUID) { return ForgetTrackedActor(UUID); }
-	void QueueAppearancesForTest(const TArray<FCrowdyActorUpdate>& Appeared) { PendingAppearances.Append(Appeared); }
+	void QueueAppearancesForTest(const TArray<FCrowdyActorUpdate>& Appeared);
 	void FlushAppearancesForTest() { FlushAppearances(); }
 
-	// The shard queues with no worker pool behind them, which is the state in which nothing drains them.
-	void SetupQueuesForTest() { SetupQueues(); }
+	void StartForTest() { Start(); }
 	void EnqueueUpdateForTest(FCrowdyActorUpdate Update);
-	void ReleaseQueuesForTest() { DrainAndReleaseShards(); }
-
-	// Runs each shard's consumer once on the calling thread, as the worker pool would. Only with no pool, or it is a second reader.
-	void ProcessAllShardsForTest()
-	{
-		check(!WorkerThreadsSubsystem);
-		for (int32 ShardIndex = 0; ShardIndex < NumOfShards; ++ShardIndex)
-		{
-			ProcessQueue(ShardIndex);
-		}
-	}
-	int32 NumQueuedUpdatesForTest() const { return NumQueuedUpdates.load(std::memory_order_relaxed); }
+	int32 NumPendingAppearancesForTest() const { return PendingAppearances.Num(); }
 
 	// Notes Updates as heard SecondsAgo.
 	void NoteHeardForTest(const TArray<FCrowdyActorUpdate>& Updates, double SecondsAgo);
@@ -300,7 +281,6 @@ public:
 	bool IsHeardForTest(const FGuid& UUID) const { return LastUpdateTimes.Contains(UUID) || KitLastUpdateTimes.Contains(UUID); }
 	bool IsHeardAsKitActorForTest(const FGuid& UUID) const { return KitLastUpdateTimes.Contains(UUID); }
 	bool IsTrackedForTest(const FGuid& UUID) const { return TrackedUUIDs.IsValid() && TrackedUUIDs->Contains(UUID); }
-	int32 NumQueuedUpdatesDroppedForTest() const { return QueuedUpdatesDropped; }
 #endif
 
 private:
@@ -322,42 +302,20 @@ private:
 	 */
 	bool ForgetTrackedActor(const FGuid& UUID);
 
-	// What is already on screen, and what is on its way there. Read by every shard consumer and written by the game
-	// thread, so both are shared across threads. Whether an inbound update is an existing actor or a new one is
-	// decided by asking these two in order, which is why a wrong answer from either spawns a duplicate.
+	// Forgets an actor heard but not announced yet, so nothing appears for it.
+	void DropPendingAppearance(const FGuid& UUID);
+
+	// What is already on screen, and what is on its way there. Whether an inbound update is an existing actor or a new
+	// one is decided by asking these two, which is why a wrong answer from either spawns a duplicate.
 	TUniquePtr<FCrowdyGuidSet> TrackedUUIDs;
 	TUniquePtr<FCrowdyGuidSet> PendingSpawns;
 	
-	// Updates for actors already on screen, gathered where they are received and handed on once a frame. They
-	// never enter the shard queues below, so an actor's updates cannot be reordered against one another and
-	// cost no queue node. Reset rather than emptied, so the frame's capacity is paid for once.
+	// Updates for actors already on screen, gathered where they are received and handed on once a frame. Reset rather than emptied, so the frame's capacity is paid for once.
 	TArray<FCrowdyActorUpdate> TrackedUpdates;
 
-	// Inbound updates for an actor NOT yet on screen are spread across shards by actor, so one actor's updates
-	// always land on the same queue and stay in order. Each shard is read by one consumer at a time; the state
-	// is what a consumer has to win, and the event is how a consumer waiting for its batch to fill is told that
-	// something arrived. The events are owned here rather than borrowed from the shared pool, so one that a
-	// consumer might still be waiting on can safely be abandoned at shutdown.
-	TArray<TUniquePtr<TQueue<FCrowdyActorUpdate, EQueueMode::Mpsc>>> UpdateQueues;
-	TArray<CrowdyShardScheduling::FShardState> ShardStates;
-	TArray<FEvent*> ShardEvents;
-	int32 NumOfShards = 1;
-
-	// Consumers already handed to the pool. Shutdown waits for these, because they read state that is about to
-	// be destroyed and because a queue may only be drained once nothing else is reading it. It counts consumers
-	// only: work a consumer posts on to the game thread is not covered, and holds this object weakly instead.
-	std::atomic<int32> ShardTasksInFlight { 0 };
-	std::atomic<bool> bShuttingDown { false };
-	std::atomic<bool> bReportedSchedulingUnavailable { false };
+	bool bStarted = false;
 	std::atomic<bool> bReportedTrackingAtCapacity { false };
 	std::atomic<bool> bReportedGatheredBacklogDiscarded { false };
-	std::atomic<bool> bReportedStaleQueuedUpdateDropped { false };
-
-	// What waits in the shard queues, counted because a queue cannot say; the receive path drops past the ceiling.
-	std::atomic<int32> NumQueuedUpdates { 0 };
-	int32 QueuedUpdatesDropped = 0;
-	int32 QueuedDropsSinceLog = 0;
-	double LastQueuedDropLogSeconds = 0.0;
 
 	//Timeout
 	TMap<FGuid, double> LastUpdateTimes;
@@ -370,7 +328,8 @@ private:
 	float KitSweepElapsed = 0.0f;
 
 	// Under LastUpdateLock: notes each update's actor as heard at Now, a kit actor in its own map, by what it appeared as.
-	void NoteHeardLocked(TConstArrayView<FCrowdyActorUpdate> Updates, double Now);
+	// Fills OutClassChanges, when given, with the actors an update names another class for.
+	void NoteHeardLocked(TConstArrayView<FCrowdyActorUpdate> Updates, double Now, TSet<FGuid>* OutClassChanges = nullptr);
 	void CheckKitTimeouts();
 
 	// A kit update for an actor that appeared as one of the SDK's own is forged: it would mark that actor a kit actor and time it out.
@@ -380,19 +339,36 @@ private:
 	// from the message rather than inferring one from the state struct, where two classes sharing a
 	// struct collapse into whichever registered last.
 	//
-	// Written when an entity first appears and erased when it times out, never per update: the class an
-	// entity claims does not change while it is tracked, and LastUpdateTimes above is already the one
-	// map this path writes on every update. The payload type id rides along so a park that cannot resolve the
+	// Written when an entity appears and erased when it goes, never per update: an entity that claims another
+	// class goes and appears again, and LastUpdateTimes above is already the one map this path writes on every
+	// update. The payload type id rides along so a park that cannot resolve the
 	// state struct can still say which id arrived.
 	struct FAppearedIds
 	{
 		FCrowdyClassID ClassID = CROWDY_INVALID_CLASS_ID;
 		FCrowdyTypeID PayloadTypeID = CROWDY_INVALID_TYPE_ID;
 		bool bKitActor = false;
+		// Of the update it appeared with.
+		int64 ServerTimestamp = 0;
+		// It appeared as this class by changing to it.
+		bool bChangedClass = false;
 		FCrowdyActorId WireId;
 	};
 	TMap<FGuid, FAppearedIds> AppearedIdsByUUID;
 	mutable FRWLock AppearedIdsLock;
+
+	static bool NamesAnotherClass(const FAppearedIds& Appeared, const FCrowdyActorUpdate& Update);
+
+	// Bounds what a sender that keeps naming another class costs everyone who watches it. The first change is free: a player's
+	// chosen pawn often replaces the default one just after they join.
+	static constexpr int64 MinMsBetweenClassChanges = 1000;
+
+	// Class ids already reported as not loaded here. Capped, since a sender picks them.
+	static constexpr int32 MaxReportedClasses = 32;
+	TSet<int64> ReportedUnloadedClasses;
+
+	// Releases each candidate whose newest gathered update names another class this client can draw, then announces it again as that class.
+	void ReappearUnderNewClass(const TSet<FGuid>& Candidates);
 
 	// True when an update under WireId does not speak for NetID: the entity moved to another id, or an owner-tagged id
 	// names an entity this client already hears under a different one. An ordinary id pays one byte read.
@@ -424,8 +400,6 @@ private:
 	
 	//Config
 	int32 MaxTrackedActors = 1024;
-	int32 MaxUpdatesPerBatch = 64;
-	float MaxBatchWaitTime = 0.002f;
 	float ActorTimeoutThreshold = 12.0f;
 	float KitActorTimeout = 1.0f;
 
@@ -438,17 +412,13 @@ private:
 	bool bOwnerTrackingEnabled = true;
 	bool bBroadcastUpdatesToGameThread = false;
 	
-	UPROPERTY()
-	TObjectPtr<UCrowdyWorkerThreadsSubsystem> WorkerThreadsSubsystem;
-
 	std::atomic<int32> NumOfTrackedActors { 0 };
 
 private:
 	
-	void SetupQueues();
+	void Start();
 
-	FORCEINLINE void EnqueueUpdate(const FCrowdyActorUpdate& Update);
-	FORCEINLINE void EnqueueUpdate(FCrowdyActorUpdate&& Update);
+	void EnqueueUpdate(FCrowdyActorUpdate&& Update);
 
 	/**
 	 * Hand on everything gathered for actors already on screen, and record that they were heard from.
@@ -470,36 +440,7 @@ private:
 	 */
 	void DiscardGatheredBacklog();
 
-	/** The ceiling on updates waiting in the shard queues, past which an arriving one is dropped. */
-	static int32 GetMaxQueuedUpdates();
-
-	/** Count one dropped update and say so at most once a second, with the running total. */
-	void ReportQueuedUpdateDropped();
-
-	/** Empty the shard queues and give their events back; only once no consumer can still be reading them. */
-	void DrainAndReleaseShards();
-
 	bool LoadDeveloperSettings();
-	void ProcessQueue(int32 ShardIndex);
-
-	/** Hand one shard to the worker pool. Answers whether the pool took it, so the shard can be released if not. */
-	bool ScheduleShardTask(int32 ShardIndex);
-
-	/**
-	 * Block until no consumer is reading a shard, so the queues can be drained.
-	 *
-	 * Bounded, so it answers whether that is actually true rather than waiting forever for a consumer that can no
-	 * longer run. It covers shard consumers and nothing else: work one of them posts on to the game thread runs
-	 * after it has finished and is not waited for here.
-	 */
-	bool WaitForShardTasks();
-
-	/** Wait for work to arrive on a shard, for at most the time its batch window has left. */
-	void WaitForShardWork(int32 ShardIndex, double RemainingSeconds);
-
-	/** Say once that updates are not being processed. Every update would otherwise report the same thing. */
-	void ReportSchedulingUnavailable();
-
 	/**
 	 * Say once that the tracked actor ceiling has been reached, so remote actors beyond it are being ignored.
 	 *
@@ -507,14 +448,6 @@ private:
 	 * updating normally and the new ones simply never appear.
 	 */
 	void ReportTrackingAtCapacity();
-
-	/**
-	 * Say once that an update was dropped for arriving before its actor appeared and being read after.
-	 *
-	 * Worth saying at all because the update is genuinely lost rather than superseded, and worth saying only
-	 * once because it is bounded to the moment an actor appears and says nothing new on the next actor.
-	 */
-	void ReportStaleQueuedUpdateDropped();
 
 	void CheckTimeouts();
 	// Silence is the seconds the actors went unheard, for the trace.

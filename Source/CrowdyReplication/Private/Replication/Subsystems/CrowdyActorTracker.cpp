@@ -1,4 +1,4 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 
 #include "Replication/Subsystems/CrowdyActorTracker.h"
@@ -6,7 +6,6 @@
 
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
-#include "HAL/Event.h"
 #include "Messages/Actor/FActorLeftNotification.h"
 #include "Messages/Actor/FActorUpdateNotificationMessage.h"
 #include "Messages/Actor/FActorUpdateRequestMessage.h"
@@ -14,13 +13,11 @@
 #include "Subsystem/CrowdyGameSession.h"
 #include "Core/CrowdySDKBridgeSubsystem.h"
 #include "Internal/FCrowdyServiceRegistry.h"
-#include "Replication/Subsystems/CrowdyActorUpdateRouting.h"
 #include "Replication/Subsystems/CrowdyEntitySubsystem.h"
-#include "Replication/Subsystems/CrowdyShardScheduling.h"
-#include "Subsystem/CrowdyWorkerThreadsSubsystem.h"
 #include "TimerManager.h"
 #include "Utils/CrowdySDKDeveloperSettings.h"
 #include "Utils/SerializationFunctionLibrary.h"
+#include "Utils/UCrowdyClassRegistry.h"
 #include "UObject/WeakObjectPtrTemplates.h"
 
 namespace
@@ -37,14 +34,6 @@ namespace
 		8192,
 		TEXT("How many actor updates for already-tracked actors may be gathered before the backlog is "
 			"discarded (default 8192). Reached only when the world tick is not consuming them."),
-		ECVF_Default);
-
-	// A working pool empties the shard queues within a batch window, so only a pool that has stopped draining reaches it.
-	TAutoConsoleVariable<int32> CVarCrowdyTrackerMaxQueuedUpdates(
-		TEXT("crowdy.replication.tracker.maxqueuedupdates"),
-		8192,
-		TEXT("How many updates for actors not yet on screen may wait for a worker before further ones are dropped "
-			"(default 8192). Reached only when the worker pool is not draining them."),
 		ECVF_Default);
 }
 
@@ -79,19 +68,11 @@ void UCrowdyActorTracker::Initialize(FSubsystemCollectionBase& Collection)
 		return;
 	}
 
-	WorkerThreadsSubsystem = GameInstance->GetSubsystem<UCrowdyWorkerThreadsSubsystem>();
 	UCrowdyGameSession* GameSession = GameInstance->GetSubsystem<UCrowdyGameSession>();
 	UCrowdySDKBridgeSubsystem* CrowdyBridge = GameInstance->GetSubsystem<UCrowdySDKBridgeSubsystem>();
 
-	check(IsValid(WorkerThreadsSubsystem.Get()));
 	check(IsValid(GameSession));
 	check(IsValid(CrowdyBridge));
-	
-	if (!IsValid(WorkerThreadsSubsystem.Get()))
-	{
-		UE_LOG(LogCrowdyReplication, Error, TEXT("[Crowdy Actor Tracker]: Invalid Worker Threads subsystem."));
-		return;
-	}
 	
 	GameSession->OnOwnerUUIDUpdated.AddDynamic(this, &UCrowdyActorTracker::SetLocalUUID);
 	
@@ -101,7 +82,7 @@ void UCrowdyActorTracker::Initialize(FSubsystemCollectionBase& Collection)
 		return;
 	}
 		
-	SetupQueues();
+	Start();
 
 	EntitySubsystem = Collection.InitializeDependency<UCrowdyEntitySubsystem>();
 	if (EntitySubsystem.IsValid())
@@ -155,51 +136,11 @@ void UCrowdyActorTracker::Deinitialize()
 		World->GetTimerManager().ClearTimer(TimeoutTimerHandle);
 	}
 
-	// Stop handing shards out, then wait for whatever is already reading one. Both matter: the consumers read
-	// state that is about to go away, and a queue may only be drained while nothing else is reading it.
-	bShuttingDown.store(true, std::memory_order_release);
-
 	// Dropped rather than flushed: what these would be handed to goes away with the world.
 	TrackedUpdates.Empty();
-
-	for (FEvent* Event : ShardEvents)
-	{
-		if (Event)
-			Event->Trigger();
-	}
-
-	// Only done once it is certain that no consumer is left. Running out of patience does not mean they are gone:
-	// this subsystem goes away with its world while the worker pool lives on the game instance, so a consumer
-	// that is merely late is the usual reason for it. Draining a shard queue while one is still reading it would
-	// make this a second reader of a queue that allows exactly one, and taking an item off frees the node the
-	// other reader is looking at.
-	if (WaitForShardTasks())
-	{
-		DrainAndReleaseShards();
-	}
-	// Otherwise both are left alone. The queues are destroyed with this object regardless, so draining them buys
-	// nothing, and an event is only ever given back once it is certain nothing is waiting on it: handing one back
-	// while a waiter is still on it would let it be reissued elsewhere and signalled underneath that waiter. Never
-	// returning it costs one event per shard, on a path that only happens as a world is going away.
+	PendingAppearances.Empty();
 
 	Super::Deinitialize();
-}
-
-void UCrowdyActorTracker::DrainAndReleaseShards()
-{
-	for (const TUniquePtr<TQueue<FCrowdyActorUpdate, EQueueMode::Mpsc>>& Queue : UpdateQueues)
-	{
-		FCrowdyActorUpdate Discarded;
-		while (Queue->Dequeue(Discarded)) {}
-	}
-	NumQueuedUpdates.store(0, std::memory_order_relaxed);
-
-	for (FEvent* Event : ShardEvents)
-	{
-		FPlatformProcess::ReturnSynchEventToPool(Event);
-	}
-
-	ShardEvents.Empty();
 }
 
 bool UCrowdyActorTracker::ShouldCreateSubsystem(UObject* Outer) const
@@ -228,9 +169,7 @@ bool UCrowdyActorTracker::ShouldCreateSubsystem(UObject* Outer) const
 void UCrowdyActorTracker::HandleActorUpdateDelivery(const FCrowdyDelivery& Delivery)
 {
 	// The busiest subscriber handler in the SDK: it runs once per received actor update and holds
-	// close to half of what delivering one costs. The scopes nested below it split that half, because
-	// an outer scope alone only says the cost is somewhere inside, and there are three separate
-	// per-update costs in here: this state copy, the queue node, and the wake of the consumer.
+	// close to half of what delivering one costs.
 	TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerHandleActorUpdate);
 
 	// AllPayloads(ActorUpdate) only ever carries ACTOR_UPDATE_NOTIFICATION (130), so the opcode is
@@ -268,30 +207,19 @@ void UCrowdyActorTracker::HandleActorUpdateDelivery(const FCrowdyDelivery& Deliv
 
 bool UCrowdyActorTracker::ForgetTrackedActor(const FGuid& UUID)
 {
-	// The last-update time is the same fact the timeout check reads, and it is written for every actor that
-	// has ever sent an update, so it is the one answer to "was this client holding this actor". The two sets
-	// below are cleared either way, but neither decides it: an actor still waiting to be spawned is in
-	// PendingSpawns and has not been counted yet.
-	bool bWasTracked = false;
+	// Heard but not yet announced counts as not tracked: no listener was ever told of it.
+	const bool bWasTracked = TrackedUUIDs.IsValid() && TrackedUUIDs->Remove(UUID);
+	DropPendingAppearance(UUID);
+
 	{
 		FWriteScopeLock W(LastUpdateLock);
-		bWasTracked = LastUpdateTimes.Remove(UUID) > 0;
-		bWasTracked |= KitLastUpdateTimes.Remove(UUID) > 0;
+		LastUpdateTimes.Remove(UUID);
+		KitLastUpdateTimes.Remove(UUID);
 	}
 
 	{
 		FWriteScopeLock W(AppearedIdsLock);
 		AppearedIdsByUUID.Remove(UUID);
-	}
-
-	if (TrackedUUIDs.IsValid())
-	{
-		TrackedUUIDs->Remove(UUID);
-	}
-
-	if (PendingSpawns.IsValid())
-	{
-		PendingSpawns->Remove(UUID);
 	}
 
 	if (bWasTracked)
@@ -302,6 +230,14 @@ bool UCrowdyActorTracker::ForgetTrackedActor(const FGuid& UUID)
 	return bWasTracked;
 }
 
+void UCrowdyActorTracker::DropPendingAppearance(const FGuid& UUID)
+{
+	if (PendingSpawns.IsValid() && PendingSpawns->Remove(UUID))
+	{
+		PendingAppearances.RemoveAll([&UUID](const FCrowdyActorUpdate& Update) { return Update.UUID == UUID; });
+	}
+}
+
 #if WITH_DEV_AUTOMATION_TESTS
 void UCrowdyActorTracker::MarkActorTrackedForTest(const FGuid& UUID)
 {
@@ -309,7 +245,7 @@ void UCrowdyActorTracker::MarkActorTrackedForTest(const FGuid& UUID)
 	// outside it. Passing the current values back keeps the defaults the caller may already have chosen.
 	if (!TrackedUUIDs.IsValid() || !PendingSpawns.IsValid())
 	{
-		Configure(MaxTrackedActors, MaxUpdatesPerBatch, MaxBatchWaitTime, ActorTimeoutThreshold);
+		Configure(MaxTrackedActors, ActorTimeoutThreshold);
 	}
 
 	{
@@ -324,6 +260,20 @@ void UCrowdyActorTracker::MarkActorTrackedForTest(const FGuid& UUID)
 void UCrowdyActorTracker::EnqueueUpdateForTest(FCrowdyActorUpdate Update)
 {
 	EnqueueUpdate(MoveTemp(Update));
+}
+
+void UCrowdyActorTracker::QueueAppearancesForTest(const TArray<FCrowdyActorUpdate>& Appeared)
+{
+	if (!PendingSpawns.IsValid())
+	{
+		Configure(MaxTrackedActors, ActorTimeoutThreshold);
+	}
+
+	for (const FCrowdyActorUpdate& Update : Appeared)
+	{
+		PendingSpawns->Add(Update.UUID);
+	}
+	PendingAppearances.Append(Appeared);
 }
 
 void UCrowdyActorTracker::NoteHeardForTest(const TArray<FCrowdyActorUpdate>& Updates, const double SecondsAgo)
@@ -381,11 +331,10 @@ void UCrowdyActorTracker::HandleActorLeftDelivery(const FCrowdyDelivery& Deliver
 	OnRemoteEntityLeft.Broadcast(Report, NumOfTrackedActors.load() + 1);
 }
 
-void UCrowdyActorTracker::Configure(const int32 InMaxTrackedActors, const int32 InMaxUpdatesPerBatch, const float InMaxBatchWaitTime,
-                                    const float InActorTimeoutThreshold)
+void UCrowdyActorTracker::Configure(const int32 InMaxTrackedActors, const float InActorTimeoutThreshold)
 {
-	// Shard workers read the sets and limits without a lock, so they cannot be replaced once the queues exist.
-	if (!UpdateQueues.IsEmpty())
+	// The sets hold what is on screen, so a running tracker cannot be given empty ones.
+	if (bStarted)
 	{
 		UE_LOG(LogCrowdyReplication, Warning,
 			TEXT("[Crowdy Actor Tracker]: Configure was ignored because the tracker is already running. Set these values on the map profile's Remote Entities instead."));
@@ -394,12 +343,7 @@ void UCrowdyActorTracker::Configure(const int32 InMaxTrackedActors, const int32 
 
 	// Clamped here because this is the only way these are set, and the ranges declared on the config struct are a
 	// details panel hint that ini text bypasses.
-	// None of these have a meaningful value at or below zero: a tracked actor capacity of zero divides by zero on
-	// the first update, and a batch limit of zero gathers nothing while looking full, so a consumer would hand its
-	// shard to a successor that gathers nothing either and no update would ever be delivered again.
 	MaxTrackedActors      = FMath::Max(1, InMaxTrackedActors);
-	MaxUpdatesPerBatch    = FMath::Max(1, InMaxUpdatesPerBatch);
-	MaxBatchWaitTime      = FMath::Max(0.0f, InMaxBatchWaitTime);
 	ActorTimeoutThreshold = FMath::Max(0.0f, InActorTimeoutThreshold);
 
 	// Rebuild sets with new capacity
@@ -417,32 +361,12 @@ void UCrowdyActorTracker::ToggleBroadcastUpdatesToGameThread(const bool bEnable)
 	bBroadcastUpdatesToGameThread = bEnable;
 }
 
-void UCrowdyActorTracker::SetupQueues()
+void UCrowdyActorTracker::Start()
 {
-	NumOfShards = CrowdyShardScheduling::ComputeShardCount(FPlatformMisc::NumberOfCores());
-
-	UpdateQueues.SetNum(NumOfShards);
-	ShardStates.SetNum(NumOfShards);
-	ShardEvents.SetNumZeroed(NumOfShards);
-
-	for (int32 i = 0; i < NumOfShards; i++)
-	{
-		UpdateQueues[i] = MakeUnique<TQueue<FCrowdyActorUpdate, EQueueMode::Mpsc>>();
-		ShardStates[i].store(CrowdyShardScheduling::EShardState::Idle, std::memory_order_relaxed);
-
-		ShardEvents[i] = FPlatformProcess::GetSynchEventFromPool(false);
-	}
-	
 	TrackedUUIDs = MakeUnique<FCrowdyGuidSet>(MaxTrackedActors);
 	PendingSpawns = MakeUnique<FCrowdyGuidSet>(MaxTrackedActors);
-
 	LastUpdateTimes.Reserve(MaxTrackedActors);
-}
-
-void UCrowdyActorTracker::EnqueueUpdate(const FCrowdyActorUpdate& Update)
-{
-	FCrowdyActorUpdate Copy = Update;
-	EnqueueUpdate(MoveTemp(Copy));
+	bStarted = true;
 }
 
 void UCrowdyActorTracker::EnqueueUpdate(FCrowdyActorUpdate&& Update)
@@ -452,12 +376,10 @@ void UCrowdyActorTracker::EnqueueUpdate(FCrowdyActorUpdate&& Update)
 		return;
 
 	// Nothing was set up, so there is nowhere to put this. Reachable when the map profile turned the tracker off.
-	if (UpdateQueues.IsEmpty())
+	if (!bStarted)
 		return;
 
-	const bool bTracked = TrackedUUIDs.IsValid() && TrackedUUIDs->Contains(Update.UUID);
-
-	if (CrowdyActorUpdateRouting::RouteOnReceive(bTracked) == CrowdyActorUpdateRouting::EReceiveRoute::Gather)
+	if (TrackedUUIDs->Contains(Update.UUID))
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerGatherTracked);
 
@@ -473,49 +395,25 @@ void UCrowdyActorTracker::EnqueueUpdate(FCrowdyActorUpdate&& Update)
 		return;
 	}
 
-	int32 ShardIndex = 0;
+	const bool bWaitsToAppear = PendingSpawns->Contains(Update.UUID);
+	if (!bWaitsToAppear && TrackedUUIDs->Num() + PendingSpawns->Num() >= MaxTrackedActors)
 	{
-		// Hashing a GUID and taking a modulo is a handful of instructions, so what this scope reads is
-		// very nearly the cost of a scope itself. That makes it the noise floor the other scopes in
-		// this function have to be read against, rather than a cost anyone would act on.
-		TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerShardHash);
-		ShardIndex = GetTypeHash(Update.UUID) % NumOfShards;
-	}
-
-	// A producer can only refuse the newest on this queue. The claim below still runs, since it is what restarts a shard left idle with work.
-	if (NumQueuedUpdates.load(std::memory_order_relaxed) >= GetMaxQueuedUpdates())
-	{
-		ReportQueuedUpdateDropped();
-	}
-	else
-	{
-		NumQueuedUpdates.fetch_add(1, std::memory_order_relaxed);
-
-		// The queue allocates a node per item, so this is the second heap allocation an update pays on
-		// its way in, after the state copy.
-		TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerQueueEnqueue);
-		UpdateQueues[ShardIndex]->Enqueue(MoveTemp(Update));
+		ReportTrackingAtCapacity();
+		return;
 	}
 
 	{
-		// A compare exchange that under load finds the shard already taken and returns without
-		// scheduling anything.
-		TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerClaim);
-		CrowdyShardScheduling::ClaimShardForWork(
-			ShardStates[ShardIndex],
-			[this, ShardIndex]() { return ScheduleShardTask(ShardIndex); },
-			[this, ShardIndex]()
-			{
-				// One signal per batch window rather than one per update, because the claim only
-				// reaches here on the first update after a consumer was last told to look again.
-				// Scoped so the count stays visible: it is the number of scheduler wakes the receive
-				// path pays for, and it used to be one per received update.
-				TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerWake);
-
-				if (FEvent* Event = ShardEvents.IsValidIndex(ShardIndex) ? ShardEvents[ShardIndex] : nullptr)
-					Event->Trigger();
-			});
+		FWriteScopeLock W(LastUpdateLock);
+		NoteHeardLocked(MakeConstArrayView(&Update, 1), FPlatformTime::Seconds());
 	}
+
+	// The update that announced it is the one it appears with.
+	if (bWaitsToAppear)
+		return;
+
+	// Announced from Tick: this can run in the middle of Mass processing, where spawning a row is a fatal check.
+	PendingSpawns->Add(Update.UUID);
+	PendingAppearances.Add(MoveTemp(Update));
 }
 
 void UCrowdyActorTracker::FlushAppearances()
@@ -526,8 +424,7 @@ void UCrowdyActorTracker::FlushAppearances()
 	const TArray<FCrowdyActorUpdate> Batch = MoveTemp(PendingAppearances);
 	PendingAppearances.Reset();
 
-	// Done here rather than per update: the class an entity claims cannot change while it is tracked, so an appearance
-	// is the only moment it needs writing.
+	// Done here rather than per update: an entity that claims another class appears again, so this is the only moment it needs writing.
 	RecordAppearances(Batch);
 
 	for (const FCrowdyActorUpdate& Update : Batch)
@@ -546,11 +443,7 @@ void UCrowdyActorTracker::FlushAppearances()
 	for (const FCrowdyActorUpdate& Update : Batch)
 	{
 		PendingSpawns->Remove(Update.UUID);
-
-		// An actor that was spawned but could not be recorded here reads as new on its very next update, and is spawned
-		// again, and again. Worth saying out loud rather than leaving as a stream of duplicates with no stated cause.
-		if (TrackedUUIDs->Add(Update.UUID) == FCrowdyGuidSet::EAddResult::AtCapacity)
-			ReportTrackingAtCapacity();
+		TrackedUUIDs->Add(Update.UUID);
 	}
 }
 
@@ -570,29 +463,6 @@ void UCrowdyActorTracker::Tick(float DeltaTime)
 int32 UCrowdyActorTracker::GetMaxGatheredUpdates()
 {
 	return FMath::Max(1, CVarCrowdyTrackerMaxGatheredUpdates.GetValueOnGameThread());
-}
-
-int32 UCrowdyActorTracker::GetMaxQueuedUpdates()
-{
-	return FMath::Max(1, CVarCrowdyTrackerMaxQueuedUpdates.GetValueOnGameThread());
-}
-
-void UCrowdyActorTracker::ReportQueuedUpdateDropped()
-{
-	++QueuedUpdatesDropped;
-	++QueuedDropsSinceLog;
-
-	const double Now = FPlatformTime::Seconds();
-	if (LastQueuedDropLogSeconds > 0.0 && Now - LastQueuedDropLogSeconds < 1.0)
-		return;
-
-	UE_LOG(LogCrowdyReplication, Warning,
-		TEXT("[Crowdy Actor Tracker]: Dropped %d update(s) for actors not yet on screen since the last report, because "
-			"%d were already waiting for a worker; %d dropped in total. Those actors appear on a later update."),
-		QueuedDropsSinceLog, GetMaxQueuedUpdates(), QueuedUpdatesDropped);
-
-	QueuedDropsSinceLog = 0;
-	LastQueuedDropLogSeconds = Now;
 }
 
 void UCrowdyActorTracker::DiscardGatheredBacklog()
@@ -629,10 +499,14 @@ void UCrowdyActorTracker::FlushTrackedUpdates()
 
 	DropForgedKitUpdates();
 
+	TSet<FGuid> ClassChanges;
 	{
 		FWriteScopeLock W(LastUpdateLock);
-		NoteHeardLocked(TrackedUpdates, FPlatformTime::Seconds());
+		NoteHeardLocked(TrackedUpdates, FPlatformTime::Seconds(), &ClassChanges);
 	}
+
+	if (!ClassChanges.IsEmpty())
+		ReappearUnderNewClass(ClassChanges);
 
 	OnTrackedActorUpdates.Broadcast(TrackedUpdates);
 
@@ -656,114 +530,103 @@ void UCrowdyActorTracker::FlushTrackedUpdates()
 	TrackedUpdates.Reset();
 }
 
-bool UCrowdyActorTracker::ScheduleShardTask(const int32 ShardIndex)
+bool UCrowdyActorTracker::NamesAnotherClass(const FAppearedIds& Appeared, const FCrowdyActorUpdate& Update)
 {
-	// Allocates a task array and goes through the worker pool, so it is far dearer than the enqueue
-	// that leads here. It should be rare while updates keep arriving, because it only runs for a shard
-	// that was found idle, and the count is what confirms it rather than assuming it.
-	TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerScheduleShard);
-
-	if (bShuttingDown.load(std::memory_order_acquire))
-		return false;
-
-	UCrowdyWorkerThreadsSubsystem* Pool = WorkerThreadsSubsystem.Get();
-	if (!IsValid(Pool))
-	{
-		ReportSchedulingUnavailable();
-		return false;
-	}
-
-	TArray<TFunction<void()>> Tasks;
-	Tasks.Add([WeakThis = TWeakObjectPtr<UCrowdyActorTracker>(this), ShardIndex]()
-	{
-		// Held for the whole task, so a consumer that outlives the shutdown wait cannot touch a collected tracker.
-		const TStrongObjectPtr<UCrowdyActorTracker> Pinned = WeakThis.Pin();
-		if (!Pinned.IsValid())
-			return;
-
-		UCrowdyActorTracker* Self = Pinned.Get();
-		CrowdyShardScheduling::RunShardConsumer(
-			Self->ShardStates[ShardIndex],
-			[Self, ShardIndex]() { Self->ProcessQueue(ShardIndex); },
-			[Self, ShardIndex]() { return !Self->UpdateQueues[ShardIndex]->IsEmpty(); },
-			[Self, ShardIndex]() { return Self->ScheduleShardTask(ShardIndex); },
-			[Self]() { Self->ShardTasksInFlight.fetch_sub(1, std::memory_order_acq_rel); });
-	});
-
-	const bool bScheduled = CrowdyShardScheduling::ScheduleShardConsumer(
-		ShardTasksInFlight,
-		[Pool, &Tasks]() { return Pool->EnqueueTasks(Tasks); });
-
-	if (!bScheduled)
-		ReportSchedulingUnavailable();
-
-	return bScheduled;
+	// By the server's clock, so a datagram delayed on the way does not turn the entity back either.
+	const FCrowdyClassID Named = static_cast<FCrowdyClassID>(Update.ClassID);
+	return Named != CROWDY_INVALID_CLASS_ID && Named != Appeared.ClassID && !Appeared.bKitActor
+		&& Update.ServerTimestamp - Appeared.ServerTimestamp >= (Appeared.bChangedClass ? MinMsBetweenClassChanges : 0);
 }
 
-bool UCrowdyActorTracker::WaitForShardTasks()
+void UCrowdyActorTracker::ReappearUnderNewClass(const TSet<FGuid>& Candidates)
 {
-	// A consumer gives up as soon as shutdown is flagged, so in practice this returns immediately. It is bounded
-	// anyway: a task handed to a worker pool that has since stopped will never run, and waiting for one that
-	// cannot arrive would hang the level teardown instead.
-	constexpr double MaxWaitSeconds = 0.25;
-	const double Deadline = FPlatformTime::Seconds() + MaxWaitSeconds;
-
-	while (ShardTasksInFlight.load(std::memory_order_acquire) > 0)
+	// An entity's newest update this frame decides, so one that changed and changed back stays as it is.
+	TMap<FGuid, int32> NewestByUUID;
+	for (int32 Index = 0; Index < TrackedUpdates.Num(); ++Index)
 	{
-		if (FPlatformTime::Seconds() >= Deadline)
+		const FGuid& UUID = TrackedUpdates[Index].UUID;
+		if (!Candidates.Contains(UUID))
+			continue;
+
+		int32& Newest = NewestByUUID.FindOrAdd(UUID, Index);
+		if (TrackedUpdates[Index].ServerTimestamp >= TrackedUpdates[Newest].ServerTimestamp)
+			Newest = Index;
+	}
+
+	struct FChange
+	{
+		int64 ClassID = 0;
+		int32 First = INDEX_NONE;
+	};
+	TMap<FGuid, FChange> Changes;
+	{
+		FReadScopeLock R(AppearedIdsLock);
+		for (const TPair<FGuid, int32>& Newest : NewestByUUID)
 		{
+			const FCrowdyActorUpdate& Update = TrackedUpdates[Newest.Value];
+			if (!NamesAnotherClass(AppearedIdsByUUID.FindChecked(Newest.Key), Update))
+				continue;
+
+			const FSoftClassPath ClassPath = UCrowdyClassRegistry::Get()->Resolve(static_cast<FCrowdyClassID>(Update.ClassID));
+			if (ClassPath.IsValid() && ClassPath.ResolveClass())
+			{
+				Changes.Add(Newest.Key, { Update.ClassID });
+				continue;
+			}
+
+			// One this client has not loaded cannot be drawn, so the entity keeps the body it has.
+			if (ReportedUnloadedClasses.Num() >= MaxReportedClasses || ReportedUnloadedClasses.Contains(Update.ClassID))
+				continue;
+			ReportedUnloadedClasses.Add(Update.ClassID);
 			UE_LOG(LogCrowdyReplication, Warning,
-				TEXT("[Crowdy Actor Tracker]: %d actor update task(s) were still outstanding %.0f ms into shutdown. They are either still running or were queued behind a worker pool that has already stopped."),
-				ShardTasksInFlight.load(std::memory_order_acquire), MaxWaitSeconds * 1000.0);
-			return false;
+				TEXT("[Crowdy Actor Tracker]: entity %s changed to class id %lld, which this client had not loaded when it started, so it is still drawn as its old class. Add the class to Project Settings > Plugins > Crowdy SDK > Replication > Preloaded Entity Classes. Reported once per class."),
+				*Newest.Key.ToString(), Update.ClassID);
 		}
-
-		// A whole millisecond, so this actually blocks. Anything that rounds to zero milliseconds becomes a bare
-		// yield, which returns immediately when no thread of equal priority is ready to run, and the workers this
-		// is waiting on run at a higher priority than the game thread. That would burn a core flat out for the
-		// whole wait, on a machine already busy enough to have made the wait necessary.
-		FPlatformProcess::Sleep(0.001f);
 	}
+	if (Changes.IsEmpty())
+		return;
 
-	return true;
-}
-
-void UCrowdyActorTracker::WaitForShardWork(const int32 ShardIndex, const double RemainingSeconds)
-{
-	// This runs on the consumer, not on the receive path, and its time is mostly time spent blocked
-	// rather than time spent working, so the duration is not a cost. The count is the point: a
-	// consumer can only be woken by a signal if it got as far as this line, so this count against the
-	// number of signals sent is what says how many of those signals had a waiter to wake.
-	TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_TrackerConsumerWait);
-
-	FEvent* Event = ShardEvents.IsValidIndex(ShardIndex) ? ShardEvents[ShardIndex] : nullptr;
-	if (!Event)
+	for (int32 Index = 0; Index < TrackedUpdates.Num(); ++Index)
 	{
-		FPlatformProcess::Sleep(0.001f);
-		return;
+		FChange* Change = Changes.Find(TrackedUpdates[Index].UUID);
+		if (Change && TrackedUpdates[Index].ClassID == Change->ClassID
+			&& (Change->First == INDEX_NONE || TrackedUpdates[Index].ServerTimestamp < TrackedUpdates[Change->First].ServerTimestamp))
+			Change->First = Index;
 	}
 
-	Event->Wait(CrowdyShardScheduling::ShardWaitMilliseconds(RemainingSeconds));
-}
+	// It appears with the first update of the new class, which carries every continuous value; later ones follow as usual, and the old class's go.
+	TArray<FCrowdyActorUpdate> Reappearing;
+	TArray<FCrowdyActorUpdate> Kept;
+	Kept.Reserve(TrackedUpdates.Num());
+	for (int32 Index = 0; Index < TrackedUpdates.Num(); ++Index)
+	{
+		FCrowdyActorUpdate& Update = TrackedUpdates[Index];
+		const FChange* Change = Changes.Find(Update.UUID);
+		if (!Change || (Update.ClassID == Change->ClassID && Index != Change->First))
+			Kept.Add(MoveTemp(Update));
+		else if (Index == Change->First)
+			Reappearing.Add(MoveTemp(Update));
+	}
+	TrackedUpdates = MoveTemp(Kept);
 
-void UCrowdyActorTracker::ReportSchedulingUnavailable()
-{
-	if (bReportedSchedulingUnavailable.exchange(true, std::memory_order_acq_rel))
-		return;
+	for (FCrowdyActorUpdate& Update : Reappearing)
+	{
+		UE_CLOG(CrowdyReplicationTrace::Entity(), LogCrowdyReplication, Log,
+			TEXT("[Crowdy Actor Tracker]: %s now names class id %lld; releasing it so it appears as that."), *Update.UUID.ToString(), Update.ClassID);
 
-	UE_LOG(LogCrowdyReplication, Warning,
-		TEXT("[Crowdy Actor Tracker]: The worker pool is not accepting work, so remote actors will stop updating. Reported once."));
-}
+		ForgetTrackedActor(Update.UUID);
+		OnRemoteEntityTimedOut.Broadcast(Update.UUID, NumOfTrackedActors.load() + 1);
+		EnqueueUpdate(MoveTemp(Update));
+	}
 
-void UCrowdyActorTracker::ReportStaleQueuedUpdateDropped()
-{
-	if (bReportedStaleQueuedUpdateDropped.exchange(true, std::memory_order_acq_rel))
-		return;
+	FlushAppearances();
 
-	UE_LOG(LogCrowdyReplication, Verbose,
-		TEXT("[Crowdy Actor Tracker]: Dropped a queued update for an actor that finished appearing while the "
-			"update waited. It can no longer be placed in order against the updates now arriving for that "
-			"actor, so the actor holds its spawn position until the next one. Reported once."));
+	FWriteScopeLock W(AppearedIdsLock);
+	for (const TPair<FGuid, FChange>& Change : Changes)
+	{
+		if (FAppearedIds* Ids = AppearedIdsByUUID.Find(Change.Key))
+			Ids->bChangedClass = true;
+	}
 }
 
 void UCrowdyActorTracker::ReportTrackingAtCapacity()
@@ -791,8 +654,6 @@ bool UCrowdyActorTracker::LoadDeveloperSettings()
 
 	Configure(
 		Config.MaxTrackedActors,
-		Config.MaxUpdatesPerBatch,
-		Config.MaxBatchWaitTime,
 		Config.ActorTimeoutThreshold
 	);
 
@@ -811,106 +672,13 @@ bool UCrowdyActorTracker::LoadDeveloperSettings()
 	return true;
 }
 
-void UCrowdyActorTracker::ProcessQueue(int32 ShardIndex)
-{
-	// Checked here and again inside the gather loop, since a batch can be waiting when shutdown starts. What is
-	// dispatched below reaches actors and delegates that go away with the world, so a batch gathered from here on
-	// has nowhere to be delivered.
-	if (bShuttingDown.load(std::memory_order_acquire))
-		return;
-
-	TArray<FCrowdyActorUpdate> Batch;
-	Batch.Reserve(MaxUpdatesPerBatch);
-
-	const double StartTime = FPlatformTime::Seconds();
-
-	while (true)
-	{
-		FCrowdyActorUpdate Update;
-		const int32 AlreadyGathered = Batch.Num();
-
-		while (Batch.Num() < MaxUpdatesPerBatch && UpdateQueues[ShardIndex]->Dequeue(Update))
-			Batch.Add(MoveTemp(Update));
-
-		NumQueuedUpdates.fetch_sub(Batch.Num() - AlreadyGathered, std::memory_order_relaxed);
-
-		if (bShuttingDown.load(std::memory_order_acquire))
-			return;
-
-		const double Remaining = MaxBatchWaitTime - (FPlatformTime::Seconds() - StartTime);
-
-		const CrowdyShardScheduling::EBatchStep Step =
-			CrowdyShardScheduling::DecideBatchStep(Batch.Num(), MaxUpdatesPerBatch, Remaining);
-
-		if (Step == CrowdyShardScheduling::EBatchStep::Dispatch) break;
-		if (Step == CrowdyShardScheduling::EBatchStep::Abandon) return;
-
-		WaitForShardWork(ShardIndex, Remaining);
-	}
-
-    if (Batch.IsEmpty())
-        return;
-
-	
-    TArray<const FCrowdyActorUpdate*, TInlineAllocator<16>> NewUpdates;
-
-    for (const FCrowdyActorUpdate& Update : Batch)
-    {
-        const CrowdyActorUpdateRouting::EQueuedVerdict Verdict = CrowdyActorUpdateRouting::JudgeQueuedUpdate(
-            TrackedUUIDs->Contains(Update.UUID),
-            PendingSpawns->Contains(Update.UUID));
-
-        if (Verdict == CrowdyActorUpdateRouting::EQueuedVerdict::Spawn)
-            NewUpdates.Add(&Update);
-        else if (Verdict == CrowdyActorUpdateRouting::EQueuedVerdict::DropStale)
-            ReportStaleQueuedUpdateDropped();
-    }
-
-    if (!NewUpdates.IsEmpty())
-    {
-        TArray<FCrowdyActorUpdate> SpawnBatch;
-        SpawnBatch.Reserve(NewUpdates.Num());
-        
-        for (const FCrowdyActorUpdate* Update : NewUpdates)
-        {
-            const FCrowdyGuidSet::EAddResult Result = PendingSpawns->Add(Update->UUID);
-
-            if (Result == FCrowdyGuidSet::EAddResult::Added)
-                SpawnBatch.Add(*Update);
-            else if (Result == FCrowdyGuidSet::EAddResult::AtCapacity)
-                ReportTrackingAtCapacity();
-        }
-        
-        if (!SpawnBatch.IsEmpty())
-        {
-        	// Capture batch by value - safe to read from GT. The tracker itself is held weakly, since this runs
-        	// after the consumer that posted it has finished and can arrive once the world has torn down.
-        	AsyncTask(ENamedThreads::GameThread,
-				[WeakThis = TWeakObjectPtr<UCrowdyActorTracker>(this), SpawnBatch = MoveTemp(SpawnBatch)]()
-				{
-					// Queued for Tick: the engine runs game-thread tasks while it waits on a tick group, which can be
-					// in the middle of Mass processing, where spawning a row is a fatal check.
-					if (UCrowdyActorTracker* Tracker = WeakThis.Get())
-						Tracker->PendingAppearances.Append(SpawnBatch);
-				}
-			);
-        }
-    }
-	
-    {
-        FWriteScopeLock W(LastUpdateLock);
-        NoteHeardLocked(Batch, FPlatformTime::Seconds());
-    }
-
-}
-
 bool UCrowdyActorTracker::IsKitActorUpdate(const FCrowdyActorUpdate& Update)
 {
 	return static_cast<FCrowdyTypeID>(Update.PayloadTypeID) == CROWDY_INVALID_TYPE_ID
 		&& Update.ResolveState().GetScriptStruct() == FCrowdyKitActorState::StaticStruct();
 }
 
-void UCrowdyActorTracker::NoteHeardLocked(const TConstArrayView<FCrowdyActorUpdate> Updates, const double Now)
+void UCrowdyActorTracker::NoteHeardLocked(const TConstArrayView<FCrowdyActorUpdate> Updates, const double Now, TSet<FGuid>* OutClassChanges)
 {
 	// By what the actor appeared as, so an update forged in the other shape cannot put it under the other bound.
 	FReadScopeLock R(AppearedIdsLock);
@@ -919,6 +687,9 @@ void UCrowdyActorTracker::NoteHeardLocked(const TConstArrayView<FCrowdyActorUpda
 		const FAppearedIds* Ids = AppearedIdsByUUID.Find(Update.UUID);
 		const bool bKitActor = Ids ? Ids->bKitActor : IsKitActorUpdate(Update);
 		(bKitActor ? KitLastUpdateTimes : LastUpdateTimes).Add(Update.UUID, Now);
+
+		if (OutClassChanges && Ids && NamesAnotherClass(*Ids, Update))
+			OutClassChanges->Add(Update.UUID);
 	}
 }
 
@@ -989,6 +760,7 @@ void UCrowdyActorTracker::RecordAppearances(const TArray<FCrowdyActorUpdate>& Ap
 			Ids.ClassID = static_cast<FCrowdyClassID>(Update.ClassID);
 			Ids.PayloadTypeID = static_cast<FCrowdyTypeID>(Update.PayloadTypeID);
 			Ids.bKitActor = IsKitActorUpdate(Update);
+			Ids.ServerTimestamp = Update.ServerTimestamp;
 			Ids.WireId = Update.Message.IsValid() ? Update.Message->UUID : FCrowdyActorId();
 		}
 	}
@@ -1104,8 +876,7 @@ void UCrowdyActorTracker::ProcessTimedOutActors(TArray<FGuid> TimedOut, const fl
 
 	for (const FGuid& UUID : TimedOut)
 	{
-		PendingSpawns->Remove(UUID);
-		// An actor heard but never tracked, as one refused at capacity, was never counted either.
+		DropPendingAppearance(UUID);
 		if (TrackedUUIDs->Remove(UUID))
 		{
 			--NumOfTrackedActors;

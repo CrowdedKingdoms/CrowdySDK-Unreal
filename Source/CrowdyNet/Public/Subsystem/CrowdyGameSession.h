@@ -316,7 +316,8 @@ public:
 	
 	/**
 	 * Sets the actor id this client sends under while no player is signed in; a sign-in never adopts it. While signed
-	 * in the SDK mints the id itself, so a different one is refused with a warning.
+	 * in the SDK mints the id itself, so a different one is refused with a warning. It is held as 32 uppercase
+	 * hexadecimal digits; any other 32 characters become digits made from them.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Crowdy SDK|Game Session")
 	void SetUUID(FString InUUID);

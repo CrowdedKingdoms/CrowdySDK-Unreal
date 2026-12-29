@@ -1303,33 +1303,6 @@ void UCrowdySDKSubsystem::DispatchActorUpdate(const int64 ChunkX, const int64 Ch
                                               const FCrowdyClassID ClassID, const bool bAsync,
                                               const TConstArrayView<uint8> Extras)
 {
-	// The lambda below exists only to own what a deferred send would otherwise read after its caller has
-	// moved on, so the inline caller must not go through it: constructing it copies the id string and deep
-	// copies the payload whichever branch then runs.
-	if (!bAsync)
-	{
-		BuildAndSendActorUpdate(ChunkX, ChunkY, ChunkZ, DecayRate, ReplicationDistance,
-			InstigatorID, ActorStatePayload, ClassID, Extras);
-		return;
-	}
-
-	UE::Tasks::Launch(
-		UE_SOURCE_LOCATION,
-		[this, ChunkX, ChunkY, ChunkZ, DecayRate, ReplicationDistance, InstigatorID, ClassID,
-			State = ActorStatePayload, OwnedExtras = TArray<uint8>(Extras)]()
-		{
-			BuildAndSendActorUpdate(ChunkX, ChunkY, ChunkZ, DecayRate, ReplicationDistance,
-				InstigatorID, State, ClassID, OwnedExtras);
-		},
-		LowLevelTasks::ETaskPriority::BackgroundNormal
-		);
-}
-
-void UCrowdySDKSubsystem::BuildAndSendActorUpdate(const int64 ChunkX, const int64 ChunkY, const int64 ChunkZ,
-                                                  const ECrowdyDecayRate DecayRate, const ECrowdyReplicationDistance ReplicationDistance,
-                                                  const FString& InstigatorID, const FInstancedStruct& ActorStatePayload,
-                                                  const FCrowdyClassID ClassID, const TConstArrayView<uint8> Extras)
-{
 	TRACE_CPUPROFILER_EVENT_SCOPE(Crowdy_DispatchActorUpdate);
 
 	FActorUpdateRequestMessage ActorUpdateRequest;
@@ -1397,27 +1370,8 @@ void UCrowdySDKSubsystem::DispatchGameEvent_Internal(const int64 ChunkX, const i
                                                      const FGuid& InstigatorID, FInstancedStruct EventPayload,
                                                      const ECrowdyTarget Target, const FGuid& TargetID, const bool bAsync)
 {
-	auto BuildAndSend = [this,
-	ChunkX, ChunkY, ChunkZ,
-	DecayRate, ReplicationDistance,
-	InstigatorID, Target, TargetID,
-	Payload = MoveTemp(EventPayload)]() mutable
-	{
-		// The lambda's job is ownership, and deferral when it was asked for. The send itself is the view
-		// overload, so there is one description of the frame rather than two that can drift apart. Payload
-		// belongs to this lambda, so the view it hands over is valid for the whole call either way.
-		DispatchGameEventView_Internal(ChunkX, ChunkY, ChunkZ, DecayRate, ReplicationDistance, InstigatorID,
-			Payload.GetScriptStruct(), Payload.GetMemory(), Target, TargetID);
-	};
-
-	if (bAsync)
-	{
-		UE::Tasks::Launch(UE_SOURCE_LOCATION, MoveTemp(BuildAndSend), LowLevelTasks::ETaskPriority::BackgroundNormal);
-	}
-	else
-	{
-		BuildAndSend();
-	}
+	DispatchGameEventView_Internal(ChunkX, ChunkY, ChunkZ, DecayRate, ReplicationDistance, InstigatorID,
+		EventPayload.GetScriptStruct(), EventPayload.GetMemory(), Target, TargetID);
 }
 
 void UCrowdySDKSubsystem::DispatchGameEventView_Internal(const int64 ChunkX, const int64 ChunkY, const int64 ChunkZ,
@@ -1462,54 +1416,36 @@ void UCrowdySDKSubsystem::DispatchGameEventView_Internal(const int64 ChunkX, con
 void UCrowdySDKSubsystem::DispatchSingleActorMessage_Internal(const int64 ChunkX, const int64 ChunkY, const int64 ChunkZ,
                                                               const FCrowdyActorId& TargetActorID, FInstancedStruct EventPayload, const bool bAsync)
 {
-	auto BuildAndSend = [this,
-	ChunkX, ChunkY, ChunkZ,
-	TargetActorID,
-	Payload = MoveTemp(EventPayload)]() mutable
+	FSingleActorRequest Request;
+
+	Request.AppID = GameSession->GetAppID();
+	Request.ChunkX = ChunkX;
+	Request.ChunkY = ChunkY;
+	Request.ChunkZ = ChunkZ;
+
+	// The server ignores distance/decay for a single-actor message and routes purely by the
+	// destination UUID, so the chunk only locates the target and these stay at their zero values.
+	Request.DecayRate = ECrowdyDecayRate::No_Decay;
+	Request.ReplicationDistance = ECrowdyReplicationDistance::None;
+
+	// UUID is the destination actor; the server delivers only to the client that owns it.
+	Request.UUID = TargetActorID;
+
+	FCrowdyTypeID EventID;
+	if (!UEventPayloadRegistry::Get()->GetID(EventPayload.GetScriptStruct(), EventID))
 	{
-		FSingleActorRequest Request;
-
-		Request.AppID = GameSession->GetAppID();
-		Request.ChunkX = ChunkX;
-		Request.ChunkY = ChunkY;
-		Request.ChunkZ = ChunkZ;
-
-		// The server ignores distance/decay for a single-actor message and routes purely by the
-		// destination UUID, so the chunk only locates the target and these stay at their zero values.
-		Request.DecayRate = ECrowdyDecayRate::No_Decay;
-		Request.ReplicationDistance = ECrowdyReplicationDistance::None;
-
-		// UUID is the destination actor; the server delivers only to the client that owns it.
-		Request.UUID = TargetActorID;
-
-		FCrowdyTypeID EventID;
-		if (!UEventPayloadRegistry::Get()->GetID(Payload.GetScriptStruct(), EventID))
-		{
-			UE_LOG(LogCrowdySDK, Error,
-				TEXT("Single-actor payload '%s' has no wire id, so the message was not sent. An event struct is registered when a handler subscribes to it (a reception layer's Supported Events, or SubscribeToEventPayload). If two structs share an id, give one an explicit TypeID via IDOverrides in CrowdySDKDeveloperSettings (Project Settings, Plugins, Crowdy SDK)."),
-				*GetNameSafe(Payload.GetScriptStruct()));
-			return;
-		}
-
-		Request.EventType = static_cast<uint16>(EventID);
-
-		// Same view hand-off as the spatial path above, and valid for the same reason: Payload is this
-		// lambda's own, so it outlives the send whether the body runs inline or on a task.
-		Request.PayloadStruct = Payload.GetScriptStruct();
-		Request.PayloadMemory = Payload.GetMemory();
-		Request.PayloadTypeID = EventID;
-
-		SendMessage(Request);
-	};
-
-	if (bAsync)
-	{
-		UE::Tasks::Launch(UE_SOURCE_LOCATION, MoveTemp(BuildAndSend), LowLevelTasks::ETaskPriority::BackgroundNormal);
+		UE_LOG(LogCrowdySDK, Error,
+			TEXT("Single-actor payload '%s' has no wire id, so the message was not sent. An event struct is registered when a handler subscribes to it (a reception layer's Supported Events, or SubscribeToEventPayload). If two structs share an id, give one an explicit TypeID via IDOverrides in CrowdySDKDeveloperSettings (Project Settings, Plugins, Crowdy SDK)."),
+			*GetNameSafe(EventPayload.GetScriptStruct()));
+		return;
 	}
-	else
-	{
-		BuildAndSend();
-	}
+
+	Request.EventType = static_cast<uint16>(EventID);
+	Request.PayloadStruct = EventPayload.GetScriptStruct();
+	Request.PayloadMemory = EventPayload.GetMemory();
+	Request.PayloadTypeID = EventID;
+
+	SendMessage(Request);
 }
 
 
@@ -1793,7 +1729,7 @@ void UCrowdySDKSubsystem::BindVoiceChat(UVoiceChatSubsystem* VoiceChat)
 		return Actors && Actors->TryGetRemoteLocation(SpeakerId, OutLocation);
 	};
 	const TWeakObjectPtr<UGameInstance> WeakGameInstance = GetGameInstance();
-	VoiceChat->ResolveSpeakerUser = [WeakGameInstance](const FGuid& SpeakerId, TFunction<void(int64)> OnResolved)
+	VoiceChat->ResolveSpeakerUser = [WeakGameInstance](const FString& SpeakerUuid, TFunction<void(int64)> OnResolved)
 	{
 		const UGameInstance* GameInstance = WeakGameInstance.Get();
 		UCrowdyActorOwners* Owners = GameInstance ? GameInstance->GetSubsystem<UCrowdyActorOwners>() : nullptr;
@@ -1802,7 +1738,7 @@ void UCrowdySDKSubsystem::BindVoiceChat(UVoiceChatSubsystem* VoiceChat)
 			OnResolved(0);
 			return;
 		}
-		Owners->ResolveActorOwner(SpeakerId, [OnResolved](const FCrowdyActorOwner& Owner)
+		Owners->ResolveActorOwner(SpeakerUuid, [OnResolved](const FCrowdyActorOwner& Owner)
 		{
 			OnResolved(Owner.Result == ECrowdyActorOwnerResult::Confirmed ? Owner.UserId : 0);
 		});
