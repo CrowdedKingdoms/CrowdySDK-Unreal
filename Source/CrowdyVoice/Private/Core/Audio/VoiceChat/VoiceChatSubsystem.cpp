@@ -1,4 +1,4 @@
-﻿#include "Core/Audio/VoiceChat/VoiceChatSubsystem.h"
+#include "Core/Audio/VoiceChat/VoiceChatSubsystem.h"
 
 #include "Components/AudioComponent.h"
 #include "Core/Audio/Platform/CrowdyVoiceDeviceMonitor.h"
@@ -22,6 +22,7 @@
 #include "Sound/AudioBus.h"
 #include "Sound/SoundWaveProcedural.h"
 #include "Subsystem/CrowdyGameSession.h"
+#include "Utils/SerializationFunctionLibrary.h"
 
 namespace
 {
@@ -81,7 +82,7 @@ struct FCrowdyVoiceRuntime final : ICrowdyVoiceSpeakerOutput, ICrowdyVoiceFrameS
 	virtual void SpeakerTalking(const FString& SpeakerKey, const bool bTalking) override
 	{
 		const UVoiceChatSubsystem::FSpeakerInfo* Info = Owner.SpeakerInfos.Find(SpeakerKey);
-		TalkingChanges.Add({ SpeakerKey, Info ? Info->ChannelId : 0, bTalking });
+		TalkingChanges.Add({ Info ? Info->Uuid : SpeakerKey, Info ? Info->ChannelId : 0, bTalking });
 	}
 
 	UVoiceChatSubsystem& Owner;
@@ -95,7 +96,7 @@ struct FCrowdyVoiceRuntime final : ICrowdyVoiceSpeakerOutput, ICrowdyVoiceFrameS
 
 	struct FTalkingChange
 	{
-		FString SpeakerKey;
+		FString SpeakerUuid;
 		int64 ChannelId = 0;
 		bool bTalking = false;
 	};
@@ -358,6 +359,22 @@ bool UVoiceChatSubsystem::PlaceChannelStreamForTest(const FString& SpeakerKey, F
 	return IsValid(Stream.Component) && Stream.Component->bOverrideAttenuation && Stream.Component->AttenuationOverrides.bSpatialize;
 }
 
+UVoiceChatSubsystem::FSpeakerInfo* UVoiceChatSubsystem::TrackForTest(const FString& SpeakerKey, const int64 NowMs, const int64 ChannelId)
+{
+	int32 Colon = INDEX_NONE;
+	return TrackSpeaker(SpeakerKey, ChannelId != 0 && SpeakerKey.FindChar(TEXT(':'), Colon) ? SpeakerKey.RightChop(Colon + 1) : SpeakerKey, NowMs, ChannelId);
+}
+
+TArray<FString> UVoiceChatSubsystem::WaitingTalkersForTest() const
+{
+	TArray<FString> Uuids;
+	for (const FCrowdyVoiceRuntime::FTalkingChange& Change : Runtime->TalkingChanges)
+	{
+		Uuids.Add(Change.SpeakerUuid);
+	}
+	return Uuids;
+}
+
 void UVoiceChatSubsystem::StartPlaybackForTest()
 {
 	Runtime = MakePimpl<FCrowdyVoiceRuntime>(*this, *GetDefault<UCrowdyVoiceDeveloperSettings>());
@@ -404,7 +421,7 @@ void UVoiceChatSubsystem::EndPlaybackForTest()
 
 void UVoiceChatSubsystem::PushSpatialAudioForTest(const FString& SpeakerUuid, const TConstArrayView<uint8> Payload, const int64 NowMs)
 {
-	if (Runtime && TrackSpeaker(SpeakerUuid, NowMs))
+	if (Runtime && TrackForTest(SpeakerUuid, NowMs, 0))
 	{
 		Runtime->Playback.Push(SpeakerUuid, Payload, NowMs);
 	}
@@ -618,7 +635,8 @@ float UVoiceChatSubsystem::GetUserVolume(const int64 UserId) const
 
 int64 UVoiceChatSubsystem::GetSpeakerUserId(const FString& SpeakerUuid) const
 {
-	const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerUuid);
+	const FString SpeakerKey = SpeakerKeyOf(SpeakerUuid);
+	const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerKey);
 	if (Info && Info->UserId != 0)
 	{
 		return Info->UserId;
@@ -626,7 +644,7 @@ int64 UVoiceChatSubsystem::GetSpeakerUserId(const FString& SpeakerUuid) const
 
 	// Heard only on a channel: its stream is keyed by channel as well.
 	FGuid Id;
-	return FGuid::Parse(SpeakerUuid, Id) ? KnownUserOf(Id) : 0;
+	return FGuid::Parse(SpeakerKey, Id) ? KnownUserOf(Id) : 0;
 }
 
 int64 UVoiceChatSubsystem::KnownUserOf(const FGuid& SpeakerId) const
@@ -693,6 +711,13 @@ void UVoiceChatSubsystem::SetInputDevice(const FString& DeviceId)
 FString UVoiceChatSubsystem::GetInputDevice() const
 {
 	return Runtime ? Runtime->Mic.GetDeviceId() : FString();
+}
+
+FString UVoiceChatSubsystem::SpeakerKeyOf(const FString& SpeakerUuid)
+{
+	// The maps keyed by this ignore case, so a hex id in another spelling takes its own entity's digits, not its uppercase twin's key.
+	FGuid Digits;
+	return FGuid::ParseExact(SpeakerUuid, EGuidFormats::Digits, Digits) ? USerializationFunctionLibrary::ToGuid(SpeakerUuid).ToString(EGuidFormats::Digits) : SpeakerUuid;
 }
 
 FString UVoiceChatSubsystem::ChannelStreamKey(const int64 ChannelId, const FString& SpeakerUuid)
@@ -851,7 +876,7 @@ bool UVoiceChatSubsystem::AdmitSpeaker(const FString& SpeakerKey, FSpeakerInfo& 
 		Info.bAsking = true;
 		// May answer inside the call, from a cache.
 		TWeakObjectPtr<UVoiceChatSubsystem> WeakThis(this);
-		ResolveSpeakerUser(Info.Id, [WeakThis, SpeakerKey](const int64 UserId)
+		ResolveSpeakerUser(FString(Info.Uuid), [WeakThis, SpeakerKey](const int64 UserId)
 		{
 			if (UVoiceChatSubsystem* Self = WeakThis.Get())
 			{
@@ -895,7 +920,7 @@ bool UVoiceChatSubsystem::TakeLookup(const int64 NowMs)
 	return true;
 }
 
-UVoiceChatSubsystem::FSpeakerInfo* UVoiceChatSubsystem::TrackSpeaker(const FString& SpeakerKey, const int64 NowMs, const int64 ChannelId)
+UVoiceChatSubsystem::FSpeakerInfo* UVoiceChatSubsystem::TrackSpeaker(const FString& SpeakerKey, const FString& SpeakerUuid, const int64 NowMs, const int64 ChannelId)
 {
 	if (FSpeakerInfo* Known = SpeakerInfos.Find(SpeakerKey))
 	{
@@ -911,10 +936,9 @@ UVoiceChatSubsystem::FSpeakerInfo* UVoiceChatSubsystem::TrackSpeaker(const FStri
 	FSpeakerInfo& Info = SpeakerInfos.Add(SpeakerKey);
 	Info.FirstSeenMs = NowMs;
 	Info.ChannelId = ChannelId;
+	Info.Uuid = SpeakerUuid;
 	// Every SDK player sends under a guid's digits; an id that is not one has no user to look up.
-	int32 Colon = INDEX_NONE;
-	const FString Uuid = ChannelId != 0 && SpeakerKey.FindChar(TEXT(':'), Colon) ? SpeakerKey.RightChop(Colon + 1) : SpeakerKey;
-	Info.bAnswered = !FGuid::Parse(Uuid, Info.Id) || !Info.Id.IsValid() || !ResolveSpeakerUser;
+	Info.bAnswered = !FGuid::Parse(SpeakerKeyOf(SpeakerUuid), Info.Id) || !Info.Id.IsValid() || !ResolveSpeakerUser;
 	// The same speaker on another stream already answered who they are, so this one neither waits nor spends a lookup.
 	Info.UserId = Info.Id.IsValid() ? KnownUserOf(Info.Id) : 0;
 	Info.bAnswered = Info.bAnswered || Info.UserId != 0;
@@ -1189,8 +1213,9 @@ void UVoiceChatSubsystem::ReceiveSpatialAudio(const FClientAudioNotification& No
 	}
 	++Stats.PacketsReceived;
 
-	const FString SpeakerKey = Notification.UUID.ToString();
-	FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, NowMs);
+	const FString SpeakerUuid = Notification.UUID.ToString();
+	const FString SpeakerKey = SpeakerKeyOf(SpeakerUuid);
+	FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, SpeakerUuid, NowMs);
 	if (!Info)
 	{
 		++PacketsUntracked;
@@ -1246,8 +1271,8 @@ void UVoiceChatSubsystem::ReceiveChannelAudio(const int64 ChannelId, const FStri
 		return;
 	}
 
-	const FString SpeakerKey = ChannelStreamKey(ChannelId, SpeakerUuid);
-	FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, NowMs, ChannelId);
+	const FString SpeakerKey = ChannelStreamKey(ChannelId, SpeakerKeyOf(SpeakerUuid));
+	FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, SpeakerUuid, NowMs, ChannelId);
 	if (!Info)
 	{
 		++PacketsUntracked;
@@ -1264,11 +1289,12 @@ void UVoiceChatSubsystem::ReceiveChannelAudio(const int64 ChannelId, const FStri
 
 void UVoiceChatSubsystem::HandleActorLeft(const FActorLeftNotification& Notification)
 {
+	const FString SpeakerKey = SpeakerKeyOf(Notification.UUID.ToString());
 	if (Runtime)
 	{
-		Runtime->Playback.Forget(Notification.UUID.ToString());
+		Runtime->Playback.Forget(SpeakerKey);
 	}
-	SpeakerInfos.Remove(Notification.UUID.ToString());
+	SpeakerInfos.Remove(SpeakerKey);
 }
 
 void UVoiceChatSubsystem::HandleOwnerUUIDUpdated(const FString NewUUID)
@@ -1375,13 +1401,10 @@ void UVoiceChatSubsystem::BroadcastChanges()
 	{
 		if (Change.ChannelId == 0)
 		{
-			OnSpeakerTalking.Broadcast(Change.SpeakerKey, Change.bTalking);
+			OnSpeakerTalking.Broadcast(Change.SpeakerUuid, Change.bTalking);
 			continue;
 		}
-		// The key is built here as "<ChannelId>:<Uuid>", and a channel id has no colon, so the first one ends it.
-		int32 Colon = INDEX_NONE;
-		Change.SpeakerKey.FindChar(TEXT(':'), Colon);
-		OnChannelSpeakerTalking.Broadcast(Change.ChannelId, Change.SpeakerKey.RightChop(Colon + 1), Change.bTalking);
+		OnChannelSpeakerTalking.Broadcast(Change.ChannelId, Change.SpeakerUuid, Change.bTalking);
 	}
 
 	// A listener may send more: the outer loop picks those frames up, so a nested broadcast leaves them to it.

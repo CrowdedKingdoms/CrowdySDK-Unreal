@@ -163,7 +163,7 @@ struct FGameEventNotification : FGameEventBody
 			// two different keys from one set of bytes.
 			const FCrowdyActorId TargetOctets = FCrowdyActorId::FromOctets(
 				TConstArrayView<uint8>(Data.GetData() + Offset, FCrowdyActorId::NumOctets));
-			TargetID = USerializationFunctionLibrary::ToGuid(TargetOctets);
+			TargetID = USerializationFunctionLibrary::TargetToGuid(TargetOctets);
 		}
 
 		return true;

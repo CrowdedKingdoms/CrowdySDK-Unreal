@@ -58,7 +58,7 @@ bool FCrowdyProximityChatSenderTest::RunTest(const FString& Parameters)
 	const FGuid PlayerEntity(0x12345678, 0x9ABCDEF0, 0x0F1E2D3C, 0x4B5A6978);
 	const FString PlayerUuid = FCrowdyActorId::FromGuid(PlayerEntity).ToString();
 	TestEqual(TEXT("a player's actor id names its entity"), UCrowdyProximityChat::EntityIdFromSenderUuid(PlayerUuid), PlayerEntity);
-	TestEqual(TEXT("in lower case too"), UCrowdyProximityChat::EntityIdFromSenderUuid(PlayerUuid.ToLower()), PlayerEntity);
+	TestNotEqual(TEXT("which its lowercase spelling, another actor to the server, does not"), UCrowdyProximityChat::EntityIdFromSenderUuid(PlayerUuid.ToLower()), PlayerEntity);
 	TestFalse(TEXT("an actor id that is not hex names no entity"),
 		UCrowdyProximityChat::EntityIdFromSenderUuid(TEXT("player-web-0000000000000000000000")).IsValid());
 	TestFalse(TEXT("nor does an empty one"), UCrowdyProximityChat::EntityIdFromSenderUuid(FString()).IsValid());

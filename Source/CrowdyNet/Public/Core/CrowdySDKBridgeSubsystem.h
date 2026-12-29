@@ -42,15 +42,14 @@ public:
 
 	// The same send taking a BORROWED view of the payload (its struct and its memory) instead of owning an
 	// FInstancedStruct, so a caller that already holds the value does not build and copy one to send it.
-	// Deliberately carries no bAsync: the view is only valid for the duration of the call, so this send is
-	// synchronous by construction and cannot be deferred onto a task that would outlive the caller's value.
+	// The view is read during the call only.
 	TFunction<void(int64, int64, int64,
 		ECrowdyDecayRate, ECrowdyReplicationDistance,
 		const FGuid&, const UScriptStruct*, const void*,
 		ECrowdyTarget, const FGuid&)> DispatchGameEventViewFn;
 
 	// Actor-to-actor send (SINGLE_ACTOR_MESSAGE). Args: target chunk X/Y/Z, the id the destination
-	// actor sends under (the server delivers only to that sender), the payload, and bAsync.
+	// actor sends under (the server delivers only to that sender), the payload, and a bool that has no effect.
 	TFunction<void(int64, int64, int64,
 		const FCrowdyActorId&, FInstancedStruct, bool)> DispatchSingleActorMessageFn;
 

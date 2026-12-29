@@ -8,6 +8,7 @@
 #include "Messages/Communication/FTextMessageNotification.h"
 #include "Messages/Communication/FTextMessageRequest.h"
 #include "Subsystem/CrowdyGameSession.h"
+#include "Utils/SerializationFunctionLibrary.h"
 
 void UCrowdyProximityChat::Initialize(FSubsystemCollectionBase& Collection)
 {
@@ -119,9 +120,9 @@ ECrowdyProximityChatResult UCrowdyProximityChat::CheckText(const FString& Text, 
 
 FGuid UCrowdyProximityChat::EntityIdFromSenderUuid(const FString& SenderUuid)
 {
-	// A player's actor id is its entity id written as 32 hex digits.
-	FGuid EntityId;
-	return FGuid::ParseExact(SenderUuid, EGuidFormats::Digits, EntityId) ? EntityId : FGuid();
+	// A player's actor id is its entity id written as 32 uppercase hex digits; another spelling is another sender's entity.
+	FGuid Digits;
+	return FGuid::ParseExact(SenderUuid, EGuidFormats::Digits, Digits) ? USerializationFunctionLibrary::ToGuid(SenderUuid) : FGuid();
 }
 
 bool UCrowdyProximityChat::ReadReceivedText(const FTextMessageNotification& Notification, const FCrowdyActorId& LocalSenderId,

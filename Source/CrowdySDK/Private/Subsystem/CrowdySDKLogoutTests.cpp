@@ -11,6 +11,7 @@
 #include "Subsystem/CrowdyStudioAgent.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Utils/SerializationFunctionLibrary.h"
 
 // A bare subsystem with no Leader subsystem listening: Logout must clear the session's host id itself, at once.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdySDKLogoutClearsSessionHostTest,
@@ -142,6 +143,13 @@ bool FCrowdySDKSetUUIDCannotChooseTheIdTest::RunTest(const FString& Parameters)
 	const FString Saved = FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	Session->SetUUID(Saved);
 	TestEqual(TEXT("signed out, a game may set the id"), Session->GetUUID(), Saved);
+	Session->SetUUID(Saved.ToLower());
+	TestTrue(TEXT("and one it spells in lowercase is kept in the uppercase every client keys on"), Session->GetUUID().Equals(Saved, ESearchCase::CaseSensitive));
+
+	Session->SetUUID(TEXT("player-one-000000000000000000000"));
+	TestEqual(TEXT("other text is held as digits every client reads back as this id"), USerializationFunctionLibrary::ToGuid(Session->GetUUID()), Session->GetID());
+	TestEqual(TEXT("and those are the entity id's own"), Session->GetUUID(), Session->GetID().ToString(EGuidFormats::Digits));
+	TestTrue(TEXT("which is an id"), Session->GetID().IsValid());
 
 	Session->BeginSignIn();
 	const FGuid Signed = Session->GetID();

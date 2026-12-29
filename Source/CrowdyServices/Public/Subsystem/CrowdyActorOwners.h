@@ -74,11 +74,17 @@ public:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 
-	/** Answers once; inside this call only for an invalid id or an answer it already holds. Asks made in one tick share requests. */
+	/**
+	 * Answers once; inside this call only for an answer it already holds or an id it cannot ask about, such as an unset one.
+	 * Asks made in one tick share requests. For a player whose id is not uppercase hexadecimal, ask with the id text instead.
+	 */
 	UFUNCTION(BlueprintCallable, Category="Crowdy SDK|Players")
 	void ResolveActorOwner(FGuid ActorId, FOnActorOwnerResolved OnResolved);
 
 	void ResolveActorOwner(const FGuid& ActorId, TFunction<void(const FCrowdyActorOwner&)> OnResolved);
+
+	/** For an actor id as its sender spells it, such as a CrowdyJS player's lowercase one, whose entity id does not say it. */
+	void ResolveActorOwner(const FString& ActorUuid, TFunction<void(const FCrowdyActorOwner&)> OnResolved);
 
 	/**
 	 * Creates the record for the session's actor id afresh, then calls OnSettled once the create has answered: made,
@@ -168,6 +174,10 @@ private:
 	/** Everyone waiting on an id, whether it is queued for the next flush or already asked. */
 	TMap<FGuid, TArray<FOwnerCallback>> Pending;
 	TSet<FGuid> InFlight;
+
+	/** The id text to ask with for each pending id that is not its own digits. */
+	TMap<FGuid, FString> AskedAs;
+	FString UuidToAsk(const FGuid& ActorId) const;
 	FTSTicker::FDelegateHandle FlushHandle;
 
 	/** Records are made only between HandleSignedIn and HandleSignedOut, so none is made under a token that is not the sign-in's. */

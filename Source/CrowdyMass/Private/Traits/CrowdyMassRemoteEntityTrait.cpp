@@ -18,5 +18,14 @@ void UCrowdyMassRemoteEntityTrait::BuildTemplate(FMassEntityTemplateBuildContext
 	BuildContext.AddFragment<FCrowdyRemoteInterpolationFragment>();
 	BuildContext.AddTag<FMassCodeDrivenMovementTag>();
 	BuildContext.AddTag<FMassCrowdTag>();
-	BuildContext.AddTag<FMassCollectDistanceLODViewerInfoTag>();
+
+	// Each tag has its own pass over the entity, so it carries one; a template built only for inspection lists both.
+	if (bUseVisibleDistances || BuildContext.IsInspectingData())
+	{
+		BuildContext.AddTag<FMassCollectLODViewerInfoTag>();
+	}
+	if (!bUseVisibleDistances || BuildContext.IsInspectingData())
+	{
+		BuildContext.AddTag<FMassCollectDistanceLODViewerInfoTag>();
+	}
 }

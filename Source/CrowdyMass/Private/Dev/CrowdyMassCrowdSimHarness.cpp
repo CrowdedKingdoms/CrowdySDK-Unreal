@@ -745,7 +745,7 @@ void UCrowdyMassCrowdSimHarness::EmitBot(FCrowdyMassCrowdSimBot& Bot, UCrowdySDK
 		Bot.ActorId,
 		FInstancedStruct::Make(State),
 		BotClassID,
-		/*bAsync=*/true,
+		/*bAsync=*/false,
 		Extras);
 
 	++UpdatesEmitted;

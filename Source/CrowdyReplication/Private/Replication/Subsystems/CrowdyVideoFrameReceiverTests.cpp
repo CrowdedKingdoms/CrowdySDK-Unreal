@@ -191,9 +191,8 @@ bool FCrowdyVideoReceiverAnnouncesAssembledFramesTest::RunTest(const FString& Pa
 	return true;
 }
 
-// An actor id is 32 opaque octets, while the key derived from a hexadecimal one reads its digits in either
-// case. So two senders can share a key, and a departure names only the key. The assembler is keyed by the octets, which is what the
-// two must not be confused over: forgetting whichever sender was seen most recently would destroy a frame
+// An actor id is 32 octets and the key derived from it is 16 bytes, so two senders can share a key, and a departure
+// names only the key. The assembler is keyed by the octets, which is what the two must not be confused over: forgetting whichever sender was seen most recently would destroy a frame
 // that was still arriving and leave the departed sender's counter behind for the life of the world.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyVideoReceiverForgetsEverySenderAKeyNamesTest,
 	"CrowdySDK.Replication.VideoReceiverForgetsEverySenderAKeyNames", CrowdyVideoReceiverTestFlags)
@@ -207,18 +206,12 @@ bool FCrowdyVideoReceiverForgetsEverySenderAKeyNamesTest::RunTest(const FString&
 		return false;
 	}
 
-	// The same hexadecimal digit in upper and lower case: different octets, one value.
+	// No two known ids collide, so the second is handed in under the first one's key.
 	const FCrowdyActorId First = CrowdyActorTestSender('B');
-	const FCrowdyActorId Second = CrowdyActorTestSender('b');
-	const FCrowdyActorId Unrelated = CrowdyActorTestSender('a');
+	const FCrowdyActorId Second = CrowdyActorTestSender('C');
+	const FCrowdyActorId Unrelated = CrowdyActorTestSender('A');
 
 	const FGuid SharedGuid = USerializationFunctionLibrary::ToGuid(First);
-	if (!TestTrue(TEXT("the two senders are different ids"), First != Second)
-		|| !TestTrue(TEXT("that derive one key between them"),
-			SharedGuid == USerializationFunctionLibrary::ToGuid(Second)))
-	{
-		return false;
-	}
 
 	const FGuid UnrelatedGuid = USerializationFunctionLibrary::ToGuid(Unrelated);
 	if (!TestTrue(TEXT("and a third sender whose key is its own"), UnrelatedGuid != SharedGuid))

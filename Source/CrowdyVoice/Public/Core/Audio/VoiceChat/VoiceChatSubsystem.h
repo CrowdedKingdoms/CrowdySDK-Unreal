@@ -136,7 +136,7 @@ public:
 	/** Game thread. Also fires from Deinitialize when the world ends with the microphone open. */
 	FOnCrowdyVoiceMicStateChanged OnMicStateChanged;
 
-	/** Game thread. A speaker is the sender's actor id as text. Fires for spatial voice only. */
+	/** Game thread. A speaker is the sender's actor id as text, where letter case matters: compare To Guid of it, or Get Speaker User Id. Fires for spatial voice only. */
 	FOnCrowdyVoiceSpeakerTalking OnSpeakerTalking;
 
 	/** Game thread. A speaker talking on a channel whose voice you joined; the same player can talk spatially at the same time. */
@@ -168,6 +168,9 @@ public:
 	void SetChannelBusSend(int64 ChannelId, UAudioBus* Bus, float SendLevel = 1.0f, bool bOutputToBusOnly = false);
 	const FCrowdyVoiceBusSend* FindChannelBusSend(int64 ChannelId) const { return ChannelBusSends.Find(ChannelId); }
 
+	/** The text a speaker's stream is kept under: its actor id, or its entity id's digits when the id is hex not in uppercase. The talking events carry the actor id itself. */
+	static FString SpeakerKeyOf(const FString& SpeakerUuid);
+
 	/** The key a channel speaker's stream plays under, the form CrowdyJS uses: "<ChannelId>:<SpeakerUuid>". */
 	static FString ChannelStreamKey(int64 ChannelId, const FString& SpeakerUuid);
 
@@ -175,7 +178,7 @@ public:
 	TFunction<bool(const FGuid& SpeakerId, FVector& OutLocation)> LocateSpeaker;
 
 	/** Looks up the user a speaker's actor id belongs to and answers once, with 0 when it is not known. Set by the Crowdy SDK subsystem. */
-	TFunction<void(const FGuid& SpeakerId, TFunction<void(int64 UserId)> OnResolved)> ResolveSpeakerUser;
+	TFunction<void(const FString& SpeakerUuid, TFunction<void(int64 UserId)> OnResolved)> ResolveSpeakerUser;
 
 	/** A muted user's voice is not played or decoded and takes no speaker place. While any user is muted, a new speaker waits up to UserLookupHoldMs for their user to be known. */
 	void SetUserMuted(int64 UserId, bool bMuted);
@@ -210,6 +213,8 @@ private:
 	struct FSpeakerInfo
 	{
 		FGuid Id;
+		/** The speaker's own id as the server knows it, which the key need not be. */
+		FString Uuid;
 		FVector FallbackLocation = FVector::ZeroVector;
 		int64 UserId = 0;
 		/** 0 for spatial voice. */
@@ -234,7 +239,7 @@ private:
 	static constexpr int32 MaxSpeakerInfos = 256;
 
 	bool TakeLookup(int64 NowMs);
-	FSpeakerInfo* TrackSpeaker(const FString& SpeakerKey, int64 NowMs, int64 ChannelId = 0);
+	FSpeakerInfo* TrackSpeaker(const FString& SpeakerKey, const FString& SpeakerUuid, int64 NowMs, int64 ChannelId = 0);
 	bool IsSpeakerHeard(const FString& SpeakerKey) const;
 	int64 KnownUserOf(const FGuid& SpeakerId) const;
 	bool TalksOnAnyChannel() const;
@@ -243,12 +248,15 @@ private:
 #if WITH_DEV_AUTOMATION_TESTS
 public:
 	/** Tracks SpeakerKey as a packet from it would, for a test with no world; false when the table could not take it. */
-	bool TrackSpeakerForTest(const FString& SpeakerKey, const int64 NowMs, const int64 ChannelId = 0) { return TrackSpeaker(SpeakerKey, NowMs, ChannelId) != nullptr; }
+	bool TrackSpeakerForTest(const FString& SpeakerKey, const int64 NowMs, const int64 ChannelId = 0) { return TrackForTest(SpeakerKey, NowMs, ChannelId) != nullptr; }
+	FSpeakerInfo* TrackForTest(const FString& SpeakerKey, int64 NowMs, int64 ChannelId);
+	/** Whose ids the talking events waiting to be broadcast would carry. */
+	TArray<FString> WaitingTalkersForTest() const;
 	bool IsSpeakerTrackedForTest(const FString& SpeakerKey) const { return SpeakerInfos.Contains(SpeakerKey); }
 	/** The actor id a tracked stream looks its user up by; invalid when it has none. */
 	FGuid TrackedSpeakerIdForTest(const FString& SpeakerKey) const { const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerKey); return Info ? Info->Id : FGuid(); }
 	/** Tracks and admits SpeakerKey as a packet from it would, asking Resolve Speaker User; whether it would play. */
-	bool AdmitSpeakerForTest(const FString& SpeakerKey, const int64 NowMs, const int64 ChannelId = 0) { FSpeakerInfo* Info = TrackSpeaker(SpeakerKey, NowMs, ChannelId); return Info && AdmitSpeaker(SpeakerKey, *Info, NowMs); }
+	bool AdmitSpeakerForTest(const FString& SpeakerKey, const int64 NowMs, const int64 ChannelId = 0) { FSpeakerInfo* Info = TrackForTest(SpeakerKey, NowMs, ChannelId); return Info && AdmitSpeaker(SpeakerKey, *Info, NowMs); }
 	int64 TrackedUserIdForTest(const FString& SpeakerKey) const { const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerKey); return Info ? Info->UserId : 0; }
 	/** The volume a tracked stream would play at; 0 when it is not tracked. */
 	float SpeakerVolumeForTest(const FString& SpeakerKey) const { const FSpeakerInfo* Info = SpeakerInfos.Find(SpeakerKey); return Info ? SpeakerVolume(*Info) : 0.0f; }
