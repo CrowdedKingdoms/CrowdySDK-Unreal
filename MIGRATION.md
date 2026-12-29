@@ -27,6 +27,36 @@ Every release has the same subsections, in this order:
 A subsection with nothing to say is written as "None." so you never have to guess whether
 something was left out.
 
+## Unreleased (after 2.34.0)
+
+**Verdict.** Requires Unreal Engine 5.9. Nothing in the plugin's API is removed or renamed. Crowd rows can play more than one animation at once, and near tier actors cost less because their trace collision now follows their pose 30 times a second instead of every frame.
+
+**Requires.** Unreal Engine 5.9 or newer. Unreal Engine 5.8 is no longer supported. Nothing to deploy or regenerate.
+
+**What changed**
+
+| Old | New | Kind |
+|---|---|---|
+| The plugin supported Unreal Engine 5.8 and 5.9. | The plugin supports Unreal Engine 5.9 only. | Breaking. |
+| A crowd row played one clip on its whole body. | `UCrowdyMassAnimSet` has **Blend Layers** and **Loop Layers**, and `FCrowdyMassActionEntry` has **Layer** and **Layer Blend Seconds**. They play on layers 1 to 3 of the animation bank, over the gait on layer 0. **Sync Actions Into Bank** also adds the blend spaces and clips they use. Additive layers are not played and the log says so. | Addition. |
+| A near tier actor's trace collision was moved onto its pose every frame. | It is moved **Near Tier Collision Rate** times a second (`UCrowdyMassDeveloperSettings::NearTierCollisionRate`, 30 by default). | Behaviour. |
+| None. | `UCrowdyMassNearTierComponent` has **Get Movement Direction**, **Get Turn Rate** and **Layered Action Slot Name**. | Addition. |
+
+**Do this, in order**
+
+1. Move the project to Unreal Engine 5.9 and rebuild.
+2. If your game needs a near tier actor's trace collision to be exact on every frame, set **Project Settings, Plugins, Crowdy Mass, Near Tier, Near Tier Collision Rate** to 0.
+
+**CoreRedirects.** None.
+
+**Blueprint assets.** None to re-save. Existing Crowdy Mass Anim Sets load unchanged and use no layers.
+
+**Behaviour changes.** At the default rate a running near tier actor's trace collision trails the drawn character by up to about 20 cm.
+
+**Verify.** Build the editor target. Play a map on the Mass backend and check that crowd rows animate as before, and that the log has no `LogCrowdyMass` warning that names your animation set.
+
+**Removed in the next release.** None.
+
 ## 2.34.0
 
 **Verdict.** Unreal Engine 5.9 support, and the last release that supports Unreal Engine 5.8; support for 5.8 is deprecated. Three changes can break a project: the persistence subsystem is removed, avatar app state now refuses object references, text, delegates, fixed-size arrays and flags enums, and a **Make Placed Object State** node with **Scale** left unconnected now outputs (1, 1, 1) instead of (0, 0, 0). Avatar state saved by this release cannot be read by a build on 2.33.0 or older. Everything the SDK reads from the network is now decoded through a bounded reader, so a forged message is dropped with a warning. Instanced Struct fields can travel in events, with a new **Carried Struct Types** setting. This build does not play with the earlier 2.34.0 build or any older one: each drops the other's events, actor updates, RPCs and Crowdy State with a warning, so every client of a game moves to this build together. Later releases require Unreal Engine 5.9 or newer, so move your project to 5.9 before you take the next release.

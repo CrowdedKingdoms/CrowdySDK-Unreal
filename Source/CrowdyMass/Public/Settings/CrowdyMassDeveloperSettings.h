@@ -98,6 +98,10 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category="Crowdy Mass|Near Tier", meta=(DisplayName="Max Near Tier Actors", ClampMin="0", UIMin="0", ToolTip="Ceiling on how many remote entities may hold a near tier actor at the same time. The nearest win; the rest stay crowd rows however close they get."))
 	int32 MaxNearTierActors = 50;
 
+	/** How often a near tier actor's collision catches up with the pose it is drawn in. Moving it is most of what such an actor costs, and at 30 a second it trails a running character by at most 20 cm. */
+	UPROPERTY(Config, EditAnywhere, Category="Crowdy Mass|Near Tier", meta=(DisplayName="Near Tier Collision Rate", ClampMin="0.0", UIMin="0.0", UIMax="120.0", Units="Hz", ToolTip="How many times a second a near tier actor's trace collision is moved onto its pose. Lower costs less; 0 moves it every frame."))
+	float NearTierCollisionRate = 30.0f;
+
 	/** Enables the Crowdy Mass trace broad phase. When disabled, traces scan all tracked remote Mass entities. */
 	UPROPERTY(Config, EditAnywhere, Category="Crowdy Mass|Trace", meta=(DisplayName="Enable Spatial Grid", ToolTip="Uses a spatial grid to narrow which remote entities a trace tests. When off, every trace scans all tracked remote entities and the grid settings below are unused."))
 	bool bEnableSpatialGrid = true;

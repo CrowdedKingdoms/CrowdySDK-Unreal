@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Animation/AnimSequenceTransformProviderData.h"
+#include "Assets/CrowdyMassAnimLayers.h"
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
 #include "UObject/PropertyText.h"
@@ -104,6 +105,18 @@ struct CROWDYMASS_API FCrowdyMassActionEntry
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Anim")
 	TSoftObjectPtr<UAnimSequence> Sequence;
+
+	/**
+	 * The bank layer this action plays on. 0 plays it on the whole body, in place of walking. A higher layer plays it
+	 * over whatever the body is doing, on the bones the layer's bone mask covers. Use an Override layer: Unreal 5.9
+	 * shrinks the body away on an Additive one, so an action there plays on the whole body instead.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Anim", meta=(ClampMin="0", ClampMax="3"))
+	int32 Layer = 0;
+
+	/** Seconds to fade in and out when the action plays on its own layer. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Anim", meta=(ClampMin="0.0", Units="s", EditCondition="Layer > 0"))
+	float LayerBlendSeconds = 0.15f;
 };
 
 /**
@@ -283,6 +296,14 @@ struct CROWDYMASS_API FCrowdyMassResolvedAction
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy Mass|Anim")
 	int32 AlternateBankIndex = INDEX_NONE;
 
+	/** The bank layer the action plays on, or 0 when it plays on the whole body. */
+	UPROPERTY(BlueprintReadOnly, Category="Crowdy Mass|Anim")
+	int32 Layer = 0;
+
+	/** Seconds to fade in and out when Layer is above 0. */
+	UPROPERTY(BlueprintReadOnly, Category="Crowdy Mass|Anim")
+	float BlendSeconds = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category="Crowdy Mass|Anim")
 	float DurationSeconds = 0.0f;
 };
@@ -390,10 +411,17 @@ struct FCrowdyMassActionBankSync
 
 	bool bPairsChanged = false;
 
+	// The blend spaces the bank would list, and how many of them are new.
+	TArray<FAnimSequenceTransformProviderBlendSpace> BlendSpaces;
+	int32 AppendedBlendSpaces = 0;
+
+	// Blend spaces the engine would refuse the whole bank over, each with why. They are not added.
+	TArray<FString> RefusedBlendSpaces;
+
 	// Deliberately does NOT count the skipped rows. A row naming a clip that will not load is a fault this
 	// cannot fix, so it is not work to do; it is reported separately, and BEFORE anything consults this,
 	// because the case where such rows are all that happened is the case this returns false for.
-	bool HasWork() const { return AppendedSlots > 0 || bPairsChanged; }
+	bool HasWork() const { return AppendedSlots > 0 || AppendedBlendSpaces > 0 || bPairsChanged; }
 };
 #endif
 
@@ -410,6 +438,14 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Anim|Actions")
 	TArray<FCrowdyMassActionEntry> Actions;
+
+	/** Blend spaces that play while the entity moves or stands, such as walking and running in every direction. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Anim|Layers")
+	TArray<FCrowdyMassBlendLayerEntry> BlendLayers;
+
+	/** Clips that loop all the time on their own layer, such as breathing. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Crowdy Mass|Anim|Layers")
+	TArray<FCrowdyMassLoopLayerEntry> LoopLayers;
 
 	/**
 	 * The animation bank these rows are authored against, and the bank a class that renders through this
@@ -734,7 +770,17 @@ public:
 	// disagree.
 	void ComputeActionBankSync(const TArray<FAnimSequenceTransformProviderSequence>& CurrentBank,
 		FCrowdyMassActionBankSync& OutSync) const;
+
+	// Adds what the layer rows need to a sync the call above worked out.
+	void ComputeLayerBankSync(const TArray<FAnimSequenceTransformProviderBlendSpace>& CurrentBlendSpaces,
+		const UAnimSequenceTransformProviderData* BankData, FCrowdyMassActionBankSync& OutSync) const;
 #endif
+
+	// Whether any row plays on a layer above 0.
+	bool UsesLayers() const;
+
+	// Every way the layer rows disagree with a bank's layers, blend spaces and clips.
+	void ForEachLayerProblem(const UAnimSequenceTransformProviderData& BankData, TFunctionRef<void(const FString&)> Report) const;
 
 private:
 	// Builds the resolved table straight out of the authored rows, which the by-name lookups above
@@ -841,6 +887,10 @@ struct CROWDYMASS_API FCrowdyMassResolvedAnimSet
 	// broken" the same way ResolvedGaits answers it for a gait: present, both indices INDEX_NONE.
 	TArray<FCrowdyMassResolvedAction> ResolvedActions;
 
+	// One entry per bank layer, so index N is layer N. Index 0 is never used: it holds the gaits, poses and
+	// whole-body actions the tables above describe.
+	TArray<FCrowdyMassResolvedLayer> ResolvedLayers;
+
 	// Number of sequences in the bank this was resolved against.
 	int32 BankSize = 0;
 
@@ -855,6 +905,9 @@ struct CROWDYMASS_API FCrowdyMassResolvedAnimSet
 	// being replaced. Every index in this table would then mean a different animation, and every
 	// one of them would still be in range, so nothing downstream could notice.
 	uint32 BankContentHash = 0;
+
+	// The same check for the bank's layers and blend spaces.
+	uint32 BankLayersHash = 0;
 
 	// Whether Build has run. Needed on its own, because a default-constructed table and a table built
 	// against an empty bank are otherwise indistinguishable, and treating the first as the second
@@ -886,6 +939,11 @@ struct CROWDYMASS_API FCrowdyMassResolvedAnimSet
 	bool MatchesSource(const UCrowdyMassAnimSet* AnimSet, const TArray<UAnimSequence*>& BankSequences) const;
 
 	static uint32 HashBankContents(const TArray<UAnimSequence*>& BankSequences);
+
+	// Resolves the layer rows, after Build. An action whose layer cannot play it falls back to the whole body.
+	void BuildLayers(const UCrowdyMassAnimSet& AnimSet, const UAnimSequenceTransformProviderData& Bank);
+
+	static uint32 HashBankLayers(const UAnimSequenceTransformProviderData& Bank);
 
 	/**
 	 * The gait row an entity at SmoothedSpeed should be in, given the row it is in now, as a one-based
@@ -944,6 +1002,15 @@ struct FCrowdyMassComposedAnimation
 	// records that SOME trigger was corrected, not which, so a trigger that arrived while an
 	// earlier one was still showing reads as already handled. Valid only when bIsAction is true.
 	bool bIsFirstShowOfTrigger = false;
+
+	// The active action when it plays on its own layer, over the animation above. Points into the resolved table.
+	const FCrowdyMassResolvedAction* LayeredAction = nullptr;
+
+	// True when the animation above is a gait, which is when blended layers show.
+	bool bIsLocomotion = false;
+
+	// True when a pose ranked above actions shows, which fades every layer out.
+	bool bIsAboveActionsPose = false;
 };
 
 /**
