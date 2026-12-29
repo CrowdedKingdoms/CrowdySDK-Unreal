@@ -608,10 +608,17 @@ void UCrowdyActorManager::HandleActorSpawned(FGuid UUID, FInstancedStruct Initia
 
 	// Slot already exists: duplicate tracker broadcast or cascade from a pool actor's own
 	// auto-replication. Ignore it: the entity is already active. A held entity is heard again here first.
-	if (UUIDToSlot.Contains(UUID))
+	if (const int32* SlotPtr = UUIDToSlot.Find(UUID))
 	{
 		HeldUntilSeconds.Remove(UUID);
-		return;
+
+		const UClass* DrawnClass = SlotClasses[*SlotPtr].Get();
+		const UClass* NamedClass = DrawnClass ? ResolveEntityClass(UUID, InitialState) : nullptr;
+		if (!NamedClass || NamedClass == DrawnClass)
+			return;
+
+		// A held entity came back as another class, so what was held for it is not its body any more.
+		ReleaseSlot(UUID);
 	}
 
 	UClass* EntityClass = ResolveEntityClass(UUID, InitialState);

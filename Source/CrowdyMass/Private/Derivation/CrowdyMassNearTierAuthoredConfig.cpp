@@ -12,6 +12,7 @@
 #include "MassRepresentationTypes.h"
 #include "MassVisualizationTrait.h"
 #include "Representation/CrowdyMassRepresentationActorManagement.h"
+#include "Traits/CrowdyMassRemoteEntityTrait.h"
 #include "UObject/Class.h"
 #include "UObject/UObjectGlobals.h"
 
@@ -224,6 +225,12 @@ UMassEntityConfigAsset* FCrowdyMassNearTierAuthoredConfig::BuildPatchedConfig(UO
 		PatchedTrait->LODParams.FilterTag = FMassCrowdTag::StaticStruct();
 	}
 
+	if (PatchedTrait->LODParams.DistanceToFrustum == 0.0f && PatchedTrait->LODParams.DistanceToFrustumHysteresis == 0.0f)
+	{
+		PatchedTrait->LODParams.DistanceToFrustum = FCrowdyMassNearTierDerivation::VisibleMarginCm;
+		PatchedTrait->LODParams.DistanceToFrustumHysteresis = FCrowdyMassNearTierDerivation::VisibleMarginKeptCm;
+	}
+
 	// A promoted entity is hidden, shown, made ready and placed by its management class, and the stock one
 	// does none of those things the way a crowd row handover needs. A game that subclassed ours keeps its
 	// own; anything else is replaced, because leaving a management class that cannot hide an actor produces
@@ -240,6 +247,14 @@ UMassEntityConfigAsset* FCrowdyMassNearTierAuthoredConfig::BuildPatchedConfig(UO
 	}
 
 	PatchedConfig->GetMutableConfig().AddTrait(*PatchedTrait);
+
+	// Without it the visible distances in the author's own level table never apply to the entities promoted from it.
+	if (const UMassEntityTraitBase* RemoteEntity = Authored.FindTrait(UCrowdyMassRemoteEntityTrait::StaticClass()))
+	{
+		UCrowdyMassRemoteEntityTrait* Measuring = DuplicateObject(CastChecked<UCrowdyMassRemoteEntityTrait>(RemoteEntity), PatchedConfig);
+		Measuring->bUseVisibleDistances = true;
+		PatchedConfig->GetMutableConfig().AddTrait(*Measuring);
+	}
 
 	return PatchedConfig;
 }

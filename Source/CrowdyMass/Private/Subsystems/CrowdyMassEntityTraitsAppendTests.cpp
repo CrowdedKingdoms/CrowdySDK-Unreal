@@ -24,6 +24,7 @@
 #include "Settings/CrowdyMassDeveloperSettings.h"
 #include "Subsystems/CrowdyMassEntitySubsystem.h"
 #include "Traits/CrowdyMassAnimationTrait.h"
+#include "Traits/CrowdyMassRemoteEntityTrait.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -201,6 +202,38 @@ struct FCrowdyMassEntityTraitsAppendTestFixture
 		return Visualization->SkinnedMeshInstanceDesc.Meshes[0].TransformProvider.Get();
 	}
 };
+
+// The near tier's visible distance needs what the camera sees to be measured, which a crowd without one does not pay for.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyMassDerivedConfigMeasuresVisibilityTest,
+	"CrowdySDK.Mass.DerivedConfigMeasuresVisibilityOnlyWithANearTier", CrowdyMassEntityTraitsAppendTestFlags)
+bool FCrowdyMassDerivedConfigMeasuresVisibilityTest::RunTest(const FString& Parameters)
+{
+	using Fixture = FCrowdyMassEntityTraitsAppendTestFixture;
+	const TStrongObjectPtr<UCrowdyMassEntitySubsystem> Subsystem(Fixture::MakeSubsystem());
+
+	const auto Measures = [this, &Subsystem](UClass* Class) -> bool
+	{
+		const UMassEntityConfigAsset* Config = Subsystem->GetOrBuildDerivedEntityConfigForTest(Class);
+		const UCrowdyMassRemoteEntityTrait* Remote = Config
+			? Cast<UCrowdyMassRemoteEntityTrait>(Config->FindTrait(UCrowdyMassRemoteEntityTrait::StaticClass())) : nullptr;
+		return TestNotNull(TEXT("the config is a remote entity's"), Remote) && Remote->bUseVisibleDistances;
+	};
+
+	const TStrongObjectPtr<UBlueprintGeneratedClass> Plain(Fixture::MakeCompiledActorClass());
+	Fixture::AddMesh(Plain.Get());
+	TestFalse(TEXT("a class with no near tier actor is measured by distance alone"), Measures(Plain.Get()));
+
+	const TStrongObjectPtr<UBlueprintGeneratedClass> Shelled(Fixture::MakeCompiledActorClass());
+	Fixture::AddMesh(Shelled.Get());
+	UCrowdyMassNearTierShellComponent* Shell = NewObject<UCrowdyMassNearTierShellComponent>(Shelled.Get(), NAME_None, RF_Transient);
+	Shell->NearTierActorClass = ACrowdyMassNearTierActor::StaticClass();
+	Fixture::AddComponentNode(Shelled.Get(), Shell);
+	TestTrue(TEXT("one with a near tier actor also by what the camera sees"), Measures(Shelled.Get()));
+	const UMassEntityConfigAsset* Config = Subsystem->GetOrBuildDerivedEntityConfigForTest(Shelled.Get());
+	const UMassVisualizationTrait* Drawn = Config ? Cast<UMassVisualizationTrait>(Config->FindTrait(UMassVisualizationTrait::StaticClass())) : nullptr;
+	TestTrue(TEXT("with a margin at the edge of the view"), Drawn && Drawn->LODParams.DistanceToFrustum > 0.0f && Drawn->LODParams.DistanceToFrustumHysteresis > 0.0f);
+	return true;
+}
 
 /**
  * A class that lists a trait of its own gets it on the config built from that class.

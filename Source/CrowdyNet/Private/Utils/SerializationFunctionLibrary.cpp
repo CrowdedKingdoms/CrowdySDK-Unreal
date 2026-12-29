@@ -1,4 +1,4 @@
-﻿#include "Utils/SerializationFunctionLibrary.h"
+#include "Utils/SerializationFunctionLibrary.h"
 #include "CrowdyNetLog.h"
 #include <atomic>
 #include <openssl/evp.h>
@@ -8,7 +8,7 @@
 #include "Utils/CrowdyPodCopyPlan.h"
 #include "Utils/UActorUpdatePayloadRegistry.h"
 #include "HAL/PlatformTime.h"
-#include "Hash/xxhash.h"
+#include "Hash/Blake3.h"
 #include "Misc/Guid.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
@@ -206,6 +206,8 @@ FGuid USerializationFunctionLibrary::ToGuid(const FCrowdyActorId& ActorId)
 		return FGuid();
 	}
 
+	// The server treats another spelling as another sender, so only uppercase digits, which this SDK writes, are hex here: a lowercase id
+	// read as the same value would let its sender speak for the entity.
 	// Classified once at compile time, so an octet costs one load rather than three range compares.
 	// Declared in the function so no other translation unit can collide with it under a unity build.
 	struct FHexDigitTable
@@ -219,7 +221,6 @@ FGuid USerializationFunctionLibrary::ToGuid(const FCrowdyActorId& ActorId)
 			for (int32 Index = 0; Index < 256; ++Index) Values[Index] = FHexDigitTable::NotAHexDigit;
 			for (int32 Index = '0'; Index <= '9'; ++Index) Values[Index] = static_cast<uint8>(Index - '0');
 			for (int32 Index = 'A'; Index <= 'F'; ++Index) Values[Index] = static_cast<uint8>(Index - 'A' + 10);
-			for (int32 Index = 'a'; Index <= 'f'; ++Index) Values[Index] = static_cast<uint8>(Index - 'a' + 10);
 		}
 	};
 
@@ -245,22 +246,35 @@ FGuid USerializationFunctionLibrary::ToGuid(const FCrowdyActorId& ActorId)
 	const uint32 B = ParseHex(ActorId.Octets + 8, 8);
 	const uint32 C = ParseHex(ActorId.Octets + 16, 8);
 	const uint32 D = ParseHex(ActorId.Octets + 24, 8);
-	if (Seen < FHexDigitTable::NotAHexDigit)
+	// Every hashed id's key starts with this, and an id that spells or carries such a key is hashed itself. Without it a sender could
+	// work out the key of someone's hashed id and send it as its own id, which would speak for them.
+	constexpr uint32 HashedKeyPrefix = 0x7C1E5A3D;
+	if (Seen < FHexDigitTable::NotAHexDigit && A != HashedKeyPrefix)
 	{
 		return FGuid(A, B, C, D);
 	}
 
 	FGuid OwnerTaggedNetID;
-	if (ActorId.TryReadOwnerTaggedNetID(OwnerTaggedNetID))
+	if (ActorId.TryReadOwnerTaggedNetID(OwnerTaggedNetID) && OwnerTaggedNetID.A != HashedKeyPrefix)
 	{
 		return OwnerTaggedNetID;
 	}
 
-	// Any 32 octets may name an actor (a Game Kit hub's mob is the text "M10,-4@3" padded out), so an id outside the
-	// hexadecimal alphabet keys on a hash of all of them rather than on digits it does not have.
-	const FXxHash128 Hash = FXxHash128::HashBuffer(ActorId.Octets, sizeof(ActorId.Octets));
-	return FGuid(static_cast<uint32>(Hash.HashHigh >> 32), static_cast<uint32>(Hash.HashHigh), static_cast<uint32>(Hash.HashLow >> 32),
-		static_cast<uint32>(Hash.HashLow));
+	// Any 32 octets may name an actor (a Game Kit hub's mob is the text "M10,-4@3" padded out), so an id that is not
+	// uppercase hexadecimal keys on a hash of all of them rather than on digits it does not have.
+	// A cryptographic one, so nobody can work out another id for a chosen key either.
+	const FBlake3Hash Hash = FBlake3::HashBuffer(ActorId.Octets, sizeof(ActorId.Octets));
+	FGuid Key;
+	FMemory::Memcpy(&Key, Hash.GetBytes(), sizeof(Key));
+	Key.A = HashedKeyPrefix;
+	return Key;
+}
+
+FGuid USerializationFunctionLibrary::TargetToGuid(const FCrowdyActorId& TargetId)
+{
+	FGuid Digits;
+	const bool bDigits = FGuid::ParseExact(TargetId.ToString(), EGuidFormats::Digits, Digits) && FCrowdyActorId::FromGuid(Digits) == TargetId;
+	return bDigits ? Digits : ToGuid(TargetId);
 }
 
 FGuid USerializationFunctionLibrary::ToGuid(const FString& String)

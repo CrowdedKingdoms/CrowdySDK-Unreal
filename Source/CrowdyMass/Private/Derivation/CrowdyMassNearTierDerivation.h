@@ -79,6 +79,12 @@ struct FCrowdyMassDerivedNearTierShell
  */
 struct FCrowdyMassNearTierDerivation
 {
+	/** An entity counts as seen this close to the edge of the view, in centimetres: it is measured at its feet, which leave the screen before its head. */
+	static constexpr float VisibleMarginCm = 200.0f;
+
+	/** And stays seen until this much further out, so small turns of the camera do not swap actors and rows at the edge. */
+	static constexpr float VisibleMarginKeptCm = 500.0f;
+
 	/** The shell ActorClass declares on its own component, or a null reference and a reason explaining why. */
 	static FCrowdyMassDerivedNearTierShell FromClass(const UClass* ActorClass);
 

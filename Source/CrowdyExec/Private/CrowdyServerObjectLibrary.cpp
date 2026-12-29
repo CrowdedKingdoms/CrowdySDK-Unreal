@@ -599,12 +599,28 @@ UCrowdyServerObjectDefinition* UCrowdyServerObjectLibrary::GetLeaderDefinition()
 		Definition->bRemoveMembersWhoLeave = false;
 		Definition->bOnPlayerLeft = true;
 		Definition->WatchedFields = {GET_MEMBER_NAME_CHECKED(FCrowdyLeaderState, LeaderActorUser), GET_MEMBER_NAME_CHECKED(FCrowdyLeaderState, LeaderActorID)};
+		// Baked while the game runs, where a packaged game's FName does not keep its case, so every server name is given as text.
+		const auto PinFieldName = [Definition](UScriptStruct* Struct, const FName Field, const TCHAR* ServerName)
+		{
+			FCrowdyServerFieldName& Pinned = Definition->FieldNames.AddDefaulted_GetRef();
+			Pinned.Struct = Struct;
+			Pinned.Field = Field;
+			Pinned.ServerName = ServerName;
+		};
+		PinFieldName(FCrowdyLeaderState::StaticStruct(), GET_MEMBER_NAME_CHECKED(FCrowdyLeaderState, LeaderActorUser), TEXT("LeaderActorUser"));
+		PinFieldName(FCrowdyLeaderState::StaticStruct(), GET_MEMBER_NAME_CHECKED(FCrowdyLeaderState, LeaderActorID), TEXT("LeaderActorID"));
+		PinFieldName(FCrowdyLeaderState::StaticStruct(), GET_MEMBER_NAME_CHECKED(FCrowdyLeaderState, MemberActorIDs), TEXT("MemberActorIDs"));
+		PinFieldName(FCrowdyLeaderEnterInputs::StaticStruct(), GET_MEMBER_NAME_CHECKED(FCrowdyLeaderEnterInputs, ActorID), TEXT("ActorID"));
+		PinFieldName(FCrowdyServerMemberInputs::StaticStruct(), GET_MEMBER_NAME_CHECKED(FCrowdyServerMemberInputs, Player), TEXT("Player"));
+		PinFieldName(FCrowdyServerOpenInputs::StaticStruct(), GET_MEMBER_NAME_CHECKED(FCrowdyServerOpenInputs, bOpen), TEXT("bOpen"));
 		FCrowdyServerFunction& Enter = Definition->Functions.AddDefaulted_GetRef();
 		Enter.Name = TEXT("Enter");
+		Enter.ServerName = TEXT("enter");
 		Enter.Params = FCrowdyLeaderEnterInputs::StaticStruct();
 		Enter.CooldownSeconds = 1.f;
 		FCrowdyServerFunction& Exit = Definition->Functions.AddDefaulted_GetRef();
 		Exit.Name = TEXT("Exit");
+		Exit.ServerName = TEXT("exit");
 		Exit.Params = FCrowdyLeaderEnterInputs::StaticStruct();
 		FCrowdyServerTimer& Check = Definition->Timers.AddDefaulted_GetRef();
 		Check.Name = TEXT("CheckLeader");

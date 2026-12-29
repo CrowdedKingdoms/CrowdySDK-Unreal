@@ -510,7 +510,7 @@ bool FCrowdyContinuousRidesTheAppliedUpdateTest::RunTest(const FString&)
 	TestEqual(TEXT("an applied update delivers its values"), Applied->RepLean, 0.5f);
 
 	// That update is never applied, so without this a value sent once never reaches a late joiner.
-	Tracker->SetupQueuesForTest();
+	Tracker->StartForTest();
 	Tracker->QueueAppearancesForTest({ MakeUpdate(AppearingId, Extras) });
 	TestEqual(TEXT("an appearance waits for the tracker's tick, outside Mass processing"), Appearing->RepLean, 0.f);
 	Tracker->FlushAppearancesForTest();

@@ -279,6 +279,16 @@ bool FCrowdyExecDeployLeaderCrateTest::RunTest(const FString& Parameters)
 	const FCrowdyServerFunction* Exit = Definition->FindFunction(TEXT("Exit"));
 	TestTrue(TEXT("its functions are Enter and Exit"), Definition->Functions.Num() == 2 && Enter && Exit);
 	TestNull(TEXT("Claim Lead is gone"), Definition->FindFunction(TEXT("ClaimLead")));
+	// A packaged game bakes this while it runs and its FName does not keep case, so a name left to FName can come out misspelled.
+	for (const FCrowdyExecBakedStruct& Baked : Definition->BakedStructs)
+	{
+		for (const FCrowdyExecBakedField& Field : Baked.Fields)
+		{
+			TestTrue(FString::Printf(TEXT("%s's server name is given as text"), *Field.ServerName), Definition->FieldNames.ContainsByPredicate(
+				[&Field](const FCrowdyServerFieldName& Name) { return Name.ServerName.Equals(Field.ServerName, ESearchCase::CaseSensitive); }));
+		}
+	}
+	TestTrue(TEXT("and so are its functions'"), Enter && Exit && Enter->ServerName == TEXT("enter") && Exit->ServerName == TEXT("exit"));
 	TestTrue(TEXT("players call Enter with an actor id, at most once a second, and it replies nothing"), Enter && Enter->WhoCanCall == ECrowdyServerFunctionCaller::Players
 		&& Enter->GetParamsStruct() == FCrowdyLeaderEnterInputs::StaticStruct() && !Enter->GetReplyStruct() && Enter->CooldownSeconds == 1.f);
 	TestTrue(TEXT("and Exit with the same actor id"), Exit && Exit->WhoCanCall == ECrowdyServerFunctionCaller::Players

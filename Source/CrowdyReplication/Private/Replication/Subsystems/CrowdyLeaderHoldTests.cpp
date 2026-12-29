@@ -15,6 +15,7 @@
 #include "Subsystem/CrowdyGameSession.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Utils/UCrowdyClassRegistry.h"
 
 // A Leader entity's writer can go at any moment, and the updates stop the same way whether the Leader went or this
 // client only walked out of range. So the body waits long enough for a Leader change to finish, and no longer.
@@ -49,12 +50,11 @@ namespace
 			Manager->BindToTrackerForTest(Tracker.Get());
 			Manager->BindToEntitySubsystemForTest(Entities.Get());
 			Manager->RegisterStateClass(FCrowdyActorState::StaticStruct(), ACrowdyLeaderMovingTestActor::StaticClass());
-			Tracker->SetupQueuesForTest();
+			Tracker->StartForTest();
 		}
 
 		~FCrowdyLeaderHoldFixture()
 		{
-			Tracker->ReleaseQueuesForTest();
 			GEngine->DestroyWorldContext(World);
 			World->DestroyWorld(/*bInformEngineOfWorld=*/false);
 		}
@@ -123,6 +123,35 @@ bool FCrowdyLeaderBodyHoldsTest::RunTest(const FString& Parameters)
 	Fixture.Depart(Players);
 	TestFalse(TEXT("any other entity is not held"), Fixture.Manager->IsEntityHeldForTest(Players));
 	TestEqual(TEXT("its body goes with its writer"), Fixture.Backend->DeactivatedSlots.Num(), 1);
+	return true;
+}
+
+// The new Leader may write the entity as another class, and the body held for it is not that class's.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyLeaderBodyChangesClassTest,
+	"CrowdySDK.LeaderHold.AHeldBodyIsReplacedWhenItsEntityComesBackAsAnotherClass", CrowdyLeaderHoldTestFlags)
+bool FCrowdyLeaderBodyChangesClassTest::RunTest(const FString& Parameters)
+{
+	const FCrowdyLeaderHoldFixture Fixture;
+	UCrowdyClassRegistry* Registry = UCrowdyClassRegistry::Get();
+	UClass* Other = ACrowdyStateOverlapActor::StaticClass();
+	const FCrowdyClassID OtherID = Registry->GetID(Other);
+	Registry->RegisterClass(OtherID, FSoftClassPath(Other));
+
+	const FGuid Led = Fixture.AddEntity();
+	Fixture.Depart(Led);
+	TestTrue(TEXT("the body is held"), Fixture.Manager->IsEntityHeldForTest(Led));
+
+	FCrowdyActorUpdate Back;
+	Back.UUID = Led;
+	Back.ClassID = OtherID;
+	Back.ServerTimestamp = 1000;
+	Back.State = FInstancedStruct::Make(FCrowdyActorState());
+	Fixture.Tracker->EnqueueUpdateForTest(Back);
+	Fixture.Tracker->FlushAppearancesForTest();
+
+	TestFalse(TEXT("being heard again ends the hold"), Fixture.Manager->IsEntityHeldForTest(Led));
+	TestEqual(TEXT("the held body is released"), Fixture.Backend->DeactivatedSlots.Num(), 1);
+	TestTrue(TEXT("and the entity is drawn as the class it names now"), Fixture.Backend->ActivatedClasses.Num() == 2 && Fixture.Backend->ActivatedClasses.Last() == Other);
 	return true;
 }
 

@@ -25,61 +25,10 @@ namespace
 	}
 }
 
-// The pool always has at least one worker, whatever the machine reports. A pool sized to zero accepts no
-// tasks at all, and a caller that has already marked its shard as scheduled would then wait forever for work
-// that was never queued, so the count is a correctness floor rather than a tuning knob.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyWorkerThreadCountIsNeverZeroTest,
-	"CrowdySDK.Net.WorkerThreadCountIsNeverZero", CrowdyWorkerThreadsTestFlags)
-bool FCrowdyWorkerThreadCountIsNeverZeroTest::RunTest(const FString& Parameters)
-{
-	for (const int32 Cores : { 1, 2, 3, 4, 8, 16 })
-	{
-		const int32 Count = UCrowdyWorkerThreadsSubsystem::ComputeWorkerThreadCount(Cores);
-		TestTrue(*FString::Printf(TEXT("%d cores gives at least one worker"), Cores), Count >= 1);
-	}
-
-	// A machine that reports nonsense must not produce a negative count either.
-	TestTrue(TEXT("zero reported cores still gives at least one worker"),
-		UCrowdyWorkerThreadsSubsystem::ComputeWorkerThreadCount(0) >= 1);
-	TestTrue(TEXT("a negative core report still gives at least one worker"),
-		UCrowdyWorkerThreadsSubsystem::ComputeWorkerThreadCount(-4) >= 1);
-
-	// The exact count where the floor first has anything to do: cores minus reserved is zero here, so the answer
-	// is the floor itself rather than what the subtraction gives.
-	TestEqual(TEXT("the first count the floor produces is one"),
-		UCrowdyWorkerThreadsSubsystem::ComputeWorkerThreadCount(
-			UCrowdyWorkerThreadsSubsystem::ReservedCoreCount), 1);
-
-	return true;
-}
-
-// Above the floor the count is unchanged: cores minus the ones reserved for the game and render threads. Every
-// case here sits strictly above the floor, so this stays green whatever the floor does and is the control that
-// says the floor did not shift the ordinary answer.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyWorkerThreadCountLeavesReservedCoresTest,
-	"CrowdySDK.Net.WorkerThreadCountLeavesReservedCores", CrowdyWorkerThreadsTestFlags)
-bool FCrowdyWorkerThreadCountLeavesReservedCoresTest::RunTest(const FString& Parameters)
-{
-	constexpr int32 Reserved = UCrowdyWorkerThreadsSubsystem::ReservedCoreCount;
-
-	for (const int32 Cores : { 5, 8, 16, 64 })
-	{
-		TestEqual(*FString::Printf(TEXT("%d cores leaves the reserved cores free"), Cores),
-			UCrowdyWorkerThreadsSubsystem::ComputeWorkerThreadCount(Cores), Cores - Reserved);
-	}
-
-	// The lowest core count that still subtracts to more than one worker, so the subtraction is what answers here
-	// and not the floor.
-	TestEqual(TEXT("two above the reserved cores gives two workers"),
-		UCrowdyWorkerThreadsSubsystem::ComputeWorkerThreadCount(Reserved + 2), 2);
-
-	return true;
-}
-
-// Work handed to a pool that has no workers is not queued and never runs, and the caller is told so. Callers
-// reserve something for a task to work on before handing it over, so a refusal they cannot see leaves that
-// reservation held for a task that does not exist. A pool has no workers before it is created and after it is
-// stopped, and teardown order between subsystems is not fixed, so the second case is reachable in a running game.
+// Work handed over before the pool takes any is not queued and never runs, and the caller is told so. Callers reserve
+// something for a task to work on before handing it over, so a refusal they cannot see leaves that reservation held for
+// a task that does not exist. The same goes once it is stopped, which is reachable in a running game because teardown
+// order between subsystems is not fixed.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyEnqueueTasksRefusesWithoutWorkersTest,
 	"CrowdySDK.Net.EnqueueTasksRefusesWithoutWorkers", CrowdyWorkerThreadsTestFlags)
 bool FCrowdyEnqueueTasksRefusesWithoutWorkersTest::RunTest(const FString& Parameters)
@@ -107,15 +56,8 @@ bool FCrowdyEnqueueTasksRefusesWithoutWorkersTest::RunTest(const FString& Parame
 	return true;
 }
 
-// The control for the case above: a running pool accepts the work, so a refusal means what it says rather than
-// being the only answer the pool ever gives. The two answers this asserts are read straight off the call and owe
-// nothing to thread scheduling, which is what makes them a usable control.
-//
-// The third assertion, that the accepted work actually ran, is the one that says acceptance means the task really
-// reached a worker rather than being reported as taken and dropped. It cannot be observed without letting a real
-// worker thread run, so it waits, on an event the task itself signals rather than by polling, and gives up after
-// a bound instead of hanging the run. A failure of that one assertion alone, with the two acceptance answers
-// still correct, is a machine too busy to have scheduled a thread in ten seconds before it is anything else.
+// The control for the case above: a running pool accepts the work and runs it. The wait gives up after a bound, so a
+// failure of that one assertion alone is a machine too busy to have run a task in ten seconds before it is anything else.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyEnqueueTasksAcceptsWhenPoolIsRunningTest,
 	"CrowdySDK.Net.EnqueueTasksAcceptsWhenPoolIsRunning", CrowdyWorkerThreadsTestFlags)
 bool FCrowdyEnqueueTasksAcceptsWhenPoolIsRunningTest::RunTest(const FString& Parameters)
@@ -130,8 +72,8 @@ bool FCrowdyEnqueueTasksAcceptsWhenPoolIsRunningTest::RunTest(const FString& Par
 
 	Pool->InitializeWorkerThreadPool();
 
-	// Both have to outlive anything the pool might still run, so the event is destroyed only after the workers
-	// have been joined below. Manual reset, so a task that gets there first is not missed.
+	// Both have to outlive anything the pool might still run, so the event is returned only after the pool has
+	// stopped below. Manual reset, so a task that gets there first is not missed.
 	std::atomic<bool> bTaskRan { false };
 	FEvent* TaskRan = FPlatformProcess::GetSynchEventFromPool(true);
 
@@ -147,13 +89,59 @@ bool FCrowdyEnqueueTasksAcceptsWhenPoolIsRunningTest::RunTest(const FString& Par
 	TaskRan->Wait(10000);
 	TestTrue(TEXT("and the work ran"), bTaskRan.load(std::memory_order_acquire));
 
-	// Stopping the pool joins the workers, so nothing is left holding the captures above.
+	// Stopping the pool waits for what is running, so nothing is left holding the captures above.
 	Pool->StopAllProcesses();
 
 	TestFalse(TEXT("a stopped pool refuses further work"), Pool->EnqueueTasks(Tasks));
 
 	FPlatformProcess::ReturnSynchEventToPool(TaskRan);
 
+	return true;
+}
+
+// Tasks run one at a time in the order they were handed over, and stopping skips the ones that have not started.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyEnqueuedTasksRunInOrderTest,
+	"CrowdySDK.Net.EnqueuedTasksRunInOrderAndStopSkipsTheRest", CrowdyWorkerThreadsTestFlags)
+bool FCrowdyEnqueuedTasksRunInOrderTest::RunTest(const FString& Parameters)
+{
+	const TStrongObjectPtr<UGameInstance> Owner(NewObject<UGameInstance>(GetTransientPackage()));
+	const TStrongObjectPtr<UCrowdyWorkerThreadsSubsystem> Pool = MakePool(Owner);
+	Pool->InitializeWorkerThreadPool();
+
+	// Written by one task at a time, and read only once the last of them has said so.
+	TArray<int32> Order;
+	FEvent* LastRan = FPlatformProcess::GetSynchEventFromPool(true);
+	TArray<TFunction<void()>> Tasks;
+	for (int32 Index = 0; Index < 200; ++Index)
+	{
+		Tasks.Add([&Order, Index]() { Order.Add(Index); });
+	}
+	Tasks.Add([LastRan]() { LastRan->Trigger(); });
+	TestTrue(TEXT("the work is taken"), Pool->EnqueueTasks(Tasks));
+
+	if (TestTrue(TEXT("and all of it runs"), LastRan->Wait(10000)))
+	{
+		bool bInOrder = Order.Num() == 200;
+		for (int32 Index = 0; bInOrder && Index < Order.Num(); ++Index)
+		{
+			bInOrder = Order[Index] == Index;
+		}
+		TestTrue(TEXT("in the order it was handed over"), bInOrder);
+	}
+
+	FEvent* Started = FPlatformProcess::GetSynchEventFromPool(true);
+	FEvent* Release = FPlatformProcess::GetSynchEventFromPool(true);
+	std::atomic<bool> bSecondRan { false };
+	Pool->EnqueueTasks({
+		[Started, Release]() { Started->Trigger(); Release->Wait(200); },
+		[&bSecondRan]() { bSecondRan = true; } });
+	TestTrue(TEXT("a task starts"), Started->Wait(10000));
+	Pool->StopAllProcesses();
+	TestFalse(TEXT("and the one behind it is skipped by the stop"), bSecondRan.load());
+
+	FPlatformProcess::ReturnSynchEventToPool(LastRan);
+	FPlatformProcess::ReturnSynchEventToPool(Started);
+	FPlatformProcess::ReturnSynchEventToPool(Release);
 	return true;
 }
 

@@ -48,14 +48,6 @@ struct FCrowdyActorManagementConfigStruct
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, AdvancedDisplay, Category = "Remote Entities", meta = (EditCondition = "bUseCrowdyActorTracker", ClampMin = 1))
 	int32 MaxTrackedActors = 4096;
 
-	/** How many updates for not-yet-seen entities are batched off the game thread before they are handed over. */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, AdvancedDisplay, Category = "Remote Entities", meta = (EditCondition = "bUseCrowdyActorTracker", ClampMin = 1))
-	int32 MaxUpdatesPerBatch = 100;
-
-	/** The longest a batch of updates for not-yet-seen entities waits before it is handed over. */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, AdvancedDisplay, Category = "Remote Entities", meta = (EditCondition = "bUseCrowdyActorTracker", ClampMin = 0.001f, ClampMax = 0.1f, Units = "s"))
-	float MaxBatchWaitTime = 0.005f;
-
 	/**
 	 * How remote entities are drawn on this map. The actor-pool backend it starts on spawns pooled actors of
 	 * the entity's own class; point it at another UCrowdyRenderingBackend subclass to draw them some other way.

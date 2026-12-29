@@ -4,7 +4,6 @@
 
 #include "Misc/AutomationTest.h"
 
-#include "Async/ParallelFor.h"
 #include "Data/FCrowdyGuidSet.h"
 
 // The set decides whether an inbound actor update belongs to something already on screen or to something that has
@@ -127,42 +126,6 @@ bool FCrowdyGuidSetRemoveOfAbsentIdTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Removing a present id answers yes"), Set.Remove(CrowdyGuidSetTestId(0)));
 	TestFalse(TEXT("Removing it a second time answers no"), Set.Remove(CrowdyGuidSetTestId(0)));
 	TestEqual(TEXT("The set is empty again"), Set.Num(), 0);
-
-	return true;
-}
-
-// Shard consumers ask about actors from several worker threads at once while the game thread records the ones it has
-// spawned, so concurrent readers and writers are the normal case rather than an edge one. Every id added here is
-// distinct, so the count is exact and no interleaving can excuse a miss.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdyGuidSetConcurrentAddsTest,
-	"CrowdySDK.Replication.GuidSetConcurrentAdds", CrowdyGuidSetTestFlags)
-bool FCrowdyGuidSetConcurrentAddsTest::RunTest(const FString& Parameters)
-{
-	constexpr int32 Workers = 8;
-	constexpr int32 PerWorker = 250;
-	constexpr int32 Total = Workers * PerWorker;
-
-	FCrowdyGuidSet Set(Total);
-
-	ParallelFor(Workers, [&Set](const int32 WorkerIndex)
-	{
-		for (int32 Offset = 0; Offset < PerWorker; ++Offset)
-		{
-			Set.Add(CrowdyGuidSetTestId(WorkerIndex * PerWorker + Offset));
-			Set.Contains(CrowdyGuidSetTestId(Offset));
-		}
-	});
-
-	TestEqual(TEXT("Every id added from every worker is held exactly once"), Set.Num(), Total);
-
-	int32 Missing = 0;
-	for (int32 Index = 0; Index < Total; ++Index)
-	{
-		if (!Set.Contains(CrowdyGuidSetTestId(Index)))
-			++Missing;
-	}
-
-	TestEqual(TEXT("Every id added from every worker is found"), Missing, 0);
 
 	return true;
 }

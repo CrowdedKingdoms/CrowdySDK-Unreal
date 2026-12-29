@@ -1,7 +1,6 @@
 #include "Processors/CrowdyMassConsumeSkinnedMeshAnimationProcessor.h"
 
 #include "Animation/AnimSequenceTransformProviderData.h"
-#include "CrowdyMassEngineCompat.h"
 #include "CrowdyMassLog.h"
 #include "Mass/EntityFragments.h"
 #include "MassExecutionContext.h"
@@ -107,15 +106,16 @@ void UCrowdyMassConsumeSkinnedMeshAnimationProcessor::ConfigureQueries(const TSh
 	EntityQuery.AddSharedRequirement<FMassRepresentationSubsystemSharedFragment>(EMassFragmentAccess::ReadWrite);
 	EntityQuery.AddSubsystemRequirement<UMassRepresentationSubsystem>(EMassFragmentAccess::ReadWrite);
 	EntityQuery.AddTagRequirement<FMassStaticRepresentationTag>(EMassFragmentPresence::None);
-	CrowdyMassEngineCompat::AddAnimationLayerRequirements(EntityQuery);
+	EntityQuery.AddRequirement<FMassRepresentationAnimationBlendSpaceLayersFragment>(EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+	EntityQuery.AddRequirement<FMassRepresentationAnimationManualLayersFragment>(EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
 }
 
 void UCrowdyMassConsumeSkinnedMeshAnimationProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
 	EntityQuery.ForEachEntityChunk(Context, [](FMassExecutionContext& Context)
 	{
-		// Held weakly by newer engines, so it reads null while a map change collects the subsystem.
-		UMassRepresentationSubsystem* RepresentationSubsystem = CrowdyMassEngineCompat::GetRepresentationSubsystem(Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>());
+		// Held weakly, so it reads null while a map change collects the subsystem.
+		UMassRepresentationSubsystem* RepresentationSubsystem = Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>().GetRepresentationSubsystem();
 		if (!RepresentationSubsystem)
 		{
 			return;
@@ -126,7 +126,8 @@ void UCrowdyMassConsumeSkinnedMeshAnimationProcessor::Execute(FMassEntityManager
 		const TConstArrayView<FMassRepresentationFragment> Representations = Context.GetFragmentView<FMassRepresentationFragment>();
 		const TConstArrayView<FMassRepresentationLODFragment> RepresentationLODs = Context.GetFragmentView<FMassRepresentationLODFragment>();
 		const TConstArrayView<FMassRepresentationAnimationFragment> Animations = Context.GetFragmentView<FMassRepresentationAnimationFragment>();
-		const CrowdyMassEngineCompat::FAnimationLayerViews Layers = CrowdyMassEngineCompat::GetAnimationLayerViews(Context);
+		const TConstArrayView<FMassRepresentationAnimationBlendSpaceLayersFragment> BlendSpaceLayers = Context.GetFragmentView<FMassRepresentationAnimationBlendSpaceLayersFragment>();
+		const TConstArrayView<FMassRepresentationAnimationManualLayersFragment> ManualLayers = Context.GetFragmentView<FMassRepresentationAnimationManualLayersFragment>();
 
 		for (FMassExecutionContext::FEntityIterator EntityIt = Context.CreateEntityIterator(); EntityIt; ++EntityIt)
 		{
@@ -142,8 +143,10 @@ void UCrowdyMassConsumeSkinnedMeshAnimationProcessor::Execute(FMassEntityManager
 				continue;
 			}
 
-			CrowdyMassEngineCompat::UpdateMeshAnimation(
-				Context.GetEntity(EntityIt), MeshInfos[MeshInfoIndex], Animations[EntityIt], Layers, EntityIt,
+			UMassConsumeInstancedSkinnedMeshAnimationProcessor::UpdateMeshAnimation(
+				Context.GetEntity(EntityIt), MeshInfos[MeshInfoIndex], Animations[EntityIt],
+				BlendSpaceLayers.IsEmpty() ? nullptr : &BlendSpaceLayers[EntityIt],
+				ManualLayers.IsEmpty() ? nullptr : &ManualLayers[EntityIt],
 				RepresentationLODs[EntityIt].LODSignificance, Representation.PrevLODSignificance);
 		}
 	});
@@ -170,7 +173,7 @@ void UCrowdyMassConsumeSkinnedMeshAnimationProcessor::ReportSequenceIndicesOutsi
 
 	EntityQuery.ForEachEntityChunk(Context, [&Samples](FMassExecutionContext& Context)
 	{
-		UMassRepresentationSubsystem* RepresentationSubsystem = CrowdyMassEngineCompat::GetRepresentationSubsystem(Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>());
+		UMassRepresentationSubsystem* RepresentationSubsystem = Context.GetSharedFragment<FMassRepresentationSubsystemSharedFragment>().GetRepresentationSubsystem();
 		if (!RepresentationSubsystem)
 		{
 			return;

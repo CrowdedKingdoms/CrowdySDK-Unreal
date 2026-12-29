@@ -389,10 +389,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdySpectatorTrackerSpawnsNothingTest,
 	"CrowdySDK.Replication.Spectator.TrackerSpawnsNothing", SpectatorTestFlags)
 bool FCrowdySpectatorTrackerSpawnsNothingTest::RunTest(const FString& Parameters)
 {
-	AddExpectedMessagePlain(TEXT("worker pool is not accepting work"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
-
 	const TStrongObjectPtr<UCrowdyActorTracker> Tracker(NewObject<UCrowdyActorTracker>(GetTransientPackage()));
-	Tracker->SetupQueuesForTest();
+	Tracker->StartForTest();
 
 	const auto Deliver = [&Tracker](const TSharedRef<FActorUpdateNotificationMessage, ESPMode::ThreadSafe>& Message)
 	{
@@ -404,14 +402,14 @@ bool FCrowdySpectatorTrackerSpawnsNothingTest::RunTest(const FString& Parameters
 
 	const FGuid Stranger = FGuid::NewGuid();
 	Deliver(SpectatorTestMessage(Stranger, true));
-	TestEqual(TEXT("a viewer's beat queues nothing to spawn"), Tracker->NumQueuedUpdatesForTest(), 0);
+	TestEqual(TEXT("a viewer's beat queues nothing to spawn"), Tracker->NumPendingAppearancesForTest(), 0);
 	TestFalse(TEXT("is not tracked"), Tracker->IsTrackedForTest(Stranger));
 	TestFalse(TEXT("and is not remembered as heard, which would later report it timed out"), Tracker->IsHeardForTest(Stranger));
 
 	const FGuid Other = FGuid::NewGuid();
 	Deliver(SpectatorTestMessage(Other, false));
 	TestEqual(TEXT("an update of the same kind that is no beat is queued, so the count above can see one"),
-		Tracker->NumQueuedUpdatesForTest(), 1);
+		Tracker->NumPendingAppearancesForTest(), 1);
 
 	const FGuid Held = FGuid::NewGuid();
 	Tracker->MarkActorTrackedForTest(Held);
@@ -424,7 +422,6 @@ bool FCrowdySpectatorTrackerSpawnsNothingTest::RunTest(const FString& Parameters
 	Deliver(SpectatorTestMessage(Held, false));
 	TestEqual(TEXT("where an update that is no beat is, so the count above can see one"), Tracker->GetGatheredForTest().Num(), 1);
 
-	Tracker->ReleaseQueuesForTest();
 	return true;
 }
 
