@@ -27,9 +27,9 @@ Every release has the same subsections, in this order:
 A subsection with nothing to say is written as "None." so you never have to guess whether
 something was left out.
 
-## Unreleased (after 2.34.0)
+## 2.35.0
 
-**Verdict.** Requires Unreal Engine 5.9. Two actor management settings, one console variable and a few C++ symbols that only the SDK used are removed; no Blueprint node is. Crowd rows can play more than one animation at once, and near tier actors cost less because their trace collision now follows their pose 30 times a second instead of every frame.
+**Verdict.** Requires Unreal Engine 5.9. An actor id in lowercase hexadecimal, as CrowdyJS and CrowdyCPP clients write it, now has another entity id than before, so a game that parses such ids must change. Two actor management settings, one console variable and a few C++ symbols that only the SDK used are removed; no Blueprint node is. Crowd rows can play more than one animation at once, and near tier actors cost less because their trace collision now follows their pose 30 times a second instead of every frame.
 
 **Requires.** Unreal Engine 5.9 or newer. Unreal Engine 5.8 is no longer supported. Nothing to deploy or regenerate.
 
@@ -37,7 +37,7 @@ something was left out.
 
 | Old | New | Kind |
 |---|---|---|
-| The plugin supported Unreal Engine 5.8 and 5.9. | The plugin supports Unreal Engine 5.9 only. | Breaking. |
+| The plugin supported Unreal Engine 5.8 and 5.9. | The plugin supports Unreal Engine 5.9 and newer. On an older engine the build stops at once with a message that says so. | Breaking. |
 | A crowd row played one clip on its whole body. | `UCrowdyMassAnimSet` has **Blend Layers** and **Loop Layers**, and `FCrowdyMassActionEntry` has **Layer** and **Layer Blend Seconds**. They play on layers 1 to 3 of the animation bank, over the gait on layer 0. **Sync Actions Into Bank** also adds the blend spaces and clips they use. Additive layers are not played and the log says so. | Addition. |
 | A near tier actor's trace collision was moved onto its pose every frame. | It is moved **Near Tier Collision Rate** times a second (`UCrowdyMassDeveloperSettings::NearTierCollisionRate`, 30 by default). | Behaviour. |
 | None. | `UCrowdyMassNearTierComponent` has **Get Movement Direction**, **Get Turn Rate** and **Layered Action Slot Name**. | Addition. |
@@ -46,18 +46,18 @@ something was left out.
 | Two actor ids that differ only in the case of `a` to `f` were one actor to the SDK and two to the server, so a changed client could move another player's avatar. | They are two actors. `ToGuid` reads only capitals as hexadecimal and keys every other id, a lowercase one included, on a cryptographic hash. Every id this SDK makes is in capitals, and `SetUUID` stores a hexadecimal id in capitals, and any other 32 characters as digits made from them. CrowdyJS and CrowdyCPP make lowercase ids by default. A hashed key's digits are not that actor's id: whoever sends under them is another entity, and **Resolve Actor Owner** cannot ask about them. In C++, `UCrowdyActorOwners::ResolveActorOwner` also takes the id text, which voice uses, so muting and volume reach those players. After `SetUUID`, send under `GetUUID`. | Breaking for games that parse ids from those clients. |
 | In a packaged game, a client could be refused when it joined the SDK's Leader, because a field name was sent in another letter case. | The names are sent exactly as the server knows them. | Fix. |
 | With `bAsync` true, `DispatchActorUpdate` and the game event calls sent from another thread, and updates could leave out of order. | `bAsync` has no effect. The message goes out during the call. | Behaviour. |
-| The SDK started a pool of worker threads sized to the processor. `UCrowdyWorkerThreadsSubsystem` had `ComputeWorkerThreadCount` and `ReservedCoreCount`. | It starts no threads. Tasks run one at a time, in order, on the engine's own background workers. The two functions are removed. | Breaking for C++ that called them. |
+| The SDK started a pool of worker threads sized to the processor. `UCrowdyWorkerThreadsSubsystem` had `ComputeWorkerThreadCount` and `ReservedCoreCount`. | The pool is gone. Tasks run one at a time, in order, on the engine's own background workers. The two functions are removed. | Breaking for C++ that called them. |
 | `FCrowdyActorManagementConfigStruct` had `MaxUpdatesPerBatch` and `MaxBatchWaitTime`, and `UCrowdyActorTracker::Configure` took them. | Removed. `Configure` takes the tracked actor limit and the timeout. | Breaking for C++ and Blueprints that named them. |
 | `crowdy.replication.tracker.maxqueuedupdates`, `CrowdyShardScheduling.h` and `CrowdyActorUpdateRouting.h`. | Removed, with the queue they served. | Removed. |
 | A packaged Win64 game did not carry the licence of Wasmtime, which the plugin links. | Packaging copies Wasmtime's `LICENSE` and `THIRD-PARTY-NOTICES.txt` into the game. | Fix. |
 
 **Do this, in order**
 
-1. Move the project to Unreal Engine 5.9 and rebuild.
+1. Move the project to Unreal Engine 5.9. If your C++ uses a symbol that this release removed or changed, do steps 3 and 11 first. Then rebuild.
 2. If your game needs a near tier actor's trace collision to be exact on every frame, set **Project Settings, Plugins, Crowdy Mass, Near Tier, Near Tier Collision Rate** to 0.
 3. In C++, delete uses of the removed symbols in the table above. Code that needs an actor update sent from another thread must call the SDK from the game thread instead.
 4. If you authored a Mass Entity Config that promotes to an actor by itself and you want its visible distances to apply, turn on **Use Visible Distances** on its **Crowdy Remote Entity** trait.
-5. If more near tier actors on screen cost too much, lower **Near Tier Visible Distance** or **Max Near Tier Actors**.
+5. If more near tier actors on screen cost too much, lower **Near Tier Visible Distance** or **Max Near Tier Actors**. These settings do not reach a class that has its own Mass Entity Config: for that class, change the Medium entry of **Visible LOD Distance** and the High entry of **LOD Max Count** in the config's visualization trait.
 6. If your packaging copies the Wasmtime notices by hand, remove that step.
 7. If players of a CrowdyJS or CrowdyCPP client join your game, turn their actor id into an entity id with **To Guid** (`USerializationFunctionLibrary::ToGuid`), not with `FGuid::Parse`. The two gave the same value before and no longer do for a lowercase id.
 8. If your game sends entity ids of such players, or of Game Kit actors, from one client to another, move every client to this release together: 2.34.0 and this release key those ids differently.
